@@ -337,15 +337,49 @@ class ActionDispatchRequestTest < Minitest::Test
     refute ActionDispatch::Request.trusted_proxy_ip?("fc:not-an-ip")
     refute ActionDispatch::Request.trusted_proxy_ip?("::ffff:c633:6407")
 
-    # CGNAT (100.64.0.0/10) and link-local (169.254.0.0/16, fe80::/10) are not
-    # in Rails 8.1's default ActionDispatch::RemoteIp::TRUSTED_PROXIES.
+    # Rails 8.1 trusts link-local hops but excludes shared address space.
+    assert ActionDispatch::Request.trusted_proxy_ip?("169.254.169.254")
+    assert ActionDispatch::Request.trusted_proxy_ip?("fe80::1")
+    assert ActionDispatch::Request.trusted_proxy_ip?("febf::1")
+    refute ActionDispatch::Request.trusted_proxy_ip?("fec0::1")
     refute ActionDispatch::Request.trusted_proxy_ip?("100.64.0.1")
-    refute ActionDispatch::Request.trusted_proxy_ip?("169.254.169.254")
-    refute ActionDispatch::Request.trusted_proxy_ip?("fe80::1")
-    refute ActionDispatch::Request.trusted_proxy_ip?("fe90::1")
     assert_equal "100.64.0.1", ActionDispatch::Request.for({
       "REMOTE_ADDR" => "100.64.0.1",
       "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
     }).remote_ip
+  end
+
+  def test_remote_ip_skips_invalid_candidates_before_selecting_a_client
+    assert_equal "198.51.100.7", ActionDispatch::Request.resolve_remote_ip("127.0.0.1", "198.51.100.7, unknown")
+    assert_equal "10.1.2.3", ActionDispatch::Request.resolve_remote_ip("::1", "unknown, 10.1.2.3, 10.0.0.4")
+  end
+
+  def test_remote_ip_keeps_peer_without_a_valid_candidate
+    assert_equal "127.0.0.1", ActionDispatch::Request.resolve_remote_ip("127.0.0.1", "unknown")
+    invalid = "999.1.2.3, 192.0.2.1/24, ::1::2, [::1]junk, 192.0.2.2:bad, localhost"
+    assert_equal "::1", ActionDispatch::Request.resolve_remote_ip("::1", invalid)
+  end
+
+  def test_remote_ip_skips_link_local_hops
+    assert_equal "198.51.100.7", ActionDispatch::Request.resolve_remote_ip("127.0.0.1", "198.51.100.7, 169.254.1.2")
+    assert_equal "198.51.100.7", ActionDispatch::Request.resolve_remote_ip("::1", "198.51.100.7, fe80::1")
+  end
+
+  def test_forwarded_host_preserves_link_local_and_shared_address_peers
+    ["100.64.0.1", "100.127.255.255", "169.254.1.2", "fe80::1"].each do |peer|
+      req = ActionDispatch::Request.for({
+        "REMOTE_ADDR" => peer,
+        "HTTP_HOST" => "upstream.test",
+        "HTTP_X_FORWARDED_HOST" => "public.test",
+        "HTTP_X_FORWARDED_FOR" => "198.51.100.7",
+      })
+      assert_equal "public.test", req.host
+      assert_equal peer.start_with?("100.") ? peer : "198.51.100.7", req.remote_ip
+    end
+    assert_equal "upstream.test", ActionDispatch::Request.for({
+      "REMOTE_ADDR" => "100.128.0.1",
+      "HTTP_HOST" => "upstream.test",
+      "HTTP_X_FORWARDED_HOST" => "public.test",
+    }).host
   end
 end

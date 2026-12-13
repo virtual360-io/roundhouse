@@ -13,6 +13,7 @@
 # action_dispatch require chain): the CRuby tree keeps its overlay
 # Request (CGI-env-backed, runtime/action_dispatch_request.rb) and must
 # not blend the two shapes.
+require_relative "forwarded_ip"
 require_relative "headers"
 require_relative "request_path_parameters"
 
@@ -452,229 +453,12 @@ module ActionDispatch
       forwarded
     end
 
-    def self.hex_digit_value(ch, base)
-      n = -1
-      n = ch.ord - 48 if ch >= "0" && ch <= "9"
-      if base == 16
-        n = ch.ord - 87 if ch >= "a" && ch <= "f"
-        n = ch.ord - 55 if ch >= "A" && ch <= "F"
-      end
-      return -1 if n < 0 || n >= base
-      n
-    end
-
-    def self.parse_dec_octet(part)
-      return -1 if part.length == 0 || part.length > 3
-      value = 0
-      i = 0
-      while i < part.length
-        d = hex_digit_value(part[i, 1].to_s, 10)
-        return -1 if d < 0
-        value = value * 10 + d
-        i += 1
-      end
-      return -1 if value > 255
-      value
-    end
-
-    def self.parse_v4_octets(text)
-      parts = text.split(".", -1)
-      return [] if parts.length != 4
-      a = parse_dec_octet(parts[0].to_s)
-      return [] if a < 0
-      b = parse_dec_octet(parts[1].to_s)
-      return [] if b < 0
-      c = parse_dec_octet(parts[2].to_s)
-      return [] if c < 0
-      d = parse_dec_octet(parts[3].to_s)
-      return [] if d < 0
-      [a, b, c, d]
-    end
-
-    def self.parse_hex_group(group)
-      return -1 if group.length == 0 || group.length > 4
-      value = 0
-      i = 0
-      while i < group.length
-        d = hex_digit_value(group[i, 1].to_s, 16)
-        return -1 if d < 0
-        value = value * 16 + d
-        i += 1
-      end
-      value
-    end
-
-    def self.parse_v6_groups(part, allow_v4)
-      out = []
-      return out if part.length == 0
-      groups = part.split(":", -1)
-      i = 0
-      while i < groups.length
-        group = groups[i].to_s
-        if group.include?(".")
-          return [-1] if !allow_v4 || i != groups.length - 1
-          v4 = parse_v4_octets(group)
-          return [-1] if v4.length != 4
-          out << v4[0]
-          out << v4[1]
-          out << v4[2]
-          out << v4[3]
-        else
-          val = parse_hex_group(group)
-          return [-1] if val < 0
-          out << (val / 256)
-          out << (val % 256)
-        end
-        i += 1
-      end
-      out
-    end
-
-    def self.parse_v6_octets(text)
-      head = text
-      tail = ""
-      elided = false
-      idx = text.index("::")
-      unless idx.nil?
-        elided = true
-        head = text[0, idx].to_s
-        tail = text[idx + 2, text.length - idx - 2].to_s
-        return [] if tail.include?("::")
-      end
-
-      left = parse_v6_groups(head, !elided)
-      return [] if left.length == 1 && left[0] < 0
-      right = parse_v6_groups(tail, true)
-      return [] if right.length == 1 && right[0] < 0
-
-      fill = 16 - left.length - right.length
-      if elided
-        return [] if fill < 2
-      else
-        return [] if fill != 0
-      end
-
-      out = []
-      i = 0
-      while i < left.length
-        out << left[i]
-        i += 1
-      end
-      j = 0
-      while j < fill
-        out << 0
-        j += 1
-      end
-      k = 0
-      while k < right.length
-        out << right[k]
-        k += 1
-      end
-      out
-    end
-
-    def self.parse_ip_octets(text)
-      return [] if text.length == 0
-      return parse_v6_octets(text) if text.include?(":")
-      parse_v4_octets(text)
-    end
-
-    def self.trusted_v4_octets?(a, b)
-      return true if a == 127
-      return true if a == 10
-      return true if a == 172 && (b & 0xf0) == 16
-      a == 192 && b == 168
-    end
-
-    # Matches Rails 8.1's `ActionDispatch::RemoteIp::TRUSTED_PROXIES`:
-    # loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`,
-    # `172.16.0.0/12`, `192.168.0.0/16`), RFC 4193 ULA (`fc00::/7`), and
-    # IPv4-mapped IPv6 forms of the IPv4 ranges (dotted-quad and hex).
-    # Excludes CGNAT (`100.64.0.0/10`) and link-local (`169.254.0.0/16`,
-    # `fe80::/10`), matching Rails' default proxy list. Deployments with
-    # untrusted private-network peers must sanitize forwarding headers at
-    # the edge or block direct listener access, matching Rails' model.
     def self.trusted_proxy_ip?(value)
-      ip = value.to_s.strip
-      # An empty peer is not loopback: a UNIX-socket connection on the
-      # Spinel server has no address, and trusting that would honor a
-      # client-supplied forwarding header on every such connection.
-      return false if ip.empty?
-      low = ip.downcase
-      return true if low == "localhost"
-
-      octets = parse_ip_octets(low)
-      return false if octets.empty?
-
-      if octets.length == 16
-        mapped = true
-        i = 0
-        while i < 10
-          if octets[i] != 0
-            mapped = false
-            break
-          end
-          i += 1
-        end
-        if mapped && octets[10] == 0xff && octets[11] == 0xff
-          return trusted_v4_octets?(octets[12], octets[13])
-        end
-        loopback = octets[15] == 1
-        if loopback
-          j = 0
-          while j < 15
-            if octets[j] != 0
-              loopback = false
-              break
-            end
-            j += 1
-          end
-          return true if loopback
-        end
-        return (octets[0] & 0xfe) == 0xfc
-      end
-
-      trusted_v4_octets?(octets[0], octets[1])
+      ActionDispatch::ForwardedIp.trusted_peer?(value.to_s, false)
     end
 
-    def self.strip_ip_port(token)
-      t = token.to_s.strip
-      return "" if t.empty?
-      if t.start_with?("[")
-        close = t.index("]")
-        return t[1, close - 1].to_s unless close.nil? || close <= 1
-        return t
-      end
-      if t.count(":") == 1
-        colon = t.index(":")
-        return t[0, colon].to_s unless colon.nil?
-      end
-      t
-    end
-
-    # Rails 8.1's `ActionDispatch::RemoteIp`: when the direct socket peer is a
-    # default trusted proxy (loopback / RFC 1918 / ULA), walk `X-Forwarded-For`
-    # right-to-left and return the rightmost untrusted IP so per-IP rate limits
-    # isolate clients behind reverse proxies without allowing client-prepended
-    # entries to override the proxy-appended IP.
     def self.resolve_remote_ip(remote_addr, x_forwarded_for = "")
-      peer = remote_addr.to_s.strip
-      return peer if peer.empty? || !trusted_proxy_ip?(peer)
-      xff = x_forwarded_for.to_s.strip
-      return peer if xff.empty?
-
-      candidates = xff.split(",")
-      fallback = ""
-      i = candidates.length - 1
-      while i >= 0
-        ip = strip_ip_port(candidates[i].to_s)
-        if !ip.empty?
-          fallback = ip
-          return ip unless trusted_proxy_ip?(ip)
-        end
-        i -= 1
-      end
-      fallback.empty? ? peer : fallback
+      ActionDispatch::ForwardedIp.resolve(remote_addr.to_s, x_forwarded_for.to_s)
     end
 
     def trusted_forwarded_peer?
@@ -685,7 +469,7 @@ module ActionDispatch
           addr = @remote_addr
           addr.nil? ? @remote_ip.to_s : addr
         end
-      ActionDispatch::Request.trusted_proxy_ip?(peer)
+      ActionDispatch::ForwardedIp.trusted_peer?(peer, true)
     end
 
     def host_authority?(value)

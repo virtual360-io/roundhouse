@@ -636,11 +636,6 @@ module Main
     request_obj.path = request_path
     qm = req.raw_path.index("?")
     request_obj.query_string = req.raw_path[qm + 1, req.raw_path.length].to_s unless qm.nil?
-    request_obj.env["REMOTE_ADDR"] = req.remote_host
-    request_obj.remote_ip = ActionDispatch::Request.resolve_remote_ip(
-      req.remote_host,
-      req.req_headers.fetch("x-forwarded-for", "")
-    )
     request_obj.referer = req.req_headers.fetch("referer", "")
     request_obj.host = req.req_headers.fetch("host", "localhost")
     request_obj.path_parameters = Main.route_parameters(controller, matched)
