@@ -144,7 +144,9 @@ The supported subset:
 - `expect { }.to change { value }` and `change(receiver, :message)`, bare
   or with `by`, `by_at_least`, `by_at_most`, `from` and `to`. As in
   RSpec, the value is not copied: it and its `hash` are compared before
-  and after the block, so a value changed in place reads as a change (the
+  and after the block, so a value changed in place reads as a change when
+  its `hash` changes (one that still compares equal with the same `hash`
+  reads as no change, in RSpec too; the
   `by` forms compare the delta instead), and `from` is matched before the
   block runs. An Array or Hash `from`/`to` must hold plain literals.
 - in a request spec (`type: :request`, or `spec/requests` with
@@ -195,9 +197,13 @@ The supported subset:
   precedence over a bare `stubs` of it, whatever order they were filed
   in, because the gem replaces the method the slot guards.
 
-Roundhouse reads `spec/spec_helper.rb` and `spec/rails_helper.rb`, and
-the `spec/support/` files they load with the generated
-`Dir[...support...].each { |f| require f }` line:
+Roundhouse reads `spec/spec_helper.rb` and `spec/rails_helper.rb` when
+a selected spec or `.rspec` requires them (`require "rails_helper"`;
+the file alone, unrequired, registers nothing, as in RSpec), and the
+`spec/support/` files they load with the generated
+`Dir[...support...].each { |f| require f }` line or its
+`Rails.root.glob("spec/support/**/*.rb").sort.each { |f| require f }`
+form:
 
 - in `RSpec.configure`: `before` and `after` hooks (also `prepend_` and
   `append_`), `include` of a module a support file defines,

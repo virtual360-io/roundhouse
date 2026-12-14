@@ -384,6 +384,20 @@ resource is an empty one, the model's validation usually refuses it, and
 the request answers 422 where Rails says 400. The capability is
 `FormatBreadth::raises_param_missing` (`src/lower/controller/body.rs`).
 
+### Dynamic and non-literal `params.expect` filters stay unlowered
+
+Strong-params lowering recognizes literal `params.expect(resource: [...])`
+filters whose trailing nested hash uses literal scalar lists (`tags: []`),
+nested symbol hashes (`settings: [:theme]`), empty deep hashes (`prefs: {}`),
+or record lists (`items: [[:name]]`), as well as the bare-Symbol shorthand
+(`params.expect(article: :title)`) and the flat double-array form
+(`params.expect(items: [[:name, { labels: [] }]])`). Dynamic filter
+expressions (for example `dynamic: KEYS`), whole-resource empty hashes
+(`params.expect(article: {})`), and nested double-array filters inside
+`expect(items: [[...]])` are not lowered and remain `@params.expect(...)`;
+source type analysis intentionally keeps their diagnostics until runtime
+lowering exists for those shapes.
+
 ### Spinel `Date` is Spinel's `date` package
 
 The Spinel target loads Spinel's own `date` package (`require "date"`):
@@ -1851,7 +1865,17 @@ The generator is `SecureRandom.alphanumeric(<length>)`, not Rails'
 `SecureRandom.base58`: base58 is not core Ruby (it arrives with
 `active_support/core_ext/securerandom`, which the emitted app does not
 load), while `alphanumeric` is core and already carried by every target.
-Same length, different alphabet.
+Same length, different alphabet. The runtime's
+`Base.generate_unique_secure_token(length)` — Rails' public spelling of
+the same generator — uses it too; the `length:` keyword is lowered to
+that positional argument (`lower::secure_token::rewrite_node`). Only a
+receiver that holds nothing but models without their own generator is
+respelled; one that may hold such a model besides (untyped, or a union
+with a model that defines its own) keeps the keyword and is reported
+as unsupported (`lower::secure_token::diagnose`). The method lives in
+`active_record/connection.rb`, the Ruby family's: no strict runtime has
+`SecureRandom`, so on a strict target each call that may reach it is
+reported as unsupported instead.
 
 **Why it matters that this expands at all.** A dropped
 `has_secure_token` is not an absent method, it is a wrong column value:

@@ -18,8 +18,8 @@ use super::expr::{ingest_expr, ingest_expr_strict};
 use super::visibility::{self, Visibility};
 use super::util::{
     class_name_path, collect_comments, constant_id_str, constant_path_of, drain_comments_before,
-    find_first_class, flatten_statements, source_has_blank_line, string_value, symbol_or_string_value,
-    symbol_value,
+    find_first_class, flatten_statements, make_shareable_value, source_has_blank_line, string_value,
+    symbol_or_string_value, symbol_value,
 };
 use super::{IngestError, IngestResult};
 
@@ -170,8 +170,8 @@ pub(super) fn ingest_model_with_enum_constants(
     // naturally attach to the first body item below.
     drain_comments_before(&mut comments, class.location().start_offset());
     let mut body: Vec<ModelBodyItem> = Vec::new();
-    // A nested `JSON` class or value class shadows bare `JSON` for `serialize`.
-    let mut body_json_shadow = false;
+    // A nested `JSON` (or `YAML`, `Array`, …) class or value class shadows the bare name for `serialize`.
+    let mut body_shadows: Vec<Symbol> = Vec::new();
     let mut enums: IndexMap<Symbol, Vec<(String, Literal)>> = IndexMap::new();
     let mut enum_defaults: IndexMap<Symbol, Literal> = IndexMap::new();
     let mut class_attr_defaults: IndexMap<Symbol, Expr> = IndexMap::new();
@@ -564,9 +564,9 @@ pub(super) fn ingest_model_with_enum_constants(
             // under its qualified name. Reaching the expression ingester
             // with it aborted the whole file.
             //
-            // Exception: a nested `class JSON` / `module JSON` shadows
-            // bare `JSON` for `serialize …, coder: JSON` — recorded in
-            // `lexical_json_shadow` so lower::serialize can see the
+            // Exception: a nested `class JSON` / `module JSON` (or `YAML`,
+            // `Array`, …) shadows the bare name for `serialize` — recorded in
+            // `lexical_shadows` so lower::serialize can see the
             // shadow without treating the namespace as a body item.
             // In a hook block, the declaration is a constant the library pass
             // over the model's file never sees: reported, not skipped.
@@ -588,7 +588,7 @@ pub(super) fn ingest_model_with_enum_constants(
                 // Recorded on the model, not as a body item: a constant
                 // write in the body would be emitted (`JSON = nil`) and
                 // collide with the nested class when it loads.
-                body_json_shadow |= crate::lower::serialize::const_path_shadows_bare_json(&path_syms, owner.0.as_str());
+                body_shadows.extend(crate::lower::serialize::bare_names_shadowed(&path_syms, owner.0.as_str()));
                 note_end(&mut prev_end, spliced, stmt);
                 continue;
             }
@@ -597,8 +597,9 @@ pub(super) fn ingest_model_with_enum_constants(
             // `JSON` one shadows bare `JSON`, as a nested `class JSON` does.
             if !spliced && super::library_class::model_value_class(stmt, &enclosing, &owner, file) {
                 let name = stmt.as_constant_write_node().map(|w| Symbol::from(constant_id_str(&w.name())));
-                body_json_shadow |=
-                    name.is_some_and(|name| crate::lower::serialize::const_path_shadows_bare_json(&[name], owner.0.as_str()));
+                if let Some(name) = name {
+                    body_shadows.extend(crate::lower::serialize::bare_names_shadowed(&[name], owner.0.as_str()));
+                }
                 note_end(&mut prev_end, spliced, stmt);
                 continue;
             }
@@ -682,8 +683,24 @@ pub(super) fn ingest_model_with_enum_constants(
         body,
         enums,
         enum_defaults,
+        attribute_defaults: IndexMap::new(),
         class_attr_defaults,
-        lexical_json_shadow: enum_constants.shadows_bare_json(&enum_owners) || body_json_shadow,
+        lexical_shadows: {
+            let mut shadows = enum_constants.shadowed_bare_names(&enum_owners, crate::lower::serialize::SHADOWABLE);
+            // (and a constant a possible ancestor defines: `ApplicationRecord::Array = Hash` is `Array` in its subclasses)
+            let inherited = enum_constants.ancestor_names(class_name.as_str());
+            for name in crate::lower::serialize::SHADOWABLE {
+                if inherited.contains(*name) && !shadows.iter().any(|s| s.as_str() == *name) {
+                    shadows.push(Symbol::from(*name));
+                }
+            }
+            for name in body_shadows {
+                if !shadows.contains(&name) {
+                    shadows.push(name);
+                }
+            }
+            shadows
+        },
         shares_attributes_with_clones: false,
         singleton_coders: Vec::new(),
         span: Span {
@@ -3086,7 +3103,9 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
-            let (aliased, derived) = constant_reads_classified(&node.value());
+            // `NAME = Ractor.make_shareable(value)` is `value`, frozen: it aliases what `value` reads, not `Ractor`.
+            let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
+            let (aliased, derived) = constant_reads_classified(&value);
             for read in &aliased {
                 self.aliases.push((name.clone(), read.clone()));
             }
@@ -3105,7 +3124,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
                     _ => false,
                 }
             }
-            if !fresh_keys(&node.value()) {
+            if !fresh_keys(&value) {
                 self.snapshot_aliases
                     .extend(aliased.into_iter().map(|read| (name.clone(), read)));
                 self.snapshot_derived
@@ -3489,7 +3508,8 @@ impl ClassConsts {
                 }
                 continue;
             }
-            let value = cw.value();
+            // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
+            let value = make_shareable_value(&cw.value()).unwrap_or_else(|| cw.value());
             if let Some(truth) = self.truthiness(&value) {
                 self.truth_values.insert(name.clone(), truth);
             }
@@ -4912,6 +4932,7 @@ fn parse_callback(
     let mut targets: Vec<Symbol> = Vec::new();
     let mut on: Option<CallbackOn> = None;
     let mut saw_on = false;
+    let mut also_on: Vec<CallbackOn> = Vec::new();
     let mut if_cond: Option<Expr> = None;
     let mut unless_cond: Option<Expr> = None;
     let mut prepend = false;
@@ -4923,40 +4944,48 @@ fn parse_callback(
                 let assoc = el.as_assoc_node()?;
                 let key = symbol_value(&assoc.key())?;
                 match key.as_str() {
-                    "on" => {
+                    // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
+                    // at all; a subset of them fires on each lifecycle it names.
+                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
+                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                        let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
+                        named.sort();
+                        named.dedup();
+                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                    }) => {
                         saw_on = true;
-                        if let Some(list) = assoc.value().as_array_node() {
-                            if !matches!(hook, CallbackHook::AfterCommit) || sugar_on.is_some() {
-                                return None;
-                            }
-                            let mut named: Vec<String> = Vec::new();
-                            for e in list.elements().iter() {
-                                named.push(symbol_value(&e)?);
-                            }
-                            if named.is_empty() {
-                                return None;
-                            }
-                            named.sort();
-                            named.dedup();
-                            match named.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                                ["create", "destroy", "update"] => {}
-                                ["create", "update"] => {
-                                    hook = CallbackHook::AfterSaveCommit;
-                                    on = None;
-                                }
-                                ["create"] => on = Some(CallbackOn::Create),
-                                ["update"] => on = Some(CallbackOn::Update),
-                                ["destroy"] => on = Some(CallbackOn::Destroy),
-                                _ => return None,
-                            }
-                        } else {
-                            on = Some(match symbol_value(&assoc.value())?.as_str() {
+                    }
+                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
+                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                        saw_on = true;
+                        let list = assoc.value().as_array_node()?;
+                        // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.
+                        if list.elements().iter().next().is_none() {
+                            return None;
+                        }
+                        for e in list.elements().iter() {
+                            let one = match symbol_value(&e)?.as_str() {
                                 "create" => CallbackOn::Create,
                                 "update" => CallbackOn::Update,
                                 "destroy" => CallbackOn::Destroy,
                                 _ => return None,
-                            });
+                            };
+                            if on.is_none() {
+                                on = Some(one);
+                            } else if on != Some(one) && !also_on.contains(&one) {
+                                also_on.push(one);
+                            }
                         }
+                    }
+                    "on" => {
+                        saw_on = true;
+                        on = Some(match symbol_value(&assoc.value())?.as_str() {
+                            "create" => CallbackOn::Create,
+                            "update" => CallbackOn::Update,
+                            "destroy" => CallbackOn::Destroy,
+                            // An unknown value is no lifecycle Rails fires.
+                            _ => return None,
+                        });
                     }
                     // `if:` / `unless:` — a zero-arity lambda/proc body
                     // (Rails `instance_exec`s it with `self` the record)
@@ -5032,7 +5061,7 @@ fn parse_callback(
         (Some(a), Some(b)) => Some(and_condition(a, negate_condition(b))),
     };
 
-    Some(Callback { hook, targets, on, condition, prepend })
+    Some(Callback { hook, targets, on, also_on, condition, prepend })
 }
 
 /// A callback's `if:`/`unless:` value → the condition expression that

@@ -38,10 +38,6 @@ use crate::ty::Ty;
 
 use super::view_to_library::{ViewArgs, ViewKey};
 
-pub fn apply_mailer_templates(app: &mut App) -> Vec<Diagnostic> {
-    apply_mailer_templates_for(app, crate::build_target::BuildTarget::Ruby)
-}
-
 pub fn apply_mailer_templates_for(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
     // Not on a strict target: `default_params` and `_prefixes` read the ruby family's ActionMailer runtime.
     let ruby_family = target.has_runtime_relation();
@@ -452,7 +448,7 @@ fn synthesize_lookup(
     }
     let cases = if whens.is_empty() { String::new() } else { format!("      case \"#{{dir}}/#{{name}}\"\n{whens}      end\n") };
     let src = format!(
-        "class {class}\n  def {LOOKUP}(headers = {{}}, &block)\n    raise NotImplementedError, \"a block given to mail chooses its parts, which is not modeled\" if block\n    name = (headers[:template_name] || action_name).to_s\n    given = headers[:template_path]\n    dirs = given.nil? ? [{dir:?}] : (given.is_a?(Array) ? given : [given])\n    text = nil\n    html = nil\n    found = headers.key?(:body)\n    dirs.each do |dir|\n      next if found\n{cases}    end\n    raise ActionView::MissingTemplate, \"Missing template #{{name}} in #{{dirs.join(\", \")}}\" unless found\n    mail(__rh_defaults.merge(headers.reject {{ |key, _| key == :template_name || key == :template_path }}), text, html)\n  end\nend\n",
+        "class {class}\n  def {LOOKUP}(headers = {{}}, &block)\n    return message if @_mail_was_called && headers.empty? && block.nil?\n    raise NotImplementedError, \"a block given to mail chooses its parts, which is not modeled\" if block\n    name = (headers[:template_name] || action_name).to_s\n    given = headers[:template_path]\n    dirs = given.nil? ? [{dir:?}] : (given.is_a?(Array) ? given : [given])\n    text = nil\n    html = nil\n    found = headers.key?(:body)\n    dirs.each do |dir|\n      next if found\n{cases}    end\n    raise ActionView::MissingTemplate, \"Missing template #{{name}} in #{{dirs.join(\", \")}}\" unless found\n    mail(__rh_defaults.merge(headers.reject {{ |key, _| key == :template_name || key == :template_path }}), text, html)\n  end\nend\n",
         class = lookup.class,
         dir = lookup.dirs.own,
     );

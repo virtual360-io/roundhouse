@@ -608,6 +608,24 @@ module Rails
       false
     end
 
+    # ActionMailer's delivery settings, Rails' defaults; ingest lifts an app's `config.action_mailer.*` per environment
+    # over them (`lift_read_framework_settings`).
+    def action_mailer_delivery_method
+      :smtp
+    end
+
+    def action_mailer_smtp_settings
+      { address: "localhost", port: 25, domain: "localhost.localdomain", user_name: nil, password: nil, authentication: nil, enable_starttls_auto: true }
+    end
+
+    def action_mailer_raise_delivery_errors
+      true
+    end
+
+    def action_mailer_perform_deliveries
+      true
+    end
+
     def active_support_escape_js_separators_in_json
       false
     end

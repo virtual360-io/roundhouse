@@ -1576,3 +1576,27 @@ fn a_devise_user_signs_in_through_omniauth_over_http_natively() {
     let (me, _) = server.request_with_set_cookies("GET", "/account/me", &[("Cookie", cookie.as_str())], "");
     assert_eq!(me.body, "developer|dev@example.com|dev@example.com", "{}", server.log());
 }
+
+/// forem's mailers: `ApplicationMailer` and a `DeviseMailer < Devise::Mailer` both include a concern whose after_action
+/// chooses the app's delivery class. `Devise::Mailer`'s superclass is `Devise.parent_mailer.constantize`, the
+/// `"ActionMailer::Base"` Devise's `@@parent_mailer` holds, so `DeviseMailer` is a mailer and the concern's `message`
+/// is the mail on both. The reset mail goes through the class, as in Rails 8.1.4 with Devise 4.9.4.
+#[test]
+fn a_devise_mailer_subclass_takes_its_concern_s_delivery_class() {
+    let deliverable = "module Deliverable\n  extend ActiveSupport::Concern\n\n  included do\n    after_action :route_delivery\n  end\n\n  def route_delivery\n    return unless @_mail_was_called\n\n    message.delivery_method(DeliveryMethods::Api, { tag: action_name })\n  end\nend\n";
+    let api = "module DeliveryMethods\n  class Api\n    attr_accessor :settings\n\n    def initialize(options = {})\n      self.settings = options\n    end\n\n    def deliver!(mail)\n      puts \"api #{mail.to.first} #{mail.subject} #{settings[:tag]}\"\n    end\n  end\nend\n";
+    let script = RACK_RESET.split("_, _, mailed = req(").next().unwrap().to_string();
+    let run = app(":database_authenticatable, :recoverable, :validatable", RECOVERABLE_ROUTES)
+        .write("app/controllers/accounts_controller.rb", RESETS)
+        .write("app/mailers/concerns/deliverable.rb", deliverable)
+        .write("app/services/delivery_methods/api.rb", api)
+        .write("app/mailers/application_mailer.rb", "class ApplicationMailer < ActionMailer::Base\n  include Deliverable\n  default from: \"from@example.com\"\nend\n")
+        .write("app/mailers/devise_mailer.rb", "class DeviseMailer < Devise::Mailer\n  include Deliverable\nend\n")
+        .write(
+            "config/initializers/devise.rb",
+            "Devise.setup do |config|\n  config.mailer_sender = \"please-change-me@example.com\"\n  config.mailer = \"DeviseMailer\"\n  require \"devise/orm/active_record\"\nend\n",
+        )
+        .run_ruby(&(script + "puts \"requested\"\n"));
+    run.assert_passes();
+    assert!(run.stdout.contains("api a@example.com Reset password instructions reset_password_instructions\n"), "{}", run.stdout);
+}

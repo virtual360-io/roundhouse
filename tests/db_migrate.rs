@@ -7,6 +7,8 @@
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
 
 use roundhouse::emit::shared::schema_sql::render_migration_step;
 use roundhouse::ingest::schema::{record_migration, MigrationFold};
@@ -452,6 +454,8 @@ raise "nothing pending" unless m.pending(all).empty?
 more = all + [["20991231000001", "", "ALTER TABLE articles ADD COLUMN subtitle TEXT NOT NULL DEFAULT ''"]]
 raise "one applied" unless m.migrate(more, "development") == 1
 raise "recorded" unless m.applied_versions.include?("20991231000001")
+# A pending list read before another db:migrate applied it: under the lock the version is found, and nothing runs.
+raise "a version recorded by then runs nothing" unless m.run_migration("20991231000001", ["ALTER TABLE articles ADD COLUMN subtitle TEXT NOT NULL DEFAULT ''"]) == false
 raise "current_version: #{m.current_version}" unless m.current_version == 20991231000001
 raise "migrations_paths" unless m.migrations_paths == ["db/migrate"]
 raise "column" unless ActiveRecord.adapter.select_rows("SELECT subtitle FROM articles").is_a?(Array)
@@ -500,7 +504,7 @@ raise "subtitle: #{columns.inspect}" unless columns.include?("subtitle")
             "db/migrate/20991231000001_add_subtitle_to_articles.rb",
             "class AddSubtitleToArticles < ActiveRecord::Migration[8.1]\n  def change\n    add_column :articles, :subtitle, :string\n  end\nend\n",
         )
-        .run_ruby(&script)
+        .run_ruby_development(&script)
         .assert_passes();
 }
 
@@ -651,6 +655,7 @@ end
         .stderr(std::process::Stdio::piped())
         .spawn()
     else {
+        prerequisite::missing("sqlite3, which this check runs the migrations with");
         return;
     };
     use std::io::Write;

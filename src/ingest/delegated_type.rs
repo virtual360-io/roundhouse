@@ -419,6 +419,7 @@ fn expand(decl: Declaration, leading_comments: &[Comment]) -> Vec<ModelBodyItem>
                 hook: CallbackHook::BeforeDestroy,
                 targets: vec![Symbol::from(destroyer.as_str())],
                 on: None,
+                also_on: Vec::new(),
                 condition: None,
                 prepend: false,
             },

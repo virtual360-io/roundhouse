@@ -940,6 +940,11 @@ impl<'a> Gems<'a> {
         for class in app.gem_middlewares.iter().chain(&app.app_outermost_middlewares) {
             consts.push((None, class.clone()));
         }
+        // The runtime's delivery calls the dispatch a root mailer gets (`ingest::mail_delivery_classes`), a gem's
+        // (`Devise::Mailer`) too, though no code of the app names it.
+        if app.library_classes.iter().any(|c| c.methods.iter().any(|m| m.name.as_str() == "__deliver_through")) {
+            calls.push((Target::Any, "__deliver_through".to_string()));
+        }
         // Then Rails finalizes the routes (`ActionDispatch::Routing::RouteSet.finalize_app!`), which a gem prepends to.
         if !app.gem_middlewares.is_empty() {
             calls.push((Target::Any, "finalize!".to_string()));
@@ -2247,8 +2252,16 @@ mod tests {
     fn edit(dir: &Path, path: &str, find: &str, replace: &str) {
         let full = dir.join(path);
         let text = std::fs::read_to_string(&full).unwrap();
-        assert_eq!(text.matches(find).count(), 1, "{find:?} in {path}");
-        std::fs::write(full, text.replacen(find, replace, 1)).unwrap();
+        // Not the anchor as written: the generated lock takes the newest `debug`, so `debug (1.11.1)` reads as its own.
+        let held = text.lines().find(|l| l.starts_with("    debug (") && l.ends_with(')')).map(|l| format!("{l}\n"));
+        let (find, replace) = match held {
+            Some(held) if path.ends_with("Gemfile.lock") => {
+                (find.replace("    debug (1.11.1)\n", &held), replace.replace("    debug (1.11.1)\n", &held))
+            }
+            _ => (find.to_string(), replace.to_string()),
+        };
+        assert_eq!(text.matches(find.as_str()).count(), 1, "{find:?} in {path}");
+        std::fs::write(full, text.replacen(find.as_str(), &replace, 1)).unwrap();
     }
 
     fn reached(app: &App) -> Reached {

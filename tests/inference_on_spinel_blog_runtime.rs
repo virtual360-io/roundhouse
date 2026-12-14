@@ -763,10 +763,38 @@ fn untyped_subexpressions_baseline() {
     // and its argument (+2), vars on this RBS-less probe (all in
     // active_record/connection.rb); with connection.rbs the RBS-paired
     // gate stays fully typed.
-    // MEASURED 1577 on the merge of both (1562 + 7 + 4, and +4 more where
-    // the two touch the same rollback path, all in active_record/connection.rb);
-    // `runtime_src_integration` stays fully typed.
-    const CEILING: usize = 1577;
+    // MEASURED 1568 on `Relation#count_of` (1566): nothing in the runtime calls it, so its `column` parameter reads
+    // as untyped on this RBS-less probe (+2, in active_record/relation.rb); relation.rbs types it.
+    // MEASURED 1569 on `changed_attributes` (1568): the ruby family's walks
+    // each pending pair and passes the block's `name` to the Hash write
+    // (+1), a var on this RBS-less probe; connection.rbs types it.
+    // MEASURED 1568 on a preload batch's own SELECT (1566): the batch marks
+    // its rich-text conditions through `Relation.marked_literal`, which now
+    // holds `Relation#bind_literal`'s body; the instance method hands its
+    // untyped `val` on and the class method reads it (+2 in
+    // active_record/relation.rb) on this RBS-less probe; relation.rbs
+    // declares both for the RBS-paired gate.
+    // MEASURED 1574 on #2630's follow-ups (1568): `count_of` tests its `column` for a Symbol or String, `more_than?`'s
+    // window guard compares `n`, and `_as_json_only` / `attribute_names` read the declared attribute names beside the
+    // columns through `_attribute_api_read`, parameters and block locals that read as untyped on this RBS-less probe
+    // (+6, in active_record/relation.rb and connection.rb); the RBS-paired gate stays fully typed.
+    // MEASURED 1575 on merging main e7be1d3481 (main's 1569, this branch's +6 above); the RBS-paired gate stays fully typed.
+    // MEASURED 1577 on merging main e033b22905 (main's 1571, this branch's +6 above); the RBS-paired gate stays fully typed.
+    // MEASURED 1584 on a rolled-back record's after_rollback (#2701, 1577): `_rolled_back(kind, run_callback, pass)`
+    // reads its three unseeded parameters and `_rollback_enlisted` threads the callback's error through the entries
+    // (+7); the RBS-paired gate stays fully typed.
+    // MEASURED 1602 on running each record's after_rollback before any of its entries is restored (1584):
+    // `_rollback_enlisted` groups the entries by record and `_kinds_of`, `_rolled_back(kinds, run_callback)` and
+    // `_restore_kinds` read their unseeded parameters and block locals (+18, in active_record/connection.rb); the
+    // RBS-paired gate stays fully typed.
+    // MEASURED 1614 on keeping the rollback order of each record's first callback-bearing entry and recounting a
+    // migration applied under the write lock (1602): `_rollback_enlisted`'s first pass over the untyped entries (+10,
+    // active_record/connection.rb) and `migrate`'s `applied` from `run_migration` (+2, active_record/migrator.rb); the
+    // RBS-paired gate stays fully typed.
+    // MEASURED 1616 with the column dirty affixes beside them: `attribute_change` reads the pending pair's two halves
+    // (+2); the RBS-paired gate stays fully typed.
+    // MEASURED 1627 on v360-once-all-prs merged with origin/main (3262f25da).
+    const CEILING: usize = 1627;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

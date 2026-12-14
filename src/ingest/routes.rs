@@ -534,6 +534,9 @@ fn refused_route_diagnostics(entries: &[RouteSpec], source: &[u8], file: &str) -
         for (key, (_, span)) in &route.param_defaults {
             let segment = route.path_params.iter().take(route.required_params).any(|p| p == key);
             let kept = key == crate::lower::routes::FORMAT_REQUIRED_KEY
+                || key == crate::lower::routes::SCOPE_FORMAT_KEY
+                || key == crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY
+                || key == crate::dialect::FORMAT_REQUIREMENT
                 || if key == "format" { route.format.is_some() && !segment } else { segment };
             // A scope's default reaches every route under it; refuse it once at its source.
             if !kept && defaults_seen.insert((*span, key.clone())) {
@@ -622,6 +625,21 @@ fn note_required_format(
         file: file.into(),
         message: format!("route scope option: {detail}"),
     });
+}
+
+/// `namespace :api, format: "json"`: Rails' `match` takes `@scope[:format]`
+/// for a route that names none, so each route inside answers json and holds
+/// an extension to it, as a route's own `format: "json"` does. Recorded on
+/// the scope's defaults: `SCOPE_FORMAT_KEY` for the forced format (an explicit
+/// `defaults: { format: }` wins over it), `(.:format)` for the requirement
+/// (`lower::routes::with_format_requirement`).
+fn note_scope_format(value: &ruby_prism::Node<'_>, file: &str, defaults: &mut IndexMap<Symbol, (String, Span)>) -> bool {
+    let Some(format) = string_value(value) else { return false };
+    let Some(requirement) = plain_literal_source(&format) else { return false };
+    let span = super::util::node_span(value, file);
+    defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_KEY), (format, span));
+    defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (requirement, span));
+    true
 }
 
 /// A route whose endpoint is Ruby the router cannot run (a lambda, a proc,
@@ -1492,10 +1510,36 @@ fn ingest_route_stmts<'pr>(
             if let Some(block_node) = call.block() {
                 if let Some(block) = block_node.as_block_node() {
                     if let Some(inner_body) = block.body() {
-                        let mask = (method == "constraints").then(|| call.arguments().map_or(Some(IndexMap::new()), |a| {
-                            let plain = a.arguments().iter().all(|arg| arg.as_keyword_hash_node().map(|h| h.elements().iter().collect::<Vec<_>>()).or_else(|| arg.as_hash_node().map(|h| h.elements().iter().collect())).is_some_and(|els| els.iter().all(|el| el.as_assoc_node().and_then(|x| symbol_value(&x.key())).is_some())));
-                            plain.then(|| block_constraints_hash(&a, file).ok().unwrap_or_default().into_iter().map(|(k, v)| (k, Some(v))).collect())
-                        })).unwrap_or_else(|| Some(IndexMap::new()));
+                        // Evaluate `constraints(...)` arguments ONCE before
+                        // walking the block body so a reassignment inside the
+                        // block (`re = /[0-9]+/`) cannot retroactively alter
+                        // the block's captured constraint or suppress an error.
+                        let captured_constraints = (method == "constraints").then(|| {
+                            call.arguments().map(|a| {
+                                let plain = a.arguments().iter().all(|arg| {
+                                    arg.as_keyword_hash_node()
+                                        .map(|h| h.elements().iter().collect::<Vec<_>>())
+                                        .or_else(|| arg.as_hash_node().map(|h| h.elements().iter().collect()))
+                                        .is_some_and(|els| {
+                                            els.iter().all(|el| {
+                                                el.as_assoc_node().and_then(|x| symbol_value(&x.key())).is_some()
+                                            })
+                                        })
+                                });
+                                let eval_res = block_constraints_hash(&a, file)
+                                    .and_then(|c| block_request_guard(&a, file).map(|g| (c, g)));
+                                (plain, eval_res)
+                            })
+                        });
+                        let mask = match &captured_constraints {
+                            None | Some(None) => Some(IndexMap::new()),
+                            Some(Some((plain, eval_res))) => plain.then(|| {
+                                eval_res
+                                    .as_ref()
+                                    .map(|(c, _)| c.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect())
+                                    .unwrap_or_default()
+                            }),
+                        };
                         let mut inner = cx.push_scope_constraints(true, mask, || cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
                             ingest_route_body(inner_body, file, parent, cx)
                         }))?;
@@ -1520,22 +1564,20 @@ fn ingest_route_stmts<'pr>(
                         // Survey recovery matches the per-entry path below:
                         // record the gap, drop THIS block's children, keep
                         // sibling routes outside the block.
-                        if method == "constraints" {
-                            match call.arguments() {
+                        if let Some(captured) = captured_constraints {
+                            match captured {
                                 None => entries.extend(inner),
-                                Some(args) => match block_constraints_hash(&args, file).and_then(|c| block_request_guard(&args, file).map(|g| (c, g))) {
-                                    Ok((block_constraints, guard)) => {
-                                        merge_outer_constraints(&mut inner, &block_constraints);
-                                        match guard {
-                                            Some(guard) => entries.push(RouteSpec::Guarded { guard, entries: inner }),
-                                            None => entries.extend(inner),
-                                        }
+                                Some((_, Ok((block_constraints, guard)))) => {
+                                    merge_outer_constraints(&mut inner, &block_constraints);
+                                    match guard {
+                                        Some(guard) => entries.push(RouteSpec::Guarded { guard, entries: inner }),
+                                        None => entries.extend(inner),
                                     }
-                                    Err(err) if super::survey::is_active() => {
-                                        super::survey::record(&err);
-                                    }
-                                    Err(err) => return Err(err),
-                                },
+                                }
+                                Some((_, Err(err))) if super::survey::is_active() => {
+                                    super::survey::record(&err);
+                                }
+                                Some((_, Err(err))) => return Err(err),
                             }
                         } else {
                             entries.extend(inner);
@@ -1625,7 +1667,9 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
                         || pair.value().as_true_node().is_some()
                         || pair.value().as_regular_expression_node().is_some()
                         || (matches!(method, "scope" | "namespace" | "resources" | "resource")
-                            && pair.value().as_false_node().is_some())),
+                            && pair.value().as_false_node().is_some())
+                        || (matches!(method, "scope" | "namespace")
+                            && string_value(&pair.value()).is_some_and(|v| plain_literal_source(&v).is_some()))),
                 Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some_and(|(rx, unsupported_modifiers)| !unsupported_modifiers && scope_constraint_supported(&rx)))) => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
                     && pair.value().as_hash_node().is_some_and(|hash| hash.elements().iter().all(&default_kept)),
@@ -3199,6 +3243,9 @@ fn ingest_namespace_route(
                 let Some(key) = symbol_value(&assoc.key()) else { continue };
                 let value = assoc.value();
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
+                if key == "format" && note_scope_format(&value, file, &mut defaults) {
+                    continue;
+                }
                 if key == "defaults" {
                     parse_scope_defaults(&value, file, &mut defaults);
                     continue;
@@ -3271,6 +3318,7 @@ fn ingest_scope_route(
     let mut seen_keys: HashSet<String> = HashSet::default();
     let mut mask_all = false;
     let mut format_false = false;
+    let mut constrained_format: Option<String> = None;
     let guard = request_guard(call, file)?;
     if let Some(args) = call.arguments() {
         for (idx, arg) in args.arguments().iter().enumerate() {
@@ -3298,22 +3346,29 @@ fn ingest_scope_route(
                     // campfire calls `user_profile_url` with no argument.
                     "defaults" => parse_scope_defaults(&value, file, &mut defaults),
                     "constraints" => match value.as_hash_node() {
-                        Some(h) => for el in h.elements().iter() {
-                            let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
-                            if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
-                                let sym = Symbol::from(k.as_str());
-                                frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
+                        Some(h) => {
+                            let is_format = |e: &ruby_prism::Node<'_>| e.as_assoc_node().and_then(|a| symbol_value(&a.key())).is_some_and(|k| k == "format");
+                            if let Some(found) = read_param_regex_constraints(h.elements().iter().filter(is_format), file, "scope")?
+                                .shift_remove(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT))
+                            {
+                                constrained_format = Some(found);
+                            }
+                            for el in h.elements().iter() {
+                                let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
+                                if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
+                                    let sym = Symbol::from(k.as_str());
+                                    frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
+                                }
                             }
                         }
                         None => mask_all = true,
                     }
-                    "format" => {
-                        if value.as_false_node().is_some() {
-                            format_false = true;
-                        }
+                    "format" if value.as_false_node().is_some() => {
+                        format_false = true;
                     }
-                    // Router/lowering internal keys and other scope options are not segment requirements.
-                    "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
+                    "format" if note_scope_format(&value, file, &mut defaults) => {}
+                    // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
+                    "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
@@ -3322,6 +3377,12 @@ fn ingest_scope_route(
                 }
             }
         }
+    }
+    // After every option, not where it is written: Rails' `constraints: { format: }` replaces the requirement a
+    // `format: "json"` beside it forces, in either order, and leaves that default format in place.
+    if let Some(src) = constrained_format {
+        defaults.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), (src.clone(), Span::synthetic()));
+        defaults.insert(Symbol::from(crate::lower::routes::SCOPE_FORMAT_CONSTRAINT_KEY), (src, Span::synthetic()));
     }
     let mut entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
         Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
@@ -3617,12 +3678,21 @@ mod eval {
 
     use crate::ingest::util::{constant_id_str, flatten_statements};
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum HashKey {
+        Str(String),
+        Sym(String),
+        Int(i64),
+        Bool(bool),
+        Nil,
+    }
+
     #[derive(Clone, Debug)]
     pub(super) enum RVal {
         Str(String),
         Sym(String),
         Nil,
-        Hash(Vec<(String, RVal)>),
+        Hash(Vec<(HashKey, RVal)>),
         /// `%w[welcome editor_guide]`, and a local or `.freeze` of one: what a route loop walks.
         List(Vec<RVal>),
         /// `each_with_index`'s index.
@@ -3707,6 +3777,17 @@ mod eval {
 
     fn lookup(name: &str) -> Option<RVal> {
         FRAMES.with(|f| f.borrow().last().and_then(|top| top.get(name).cloned()))
+    }
+
+    fn hash_key(v: &RVal) -> Option<HashKey> {
+        match v {
+            RVal::Str(s) => Some(HashKey::Str(s.clone())),
+            RVal::Sym(s) => Some(HashKey::Sym(s.clone())),
+            RVal::Int(i) => Some(HashKey::Int(*i)),
+            RVal::Bool(b) => Some(HashKey::Bool(*b)),
+            RVal::Nil => Some(HashKey::Nil),
+            _ => None,
+        }
     }
 
     fn text(v: &RVal) -> Option<String> {
@@ -3813,12 +3894,12 @@ mod eval {
             if constant_id_str(&call.name()) == "[]" {
                 let recv = value(&call.receiver()?)?;
                 let args = call.arguments()?;
-                let key = value(&args.arguments().iter().next()?)?;
-                let key = text(&key)?;
+                let key = hash_key(&value(&args.arguments().iter().next()?)?)?;
                 return match recv {
                     RVal::Hash(pairs) => Some(
                         pairs
                             .into_iter()
+                            .rev()
                             .find(|(k, _)| *k == key)
                             .map(|(_, v)| v)
                             .unwrap_or(RVal::Nil),
@@ -3842,7 +3923,7 @@ mod eval {
         let mut out = Vec::new();
         for el in elements {
             let assoc = el.as_assoc_node()?;
-            let key = text(&value(&assoc.key())?)?;
+            let key = hash_key(&value(&assoc.key())?)?;
             out.push((key, value(&assoc.value()).unwrap_or(RVal::Unknown)));
         }
         Some(RVal::Hash(out))
@@ -4359,6 +4440,10 @@ fn ingest_explicit_route(
                                 });
                             }
                             constraints.insert(Symbol::from(crate::dialect::FORMAT_REQUIREMENT), crate::dialect::FORMAT_NONE.to_string());
+                            constraints.insert(Symbol::from(crate::lower::routes::FORMAT_OPTION_GIVEN), String::new());
+                        } else if value.as_nil_node().is_none() {
+                            // Not nil: Rails' `map_match` takes the scope's format for a nil one as for an absent one.
+                            constraints.insert(Symbol::from(crate::lower::routes::FORMAT_OPTION_GIVEN), String::new());
                         }
                     }
                     // `get "login" => "static#show", :id => "login"`: Rails' `normalize_defaults` takes every option that is not a Regexp as a default.

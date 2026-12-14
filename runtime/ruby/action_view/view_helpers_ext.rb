@@ -345,31 +345,49 @@ module ActionView
     end
 
     def self.build_select_tag(name, option_tags, opts, trusted_options)
-      if option_tags.is_a?(Hash) && opts.empty?
-        opts = option_tags
-        option_tags = nil
-      end
       orig_name = name.to_s
       include_blank = nil
       prompt = nil
       has_include_blank = false
       has_prompt = false
-      extra = {}
-      opts.to_h.each do |k, v|
-        sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
-        if sym == :include_blank
-          has_include_blank = true
-          include_blank = v
-        elsif sym == :prompt
-          has_prompt = true
-          prompt = v
-        else
-          extra[sym] = v
+      multiple = false
+      has_custom_name = false
+      attrs = { name: orig_name, id: sanitize_to_id(orig_name) }
+      if option_tags.is_a?(Hash) && opts.empty?
+        option_tags.each do |k, v|
+          sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
+          if sym == :include_blank
+            has_include_blank = true
+            include_blank = v
+          elsif sym == :prompt
+            has_prompt = true
+            prompt = v
+          else
+            multiple = true if sym == :multiple && v
+            has_custom_name = true if sym == :name
+            attrs[sym] = v
+          end
+        end
+        option_tags = nil
+      else
+        opts.each do |k, v|
+          sym = k.is_a?(Symbol) ? k : k.to_s.to_sym
+          if sym == :include_blank
+            has_include_blank = true
+            include_blank = v
+          elsif sym == :prompt
+            has_prompt = true
+            prompt = v
+          else
+            multiple = true if sym == :multiple && v
+            has_custom_name = true if sym == :name
+            attrs[sym] = v
+          end
         end
       end
-      html_name = (extra[:multiple] && !orig_name.end_with?("[]")) ? (orig_name + "[]") : orig_name
-      attrs = { name: html_name, id: sanitize_to_id(orig_name) }
-      extra.each { |k, v| attrs[k] = v }
+      if multiple && !has_custom_name && !orig_name.end_with?("[]")
+        attrs[:name] = orig_name + "[]"
+      end
       body = +""
       if has_prompt && prompt
         prompt_label = prompt.is_a?(String) ? prompt : "Please select"
@@ -383,11 +401,13 @@ module ActionView
         end
       end
       unless option_tags.nil?
-        already_safe = trusted_options || option_tags.is_a?(SafeOptionTags)
-        body = body + (already_safe ? option_tags.to_s : html_escape(option_tags.to_s))
+        if trusted_options || option_tags.is_a?(SafeOptionTags)
+          body = body + option_tags.to_s
+        else
+          body = body + html_escape(option_tags.to_s)
+        end
       end
-      rendered = "<select#{render_attrs(attrs)}>#{body}</select>"
-      rendered.respond_to?(:html_safe) ? rendered.html_safe : rendered
+      raw("<select#{render_attrs(attrs)}>#{body}</select>")
     end
 
     def self.number_with_precision(value, options = {})

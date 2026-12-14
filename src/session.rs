@@ -119,6 +119,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if ruby_family {
         app.native_library_keywords = true;
+        app.partial_rows = true;
         app.native_data_super_keywords = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
         app.native_object_extend = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
         app.pins_unresolved_params = true;
@@ -139,6 +140,10 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
             }
         }
     }
+    // CRuby keeps `Ractor.make_shareable` and `&Ractor.shareable_proc` as written; no other target has `Ractor` (JRuby never shipped it, Spinel's is unchecked).
+    if target != crate::build_target::BuildTarget::Ruby {
+        crate::lower::ractor_shareable::lower(app);
+    }
     if target.stores_array_columns() {
         crate::lower::array_columns::store_arrays(app);
     }
@@ -156,6 +161,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found.extend(crate::ingest::each_validator::expand(app, target.as_str()));
         found.extend(crate::ingest::mailer_helpers::apply(app, target.as_str()));
         found.extend(crate::ingest::mailer_callbacks::expand(app, target.as_str()));
+        crate::ingest::mail_delivery_classes::expand(app);
         found
     } else {
         let mut found = crate::ingest::each_validator::refuse(app, target.as_str());

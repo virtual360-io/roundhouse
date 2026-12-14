@@ -134,7 +134,7 @@ pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
         fold_delayed_enqueues(body, &delay_folds, &mut delayed);
     });
     diags.extend(super::sidekiq_native::rejected_diagnostics(&native));
-    for worker in &refused_folds.workers {
+    for worker in refused_folds.workers.union(&refused_folds.splatted) {
         if let Some(own) = own_async.get(worker) {
             diags.push(super::sidekiq_native::own_perform_async_error(worker, own));
         }

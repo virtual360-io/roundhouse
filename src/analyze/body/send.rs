@@ -38,6 +38,23 @@ pub(super) fn literal_array_extreme_ty(recv: &Expr, method: &Symbol, args: &[Exp
     Some((**elem).clone().strip_nil())
 }
 
+/// `URI::RFC2396_PARSER.extract` with a block yields each URL and answers nil.
+/// A literal block (or `&:sym`) is a Lambda here; a forwarded `&blk` may be
+/// nil at runtime, which answers the URLs, so it can be either.
+pub(super) fn uri_extract_block_ty(recv_ty: Option<&Ty>, method: &Symbol, block: Option<&Expr>) -> Option<Ty> {
+    let block = block?;
+    // A parser that may be nil is still the parser where the call returns.
+    if method.as_str() != "extract"
+        || !matches!(recv_ty?.clone().strip_nil(), Ty::Class { id, .. } if id.0.as_str() == "URI::RFC2396_Parser")
+    {
+        return None;
+    }
+    if matches!(&*block.node, ExprNode::Lambda { .. }) {
+        return Some(Ty::Nil);
+    }
+    Some(union_of(Ty::Array { elem: std::sync::Arc::new(Ty::Str) }, Ty::Nil))
+}
+
 fn definitely_present(ty: &Ty) -> bool {
     match ty {
         Ty::Nil | Ty::Bottom | Ty::Untyped | Ty::Var { .. } => false,
@@ -831,6 +848,25 @@ impl<'a> BodyTyper<'a> {
             }
             return new_ctx;
         }
+        // The sidekiq-bulk gem's `Worker.push_bulk(items) { |item| … }` yields each of `items`, as `items.each` would
+        // (`lower::sidekiq_native` folds it to that loop).
+        if class_object_receiver
+            && method.as_str() == "push_bulk"
+            && let Some(Ty::Class { id, .. }) = recv_ty
+            && self.classes().get(id).is_some_and(|c| c.class_methods.contains_key(&Symbol::from("perform_async")))
+            && !self.source_class_side(id, method)
+            && let (Some(name), Some(items)) = (params.first(), args.first())
+            // Not a Hash's: its one block parameter is the whole pair, where `each`'s first parameter is the key.
+            && matches!(items.ty, Some(Ty::Array { .. }))
+            && let Some(item) = items
+                .ty
+                .as_ref()
+                .and_then(|t| self.block_params_for(Some(t), &Symbol::from("each"), false))
+                .and_then(|v| v.into_iter().next())
+        {
+            new_ctx.local_bindings.insert(name.clone(), item);
+            return new_ctx;
+        }
         // Untyped receiver: bind every block param to `Untyped` (the
         // gradual choice extends to the destructured params). Without
         // this, `untyped_hash.each { |k, v| ... }` would give k=Untyped
@@ -1534,7 +1570,7 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Whether source defines `method` on `of`'s instances (own, included or inherited), harvested or not.
-    fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
+    pub(super) fn declares_instance_method(&self, of: &ClassId, method: &Symbol) -> bool {
         let mut stack = vec![of];
         let mut seen = crate::det::HashSet::default();
         while let Some(id) = stack.pop() {
@@ -1633,10 +1669,10 @@ impl<'a> BodyTyper<'a> {
         const EXCEPTION_METHODS: &[&str] = &["message", "backtrace", "backtrace_locations", "full_message", "detailed_message", "cause", "set_backtrace", "exception"];
         let mut current = Some(of.clone());
         for _ in 0..32 {
-            let Some(id) = current else { return !crate::emit::audit::OBJECT_METHODS.contains(&method.as_str()) };
+            let Some(id) = current else { return !crate::ruby_core::instance_methods::object_reaches_with_stdlib(method.as_str()) };
             let Some(cls) = self.classes().get(&id) else {
                 return CORE.contains(&id.0.as_str().trim_start_matches("::"))
-                    && !crate::emit::audit::OBJECT_METHODS.contains(&method.as_str())
+                    && !crate::ruby_core::instance_methods::object_reaches_with_stdlib(method.as_str())
                     && !EXCEPTION_METHODS.contains(&method.as_str());
             };
             // Not settled past a module the program does not define, or a `method_missing`: either may answer it.
@@ -4493,6 +4529,15 @@ pub(super) fn record_method(
         }
         "length" | "size" | "count" => Ty::Int,
         "empty?" | "any?" => Ty::Bool,
+        "key?" | "has_key?" | "include?" | "member?" if args.len() == 1 => Ty::Bool,
+        "to_h" if args.is_empty() => Ty::Hash {
+            key: std::sync::Arc::new(Ty::Str),
+            value: std::sync::Arc::new(if row.fields.is_empty() {
+                Ty::Untyped
+            } else {
+                union_many(row.fields.values().cloned().collect())
+            }),
+        },
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Sym) },
         _ => {
             let key_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() };

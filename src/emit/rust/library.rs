@@ -213,6 +213,12 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                         | "to_param"
                         | "controller_name"
                         | "controller_path"
+                        // The model shim's save/destroy fire these through `self`, whatever their body reads.
+                        | "after_create_commit"
+                        | "after_update_commit"
+                        | "after_destroy_commit"
+                        | "after_save_commit"
+                        | "after_commit"
                 )
         })
         .map(|m| m.name.as_str().to_string())

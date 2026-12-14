@@ -36,7 +36,7 @@ use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 
-use super::util::{constant_id_str, flatten_statements, node_span};
+use super::util::{constant_id_str, flatten_statements, node_span, shareable_proc_block};
 use super::ingest_expr;
 
 /// One element's key: what the loop parameter reads as.
@@ -44,12 +44,14 @@ use super::ingest_expr;
 enum Key {
     Sym(String),
     Str(String),
+    /// An element of an Integer Range, and its decimal text.
+    Int(i64, String),
 }
 
 impl Key {
     fn text(&self) -> &str {
         match self {
-            Key::Sym(s) | Key::Str(s) => s,
+            Key::Sym(s) | Key::Str(s) | Key::Int(_, s) => s,
         }
     }
 
@@ -57,6 +59,7 @@ impl Key {
         let value = match self {
             Key::Sym(s) => Literal::Sym { value: Symbol::from(s.as_str()) },
             Key::Str(s) => Literal::Str { value: s.clone() },
+            Key::Int(i, _) => Literal::Int { value: *i },
         };
         Expr::new(span, ExprNode::Lit { value })
     }
@@ -338,10 +341,10 @@ fn literal_entries(value: &Node<'_>) -> Option<Entries> {
                 .and_then(|e| e.as_symbol_node())
                 .map(|s| String::from_utf8_lossy(s.unescaped()).into_owned())?;
             let Entries::Array(keys) = literal_entries(&call.receiver()?)? else { return None };
-            let text = |k: &Key| match k {
-                Key::Sym(t) | Key::Str(t) => t.clone(),
-            };
+            let text = |k: &Key| k.text().to_string();
             return match to.as_str() {
+                // Not an Integer's: it has no `to_sym`, and the loop raises NoMethodError.
+                "to_sym" if keys.iter().any(|k| matches!(k, Key::Int(..))) => None,
                 "to_sym" => Some(Entries::Array(keys.iter().map(|k| Key::Sym(text(k))).collect())),
                 "to_s" => Some(Entries::Array(keys.iter().map(|k| Key::Str(text(k))).collect())),
                 _ => None,
@@ -355,12 +358,33 @@ fn literal_entries(value: &Node<'_>) -> Option<Entries> {
     if let Some(array) = value.as_array_node() {
         return array.elements().iter().map(|e| literal_key(&e)).collect::<Option<Vec<_>>>().map(Entries::Array);
     }
+    if let Some(range) = integer_range(value) {
+        return Some(Entries::Array(range.map(|i| Key::Int(i, i.to_string())).collect()));
+    }
     let hash = value.as_hash_node()?;
     hash.elements()
         .iter()
         .map(|e| literal_key(&e.as_assoc_node()?.key()))
         .collect::<Option<Vec<_>>>()
         .map(Entries::Hash)
+}
+
+/// `(1..5)` / `(1...6)`: an Integer Range written with literal ends. Not a
+/// longer one: each element is a method of its own.
+fn integer_range(value: &Node<'_>) -> Option<std::ops::RangeInclusive<i64>> {
+    const MAX_ELEMENTS: i64 = 64;
+    let inner = match value.as_parentheses_node() {
+        Some(parens) => {
+            let body: Vec<Node<'_>> = flatten_statements(parens.body()?);
+            let [only] = body.as_slice() else { return None };
+            only.as_range_node()?
+        }
+        None => value.as_range_node()?,
+    };
+    let end_of = |n: Option<Node<'_>>| super::util::integer_value(&n?);
+    let (first, last) = (end_of(inner.left())?, end_of(inner.right())?);
+    let last = if inner.is_exclude_end() { last.checked_sub(1)? } else { last };
+    (last.checked_sub(first)? >= 0 && last - first < MAX_ELEMENTS).then_some(first..=last)
 }
 
 /// A recognized loop: what it iterates and the `define_method`s it runs.
@@ -404,6 +428,13 @@ fn defining_call(call: &CallNode<'_>, singletons: bool) -> Option<bool> {
     }
 }
 
+/// A defining call's literal block, written in place or wrapped
+/// (`define_method(name, &Ractor.shareable_proc { … })`).
+fn define_block<'pr>(define: &CallNode<'pr>) -> Option<ruby_prism::BlockNode<'pr>> {
+    let block = define.block()?;
+    block.as_block_node().or_else(|| shareable_proc_block(&block).filter(|_| constant_id_str(&define.name()) == "define_method"))
+}
+
 fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros: bool, singletons: bool) -> Option<Plan<'pr>> {
     let call = stmt.as_call_node()?;
     if constant_id_str(&call.name()) != "each" || call.arguments().is_some() {
@@ -437,7 +468,7 @@ fn plan<'pr>(stmt: &Node<'pr>, file: &str, named: &HashSet<String>, allow_macros
         let c = s.as_call_node()?;
         if let Some(on_class) = defining_call(&c, singletons) {
             if !(c.arguments().is_some_and(|a| a.arguments().iter().count() == 1)
-                && c.block().is_some_and(|b| b.as_block_node().is_some()))
+                && define_block(&c).is_some())
             {
                 return None;
             }
@@ -523,7 +554,7 @@ fn required_params(params: Option<Node<'_>>) -> Option<Vec<String>> {
 }
 
 fn define_ok(define: &CallNode<'_>, plan: &Plan<'_>, named: &HashSet<String>) -> bool {
-    let Some(block) = define.block().and_then(|b| b.as_block_node()) else { return false };
+    let Some(block) = define_block(define) else { return false };
     let Some(params) = required_params(block.parameters()) else { return false };
     let loop_params: Vec<&str> = std::iter::once(plan.key_param.as_str()).chain(plan.value_param.as_deref()).collect();
     if params.iter().any(|p| loop_params.contains(&p.as_str())) {
@@ -830,7 +861,7 @@ fn unroll_with(
     for (define, on_class) in &plan.defines {
         let receiver = if *on_class { MethodReceiver::Class } else { receiver };
         let names = plan_names(define, &plan)?;
-        let block = define.block()?.as_block_node()?;
+        let block = define_block(define)?;
         let params: Vec<Param> = required_params(block.parameters())?
             .into_iter()
             .map(|p| Param::positional(Symbol::from(p.as_str())))
@@ -908,6 +939,7 @@ fn literal_interpolation(expr: &Expr) -> Option<String> {
             crate::expr::InterpPart::Expr { expr } => match &*expr.node {
                 ExprNode::Lit { value: Literal::Str { value } } => text.push_str(value),
                 ExprNode::Lit { value: Literal::Sym { value } } => text.push_str(value.as_str()),
+                ExprNode::Lit { value: Literal::Int { value } } => text.push_str(&value.to_string()),
                 _ => return None,
             },
         }
@@ -980,4 +1012,37 @@ pub(super) fn name_spans(stmt: &Node<'_>, file: &str) -> Vec<Span> {
             (constant_id_str(&c.name()) == "define_method").then(|| c.arguments()?.arguments().iter().next().map(|a| node_span(&a, file)))?
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries_of(src: &str) -> Option<Vec<String>> {
+        let parsed = ruby_prism::parse(src.as_bytes());
+        let program = parsed.node();
+        let stmt = program.as_program_node()?.statements().body().iter().next()?;
+        match literal_entries(&stmt)? {
+            Entries::Array(keys) => Some(keys.iter().map(|k| k.text().to_string()).collect()),
+            Entries::Hash(_) => None,
+        }
+    }
+
+    #[test]
+    fn an_integer_range_iterates_its_elements_up_to_the_cap() {
+        assert_eq!(entries_of("(1..3)").unwrap(), ["1", "2", "3"]);
+        assert_eq!(entries_of("(1...3)").unwrap(), ["1", "2"]);
+        assert_eq!(entries_of("(1..64)").map(|k| k.len()), Some(64));
+        assert!(entries_of("(1..65)").is_none());
+        assert!(entries_of("(3..1)").is_none());
+        // Not a wrapped difference: the full i64 span is refused, not read as one element.
+        assert!(entries_of("(-9223372036854775808..9223372036854775807)").is_none());
+    }
+
+    #[test]
+    fn an_integer_range_has_no_to_sym_but_has_to_s() {
+        assert!(entries_of("(1..3).map(&:to_sym)").is_none());
+        assert_eq!(entries_of("(1..2).map(&:to_s)").unwrap(), ["1", "2"]);
+        assert_eq!(entries_of("%w[a b].map(&:to_sym)").unwrap(), ["a", "b"]);
+    }
 }
