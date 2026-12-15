@@ -293,6 +293,7 @@ mod tests {
             class_attr_defaults: indexmap::IndexMap::new(),
             lexical_shadows: Vec::new(),
             shares_attributes_with_clones: false,
+            commit_callbacks_reversed: false,
             singleton_coders: Vec::new(),
             sti_subclass_names: Vec::new(),
             mixin_sends: Vec::new(),

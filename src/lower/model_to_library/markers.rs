@@ -2015,18 +2015,159 @@ fn push_symbol_callback(
             let Some(stmt) = wrap_target(target) else { return };
             fold_into_or_push_at(methods, model, hook_name, stmt, true, Some(fn_sig(vec![], Ty::Nil)));
         }
-    } else {
-        let mut body = match cb.targets.as_slice() {
-            [only] => guarded(self_call(only)),
-            targets => seq(targets.iter().map(|t| guarded(self_call(t))).collect()),
-        };
-        if matches!(cb.hook, Hook::BeforeValidation | Hook::AfterValidation) && cb.on.is_some() {
-            // Validations never run on destroy; ingest rejects this.
-            let Some(on) = cb.on else { return };
-            let Some(guarded) = guard_validation_on(body, on, span) else { return };
-            body = guarded;
+        return;
+    }
+    let mut body = match cb.targets.as_slice() {
+        [only] => guarded(self_call(only)),
+        targets => seq(targets.iter().map(|t| guarded(self_call(t))).collect()),
+    };
+    if matches!(cb.hook, Hook::BeforeValidation | Hook::AfterValidation) && cb.on.is_some() {
+        // Validations never run on destroy; ingest rejects this.
+        let Some(on) = cb.on else { return };
+        let Some(guarded) = guard_validation_on(body, on, span) else { return };
+        body = guarded;
+    }
+    for hook in lifecycle_hooks(hook_name) {
+        if model.commit_callbacks_reversed && is_transaction_hook(hook) && cb.targets.len() > 1 {
+            // Not the declaration as one unit: Rails registers each target as its own callback, so the reverse runs them backwards too.
+            for target in &cb.targets {
+                fold_callback(methods, model, hook, guarded(self_call(target)));
+            }
+            continue;
         }
-        fold_into_or_push(methods, model, hook_name, body);
+        fold_callback(methods, model, hook, body.clone());
+    }
+}
+
+/// The class in a helper name, one to one: `Admin_Post` and `Admin::Post` (or `AdminPost`) must not share a helper,
+/// or the subclass's would replace the one its parent's hook calls.
+fn callback_owner_tag(class: &str) -> String {
+    let mut out = String::new();
+    let mut chars = class.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '_' => out.push_str("__"),
+            ':' if chars.peek() == Some(&':') => {
+                chars.next();
+                out.push_str("_0");
+            }
+            c if c.is_ascii_uppercase() => {
+                out.push('_');
+                out.push(c.to_ascii_lowercase());
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A block's `next`, which leaves the block, is the `return` of the method it becomes; not one of a loop or inner block.
+fn next_as_return(e: &mut Expr) {
+    match &*e.node {
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => {}
+        ExprNode::Next { value } => {
+            let value = value.clone().unwrap_or_else(|| Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }));
+            *e = Expr::new(e.span, ExprNode::Return { value });
+        }
+        _ => e.node.for_each_child_mut(&mut next_as_return),
+    }
+}
+
+fn is_transaction_hook(hook: &str) -> bool {
+    matches!(hook, "after_create_commit" | "after_update_commit" | "after_destroy_commit" | "after_rollback")
+}
+
+/// `fold_into_or_push`, except that a model whose transaction callbacks run in reverse declared order takes each new one
+/// AHEAD of those already folded.
+fn fold_callback(methods: &mut Vec<MethodDef>, model: &Model, hook: &str, call: Expr) {
+    if !(model.commit_callbacks_reversed && is_transaction_hook(hook)) {
+        return fold_into_or_push(methods, model, hook, call);
+    }
+    let name = Symbol::from(hook);
+    let Some(existing) = methods.iter_mut().find(|m| m.name == name) else {
+        return fold_into_or_push(methods, model, hook, call);
+    };
+    let mut stmts = match &*call.node {
+        ExprNode::Seq { exprs } => exprs.clone(),
+        _ => vec![call],
+    };
+    match &*existing.body.node {
+        ExprNode::Seq { exprs } => stmts.extend(exprs.iter().cloned()),
+        _ => stmts.push(existing.body.clone()),
+    }
+    existing.body = seq(stmts);
+}
+
+// Not the runtime's `after_commit`/`after_save_commit`: it fires them after every lifecycle hook, out of Rails' declared order.
+pub(crate) fn lifecycle_hooks(hook_name: &str) -> Vec<&str> {
+    match hook_name {
+        "after_commit" => vec!["after_create_commit", "after_update_commit", "after_destroy_commit"],
+        "after_save_commit" => vec!["after_create_commit", "after_update_commit"],
+        other => vec![other],
+    }
+}
+
+/// Whether `class` or an ancestor among `models` overrides the runtime hook `hook` with its callbacks.
+pub(crate) fn model_chain_defines_hook(models: &[Model], class: &crate::ident::ClassId, hook: &str) -> bool {
+    let mut at = Some(class);
+    while let Some(id) = at {
+        let Some(model) = models.iter().find(|m| &m.name == id) else { return false };
+        let mut methods: Vec<MethodDef> = Vec::new();
+        super::push_broadcasts_methods(&mut methods, model, &Default::default());
+        crate::lower::secure_token::push_secure_token_methods(&mut methods, model);
+        push_callback_methods(&mut methods, model, &Default::default());
+        if methods.iter().chain(model.methods()).any(|m| m.name.as_str() == hook) {
+            return true;
+        }
+        at = model.parent.as_ref();
+    }
+    false
+}
+
+/// The hooks the runtime fires, which a subclass's override has to chain to its parent's with `super`.
+pub(super) const RUNTIME_CALLBACK_HOOKS: &[&str] = &[
+    "after_initialize",
+    "before_validation",
+    "after_validation",
+    "before_save",
+    "after_save",
+    "before_create",
+    "after_create",
+    "before_update",
+    "after_update",
+    "before_destroy",
+    "after_destroy",
+    "after_commit",
+    "after_rollback",
+    "after_create_commit",
+    "after_update_commit",
+    "after_destroy_commit",
+    "after_save_commit",
+    "after_touch",
+];
+
+/// `super()` ahead of a hook a parent also defines: Rails runs a parent's callbacks before the child's, and an override alone dropped them.
+pub(super) fn chain_parent_hooks(methods: &mut [MethodDef], reversed: bool, parent_defines: impl Fn(&Symbol) -> bool) {
+    for method in methods.iter_mut() {
+        if method.receiver != MethodReceiver::Instance
+            || !method.name_span.is_synthetic()
+            || !RUNTIME_CALLBACK_HOOKS.contains(&method.name.as_str())
+            || !parent_defines(&method.name)
+        {
+            continue;
+        }
+        let call = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(Vec::new()) });
+        let mut stmts = match &*method.body.node {
+            ExprNode::Seq { exprs } => exprs.clone(),
+            _ => vec![method.body.clone()],
+        };
+        if reversed && is_transaction_hook(method.name.as_str()) {
+            // Not ahead of the body: the parent's, declared first, run last in reverse order.
+            stmts.push(call);
+        } else {
+            stmts.insert(0, call);
+        }
+        method.body = seq(stmts);
     }
 }
 
@@ -2649,6 +2790,43 @@ fn push_block_callback(
             }
         }
 
+        let lifecycles = lifecycle_hooks(hook_name);
+        if lifecycles.iter().any(|h| is_transaction_hook(h)) {
+            // Not inlined into the lifecycle's hook: its locals would meet the other callbacks', and a `return` would skip them.
+            let prefix = format!("__commit_callback{}_", callback_owner_tag(model.name.0.as_str()));
+            let mut lambda_body = lambda_body;
+            next_as_return(&mut lambda_body);
+            // Not a count of the prefix: a method the model writes may already hold the next number.
+            let name = (0..)
+                .map(|n| Symbol::from(format!("{prefix}{n}")))
+                .find(|name| !methods.iter().any(|m| &m.name == name))
+                .expect("an unused helper name");
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: crate::span::Span::synthetic(),
+                name: name.clone(),
+                receiver: MethodReceiver::Instance,
+                params: Vec::new(),
+                body: lambda_body,
+                signature: None,
+                effects: EffectSet::default(),
+                enclosing_class: Some(model.name.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
+                block_param: None,
+            });
+            for hook in lifecycles {
+                let call = Expr::new(
+                    expr.span,
+                    ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false },
+                );
+                fold_callback(methods, model, hook, call);
+            }
+            return;
+        }
         fold_into_or_push_at(methods, model, hook_name, lambda_body, prepend, None);
     }
 }

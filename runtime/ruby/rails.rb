@@ -699,6 +699,15 @@ module Rails
       "app"
     end
 
+    # Solid Queue's recurring tasks (config/recurring.yml): ingest
+    # synthesizes an override that schedules each one with
+    # `ActiveJob.recur` (`ingest::recurring_schedule`). The server calls
+    # it once it drains jobs. With no file, or no task that runs in
+    # process, there is nothing to start.
+    def start_recurring_tasks
+      nil
+    end
+
     # The key every signed message derives from — see the parked slot
     # on `Rails` itself, which the scaffold fills from the environment.
     def secret_key_base

@@ -130,6 +130,10 @@ pub struct Model {
     /// attributes). Stamped by `lower::record_clone` after analysis; the Ruby-family model lowering reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shares_attributes_with_clones: bool,
+    /// Rails runs this model's transaction callbacks in reverse declared order: the app's `config.load_defaults` is
+    /// before 7.1, or it sets `active_record.run_after_transaction_callbacks_in_order_defined = false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_callbacks_reversed: bool,
 
     /// `serialize … coder: Const` paths that resolve to a program class with its own `load` and `dump` (stamped by
     /// `lower::serialize::stamp_singleton_coders` at the end of ingest). Only these are claimed as coder classes.

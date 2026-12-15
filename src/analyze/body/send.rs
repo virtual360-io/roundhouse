@@ -740,6 +740,7 @@ impl<'a> BodyTyper<'a> {
     pub(super) fn block_ctx_for(
         &self,
         outer: &Ctx,
+        recv: Option<&Expr>,
         recv_ty: Option<&Ty>,
         method: &Symbol,
         args: &[Expr],
@@ -750,11 +751,11 @@ impl<'a> BodyTyper<'a> {
             && crate::lower::range_enumerable::integer_range(recv_ty)
         {
             let array = Ty::Array { elem: std::sync::Arc::new(Ty::Int) };
-            return self.block_ctx_for(outer, Some(&array), method, args, class_object_receiver, block);
+            return self.block_ctx_for(outer, None, Some(&array), method, args, class_object_receiver, block);
         }
         if let Some(value) = recv_ty.and_then(crate::analyze::indifferent::value_of) {
             let hash = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(value.clone()) };
-            return self.block_ctx_for(outer, Some(&hash), method, args, class_object_receiver, block);
+            return self.block_ctx_for(outer, None, Some(&hash), method, args, class_object_receiver, block);
         }
         let mut new_ctx = outer.clone();
         // Required parameters come first, so the extra ones (optional,
@@ -910,11 +911,23 @@ impl<'a> BodyTyper<'a> {
         // not splat: `row` is the whole Array there (CRuby 4.0.7).
         let strict_lambda = matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
         if !strict_lambda && param_tys.len() == 1 && (params.len() >= 2 || (params.len() == 1 && splats)) {
-            match &param_tys[0] {
+            let single = &param_tys[0];
+            let unwrapped = super::narrowing::remove_nil(single);
+            let nilable = &unwrapped != single;
+            let with_nil = |ty: Ty| if nilable { union_of(ty, Ty::Nil) } else { ty };
+            match unwrapped {
                 Ty::Tuple { elems } => {
-                    param_tys = (0..params.len()).map(|i| elems.get(i).cloned().unwrap_or(Ty::Nil)).collect();
+                    param_tys = (0..params.len())
+                        .map(|i| with_nil(elems.get(i).cloned().unwrap_or(Ty::Nil)))
+                        .collect();
                 }
-                Ty::Array { elem } => param_tys = vec![(**elem).clone(); params.len()],
+                Ty::Array { elem } => {
+                    param_tys = if let Some(slots) = Self::literal_array_row_slot_tys(recv, params.len()) {
+                        slots.into_iter().map(with_nil).collect()
+                    } else {
+                        vec![with_nil((*elem).clone()); params.len()]
+                    };
+                }
                 _ => {}
             }
         }
@@ -923,6 +936,46 @@ impl<'a> BodyTyper<'a> {
         }
         new_ctx
     }
+
+    /// When the receiver of a multi-parameter block is a literal Array of literal
+    /// Arrays (possibly mixed with `nil` entries), compute exact per-position
+    /// parameter types — including `Ty::Nil` for any slot absent from a shorter row
+    /// (e.g. `[[1]].map { |a, b| b }` binds `b` to `Nil`, not `Int`).
+    fn literal_array_row_slot_tys(recv: Option<&Expr>, slot_count: usize) -> Option<Vec<Ty>> {
+    let ExprNode::Array { elements, .. } = &*recv?.node else {
+        return None;
+    };
+    if elements.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<&[Expr]> = Vec::with_capacity(elements.len());
+    for elem in elements {
+        match &*elem.node {
+            ExprNode::Array { elements: inner, .. } => {
+                if inner.iter().any(|item| matches!(&*item.node, ExprNode::Splat { .. })) {
+                    return None;
+                }
+                rows.push(inner.as_slice());
+            }
+            ExprNode::Lit { value: crate::expr::Literal::Nil } => {
+                rows.push(&[]);
+            }
+            _ => return None,
+        }
+    }
+    let mut out = Vec::with_capacity(slot_count);
+    for idx in 0..slot_count {
+        let mut slot_tys = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row.get(idx) {
+                Some(expr) => slot_tys.push(expr.ty.clone()?),
+                None => slot_tys.push(Ty::Nil),
+            }
+        }
+        out.push(union_many(slot_tys));
+    }
+    Some(out)
+}
 
     /// Form options can still carry source keyword provenance during inference.
     /// Borrow their value without projecting or consuming the call argument.
@@ -1108,6 +1161,14 @@ impl<'a> BodyTyper<'a> {
                     elem: std::sync::Arc::new(Ty::Class { id: of.clone(), args: vec![].into() }),
                 };
                 self.block_params_for(Some(&as_array), method, class_object_receiver)
+            }
+            Ty::Record { row } => {
+                let (key, value) = record_hash_kv(row);
+                let as_hash = Ty::Hash {
+                    key: std::sync::Arc::new(key),
+                    value: std::sync::Arc::new(value),
+                };
+                self.block_params_for(Some(&as_hash), method, class_object_receiver)
             }
             Ty::Hash { key, value } => match method.as_str() {
                 "each" | "each_pair" | "map" | "collect"
@@ -4530,7 +4591,8 @@ pub(super) fn record_method(
         "length" | "size" | "count" => Ty::Int,
         "empty?" | "any?" => Ty::Bool,
         "key?" | "has_key?" | "include?" | "member?" if args.len() == 1 => Ty::Bool,
-        "to_h" if args.is_empty() => Ty::Hash {
+        // Not with a block: `to_h { |k, v| [a, b] }` answers the pairs the block builds (`hash_method` below).
+        "to_h" if args.is_empty() && block_ret.is_none() => Ty::Hash {
             key: std::sync::Arc::new(Ty::Str),
             value: std::sync::Arc::new(if row.fields.is_empty() {
                 Ty::Untyped
@@ -4540,14 +4602,46 @@ pub(super) fn record_method(
         },
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Sym) },
         _ => {
-            let key_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() };
-            let val_ty = if row.fields.is_empty() {
-                Ty::Untyped
-            } else {
-                union_many(row.fields.values().cloned().collect())
-            };
+            let (key_ty, val_ty) = record_hash_kv(row);
             hash_method(method, &key_ty, &val_ty, block_ret, args)
         }
+    }
+}
+
+fn record_hash_kv(row: &crate::ty::Row) -> (Ty, Ty) {
+    let key_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() };
+    let val_ty = if row.fields.is_empty() {
+        Ty::Untyped
+    } else {
+        union_many(row.fields.values().cloned().collect())
+    };
+    (key_ty, val_ty)
+}
+
+fn hash_like_kv(ty: &Ty) -> Option<(Ty, Ty)> {
+    match ty {
+        Ty::Hash { key, value } => Some(((**key).clone(), (**value).clone())),
+        Ty::Record { row } => Some(record_hash_kv(row)),
+        _ => None,
+    }
+}
+
+fn to_h_pair_types(ty: &Ty) -> Option<(Ty, Ty)> {
+    match ty {
+        Ty::Tuple { elems } if elems.len() == 2 => Some((elems[0].clone(), elems[1].clone())),
+        Ty::Array { elem } => Some(((**elem).clone(), (**elem).clone())),
+        Ty::Untyped => Some((Ty::Untyped, Ty::Untyped)),
+        Ty::Union { variants } if !variants.is_empty() => {
+            let mut keys = Vec::with_capacity(variants.len());
+            let mut vals = Vec::with_capacity(variants.len());
+            for variant in variants.iter() {
+                let (k, v) = to_h_pair_types(variant)?;
+                keys.push(k);
+                vals.push(v);
+            }
+            Some((union_many(keys), union_many(vals)))
+        }
+        _ => None,
     }
 }
 
@@ -4625,15 +4719,15 @@ pub(super) fn hash_method(
             (_, Some(default), _) if !default.is_open() => union_of(value.clone(), default),
             _ => Ty::Union { variants: vec![value.clone(), Ty::Nil].into() },
         },
-        // The other Hash's entries join the receiver's: `{}.merge(k => v)`
-        // has `v`s, which the empty literal alone does not say.
+        // The other Hash's (or Record's) entries join the receiver's:
+        // `{}.merge(k => v)` has `v`s, which the empty literal alone does not say.
         "merge" => match (args, block_ret) {
-            ([other], None) => match other.ty.as_ref() {
-                Some(Ty::Hash { key: other_key, value: other_value }) => Ty::Hash {
-                    key: std::sync::Arc::new(union_of(key.clone(), (**other_key).clone())),
-                    value: std::sync::Arc::new(union_of(value.clone(), (**other_value).clone())),
+            ([other], None) => match other.ty.as_ref().and_then(hash_like_kv) {
+                Some((other_key, other_value)) => Ty::Hash {
+                    key: std::sync::Arc::new(union_of(key.clone(), other_key)),
+                    value: std::sync::Arc::new(union_of(value.clone(), other_value)),
                 },
-                _ => Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) },
+                None => Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) },
             },
             _ => Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) },
         },
@@ -4641,46 +4735,40 @@ pub(super) fn hash_method(
         // mutating one answers the receiver, whose type it cannot widen: an
         // argument whose keys or values the receiver's type does not already
         // hold stays unresolved (refused in `analyze::body`).
-        "deep_merge!" if args.len() == 1 && block_ret.is_none() => match args[0].ty.as_ref() {
-            Some(Ty::Hash { key: other_key, value: other_value })
-                if union_of(key.clone(), (**other_key).clone()) == *key && union_of(value.clone(), (**other_value).clone()) == *value =>
+        "deep_merge!" if args.len() == 1 && block_ret.is_none() => match args[0].ty.as_ref().and_then(hash_like_kv) {
+            Some((other_key, other_value))
+                if union_of(key.clone(), other_key.clone()) == *key && union_of(value.clone(), other_value.clone()) == *value =>
             {
                 Ty::Hash { key: std::sync::Arc::new(key.clone()), value: std::sync::Arc::new(value.clone()) }
             }
             _ => unknown(),
         },
         "deep_merge" if args.len() == 1 && block_ret.is_none() => {
-            match args[0].ty.as_ref() {
-                Some(Ty::Hash {
-                    key: other_key,
-                    value: other_value,
-                }) => Ty::Hash {
-                    key: std::sync::Arc::new(union_of(key.clone(), (**other_key).clone())),
-                    value: std::sync::Arc::new(union_of(value.clone(), (**other_value).clone())),
+            match args[0].ty.as_ref().and_then(hash_like_kv) {
+                Some((other_key, other_value)) => Ty::Hash {
+                    key: std::sync::Arc::new(union_of(key.clone(), other_key)),
+                    value: std::sync::Arc::new(union_of(value.clone(), other_value)),
                 },
-                _ => unknown(),
+                None => unknown(),
             }
         }
-        // `Hash#to_h` without a block is identity. Common in controller
-        // bodies: `params.expect(...).to_h` to strip the strong-params
-        // wrapper. With a block, each `|k, v|` entry becomes the
-        // `[nk, nv]` pair the block answers, as `Array#to_h` reads it.
+        // `Hash#to_h` returns the receiver shape without a block; with a block,
+        // each yielded entry maps to a `[k, v]` pair whose types determine the
+        // resulting Hash's key and value types.
         "to_h" => match block_ret {
             None => Ty::Hash {
                 key: std::sync::Arc::new(key.clone()),
                 value: std::sync::Arc::new(value.clone()),
             },
-            Some(Ty::Tuple { elems }) if elems.len() == 2 => Ty::Hash {
-                key: std::sync::Arc::new(elems[0].clone()),
-                value: std::sync::Arc::new(elems[1].clone()),
-            },
-            Some(Ty::Array { elem: inner }) => Ty::Hash {
-                key: std::sync::Arc::new((**inner).clone()),
-                value: std::sync::Arc::new((**inner).clone()),
-            },
-            Some(_) => Ty::Hash {
-                key: std::sync::Arc::new(unknown()),
-                value: std::sync::Arc::new(unknown()),
+            Some(ret) => match to_h_pair_types(ret) {
+                Some((k, v)) => Ty::Hash {
+                    key: std::sync::Arc::new(k),
+                    value: std::sync::Arc::new(v),
+                },
+                None => Ty::Hash {
+                    key: std::sync::Arc::new(unknown()),
+                    value: std::sync::Arc::new(unknown()),
+                },
             },
         },
         // `Hash#map` / `Hash#collect` returns an Array — block yields

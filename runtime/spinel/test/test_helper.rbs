@@ -72,7 +72,7 @@ module ActiveJob
     # divergence is stated in the .rb beside it. A signature that
     # dropped the parameter would stop the call sites compiling rather
     # than make the divergence visible.
-    def assert_enqueued_with: (?job: String, ?args: untyped) { () -> void } -> void
+    def assert_enqueued_with: (?job: String, ?args: untyped, ?at: untyped) ?{ () -> void } -> void
   end
 end
 
@@ -291,6 +291,11 @@ end
 # The three other test-case parents — bare subclasses of TestBase so
 # a file declaring one loads; see the .rb for what each still lacks.
 module ActionView
+  class TestCase < TestBase
+  end
+end
+
+module ActiveJob
   class TestCase < TestBase
   end
 end

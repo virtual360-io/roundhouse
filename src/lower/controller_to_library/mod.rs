@@ -1276,7 +1276,16 @@ fn build_methods(
     // `own_filter_inlining_is_ordered`. When it declines, every own
     // filter falls through to the preamble, which emits them in
     // declaration order.
-    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs);
+    //
+    // Nor in a controller another controller inherits from: the subclass
+    // inherits the action with the filter already spliced in, runs the
+    // same filter again from its own chain, and the splice is the parent's
+    // target even where the subclass overrides it (#2688).
+    let has_descendants = all_controllers
+        .iter()
+        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    let inlining_ordered = own_filter_inlining_is_ordered(controller, &privs) && !has_descendants;
+    let own_skipped = own_skipped_before_targets(controller);
     let resolve_own = |name: &Symbol, visit: &mut dyn FnMut(&Expr)| {
         if let Some(a) = privs
             .iter()
@@ -1290,7 +1299,7 @@ fn build_methods(
         .iter()
         .map(|a| {
             if inlining_ordered {
-                inline_before_filters(a, &before_filters, &privs, &resolve_own)
+                inline_before_filters(a, &before_filters, &privs, &own_skipped, &resolve_own)
             } else {
                 a.clone()
             }
@@ -1310,7 +1319,7 @@ fn build_methods(
     // same controller also names it.
     let called_target_names: crate::det::HashSet<&Symbol> = before_filters
         .iter()
-        .filter(|f| !filter_is_spliceable(f, &privs))
+        .filter(|f| !filter_is_spliceable(f, &privs, &own_skipped))
         .map(|f| &f.target)
         .collect();
     // A target that some method body also calls by name (a strong-params
@@ -1340,10 +1349,7 @@ fn build_methods(
     // inherit the before_action and their preambles call the target
     // BY NAME (`default_periods` in ModNotesController's dispatcher,
     // defined on ModController) — inline-and-drop would leave those
-    // calls dangling.
-    let has_descendants = all_controllers
-        .iter()
-        .any(|c| ancestor_chain(c, all_controllers).iter().any(|p| p.name == controller.name));
+    // calls dangling. (`has_descendants`, above: it inlines nothing.)
     let privs_kept: Vec<Action> = privs
         .iter()
         .filter(|a| {
@@ -1968,6 +1974,43 @@ fn filter_is_guarded(f: &Filter) -> bool {
         || f.unless_cond_expr.is_some()
 }
 
+/// The condition under which a guarded skip skips: its `if:` and the
+/// negation of its `unless:`, in either spelling, and-ed. `None` for an
+/// unguarded skip.
+fn skip_condition(skip: &Filter) -> Option<Expr> {
+    let syn = |node: ExprNode| Expr::new(crate::span::Span::synthetic(), node);
+    let predicate = |name: &Symbol| syn(ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false });
+    let not = |e: Expr| syn(ExprNode::Send { recv: Some(e), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false });
+    let parts: Vec<Expr> = [
+        skip.if_cond.as_ref().map(predicate),
+        skip.unless_cond.as_ref().map(|c| not(predicate(c))),
+        skip.if_cond_expr.clone(),
+        skip.unless_cond_expr.clone().map(not),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    parts.into_iter().reduce(|l, r| {
+        syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::Symbol, left: l, right: r })
+    })
+}
+
+fn or_expr(left: Expr, right: Expr) -> Expr {
+    Expr::new(
+        crate::span::Span::synthetic(),
+        ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: crate::expr::BoolOpSurface::Symbol, left, right },
+    )
+}
+
+/// The targets this controller's own `skip_before_action` calls name.
+fn own_skipped_before_targets(controller: &Controller) -> crate::det::HashSet<Symbol> {
+    controller
+        .filters()
+        .filter(|f| f.kind.skipped_kind() == Some(FilterKind::Before))
+        .map(|f| f.target.clone())
+        .collect()
+}
+
 /// May `f`'s target body be spliced into the actions it applies to?
 /// Not when the filter is guarded (`filter_is_guarded`), and not when
 /// its target method leaves early with `return`: spliced into an action,
@@ -1982,9 +2025,15 @@ fn filter_is_guarded(f: &Filter) -> bool {
 /// Nor a `prepend_before_action`: Rails runs it ahead of every filter
 /// registered before it, which the preamble's hoist does and splicing
 /// in declaration order does not.
-fn filter_is_spliceable(f: &Filter, privs: &[Action]) -> bool {
+///
+/// Nor a filter the controller's own `skip_before_action` names
+/// (`own_skipped_before_targets`): the preamble applies the skip's
+/// `only:`/`except:`/`if:` (`narrow`), and a splice would run the
+/// filter regardless (#2687).
+fn filter_is_spliceable(f: &Filter, privs: &[Action], own_skipped: &crate::det::HashSet<Symbol>) -> bool {
     !f.prepend
         && !filter_is_guarded(f)
+        && !own_skipped.contains(&f.target)
         && !privs
             .iter()
             .find(|a| a.name == f.target)
@@ -2026,13 +2075,14 @@ fn filter_is_spliceable(f: &Filter, privs: &[Action]) -> bool {
 /// controller's own, which is exactly where the preamble puts them.
 fn own_filter_inlining_is_ordered(controller: &Controller, privs: &[Action]) -> bool {
     let own_priv = |target: &Symbol| privs.iter().any(|a| &a.name == target);
+    let own_skipped = own_skipped_before_targets(controller);
     let mut seen_inlinable = false;
     for f in controller.filters().filter(|f| matches!(f.kind, FilterKind::Before)) {
         // A guarded or early-returning own-private filter is never
         // inlined (see `filter_is_spliceable`): it stays in the
         // preamble exactly like an ancestor-target filter, so it doesn't
         // count as "inlinable" for this ordering check either.
-        if own_priv(&f.target) && filter_is_spliceable(f, privs) {
+        if own_priv(&f.target) && filter_is_spliceable(f, privs, &own_skipped) {
             seen_inlinable = true;
         } else if seen_inlinable {
             return false;
@@ -2109,12 +2159,13 @@ fn inline_before_filters(
     action: &Action,
     filters: &[&Filter],
     privs: &[Action],
+    own_skipped: &crate::det::HashSet<Symbol>,
     resolve: &dyn Fn(&Symbol, &mut dyn FnMut(&Expr)),
 ) -> Action {
     let action_name = &action.name;
     let mut prepended: Vec<Expr> = Vec::new();
     for f in filters {
-        if !filter_applies(f, action_name) || !filter_is_spliceable(f, privs) {
+        if !filter_applies(f, action_name) || !filter_is_spliceable(f, privs, own_skipped) {
             continue;
         }
         // Look up the filter's target action by name in privs.
@@ -2193,13 +2244,16 @@ fn build_filter_preamble(
     // filter still runs everywhere else. Dropping the filter outright
     // would sign every other action out of its own authentication —
     // `destroy` (sign OUT) among them.
-    let skips: Vec<&Filter> = chain
-        .iter()
-        .copied()
-        .chain(std::iter::once(controller))
-        .flat_map(|c| c.filters())
-        .filter(|f| f.kind.is_skip())
-        .collect();
+    //
+    // Each filter and skip also keeps its place in the chain's
+    // registrations (ancestors first, each body in order): a skip removes
+    // only what was registered before it, so `before_action :x`,
+    // `skip_before_action :x`, `before_action :x` still runs `x` (#2687).
+    // Places count from 1, so a filter not found there (the default
+    // forgery check, place 0) comes before every skip.
+    let registered: Vec<&Filter> = chain.iter().copied().chain(std::iter::once(controller)).flat_map(|c| c.filters()).collect();
+    let place = |f: &Filter| registered.iter().position(|r| std::ptr::eq(*r, f)).map_or(0, |at| at + 1);
+    let skips: Vec<(usize, &Filter)> = registered.iter().enumerate().filter(|(_, f)| f.kind.is_skip()).map(|(at, f)| (at + 1, *f)).collect();
 
     // Resolve a filter target's body — self first, then nearest ancestor
     // (Ruby method resolution order) — so the halting check can be
@@ -2227,13 +2281,31 @@ fn build_filter_preamble(
         if f.only_present && f.only.is_empty() {
             return None;
         }
+        let at = place(f);
         let mut f = f.clone();
         for skip in skips
             .iter()
+            .filter(|(skip_at, _)| *skip_at > at)
+            .map(|(_, s)| *s)
             .filter(|s| s.target == f.target && s.kind.skipped_kind().as_ref() == Some(&f.kind))
             // A skip with `only: []` skips no action.
             .filter(|s| !(s.only_present && s.only.is_empty()))
         {
+            // A skip with `if:`/`unless:` skips the filter only while its
+            // condition holds, so the filter runs unless that condition
+            // does, or-ed with the conditions of any other guarded skip
+            // and the filter's own `unless:` (#2687). Read for an
+            // unscoped skip; a guarded skip with `only:`/`except:` is read
+            // as main reads it, as if it had no guard.
+            if skip.only.is_empty() && skip.except.is_empty() && !skip.unread_guard {
+                if let Some(cond) = skip_condition(skip) {
+                    f.unless_cond_expr = Some(match f.unless_cond_expr.take() {
+                        Some(earlier) => or_expr(earlier, cond),
+                        None => cond,
+                    });
+                    continue;
+                }
+            }
             if skip.only.is_empty() && skip.except.is_empty() {
                 return None;
             }
@@ -2356,6 +2428,7 @@ fn build_filter_preamble(
     // `Current.request = request` never ran in any emitted controller.
     let own_priv_targets: crate::det::HashSet<&Symbol> =
         own_privs.iter().map(|a| &a.name).collect();
+    let own_skipped = own_skipped_before_targets(controller);
     // `prepend_before_action` filters, collected separately and hoisted
     // to the front of the WHOLE chain at the end — Rails registers each
     // one at the head, ahead of every inherited filter too, so the
@@ -2381,7 +2454,7 @@ fn build_filter_preamble(
                     if is_own
                         && own_privs_inlined
                         && own_priv_targets.contains(&filter.target)
-                        && filter_is_spliceable(filter, own_privs)
+                        && filter_is_spliceable(filter, own_privs, &own_skipped)
                     {
                         continue; // inlined into action bodies upstream
                     }

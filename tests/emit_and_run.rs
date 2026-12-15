@@ -86,6 +86,10 @@ mod test_helper_reopens;
 mod collection_select;
 #[path = "emit_and_run/collection_check_boxes.rs"]
 mod collection_check_boxes;
+#[path = "emit_and_run/scheduled_jobs.rs"]
+mod scheduled_jobs;
+#[path = "emit_and_run/recurring_tasks.rs"]
+mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
 #[path = "emit_and_run/form_builder_fields.rs"]

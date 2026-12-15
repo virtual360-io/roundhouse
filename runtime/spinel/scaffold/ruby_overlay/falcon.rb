@@ -57,6 +57,10 @@ CHECKPOINTER = ENV["ROUNDHOUSE_CHECKPOINTER"] != "0"
 PRELOAD = ENV["ROUNDHOUSE_PRELOAD"] != "0"
 CABLE_HUB = COUNT > 1 && ENV["ROUNDHOUSE_CABLE_HUB"] != "0"
 CABLE_HUB_PATH = File.join(Dir.tmpdir, "roundhouse-cable-hub-#{Process.pid}.sock")
+RECURRING_LOCK = File.join(Dir.tmpdir, "roundhouse-recurring-#{Process.pid}.lock")
+# config.ru leaves the recurring tasks to the worker that takes
+# RECURRING_LOCK (below), in every process it is loaded in here.
+ENV["ROUNDHOUSE_RECURRING"] = "0"
 
 # async-container's controller owns the children: INT/TERM stop them
 # (gracefully first) before the parent exits, so the port is free when
@@ -93,6 +97,13 @@ class FalconController < Async::Container::Controller
         # Redis or solid_cable relays between the workers already when cable.yml says so.
         if CABLE_HUB && defined?(Broadcasts) && defined?(Cable::Registry) && !RedisCable.enabled? && !CableSolid.enabled?
           Broadcasts.set_transport(Cable::Hub.connect(CABLE_HUB_PATH))
+        end
+        # Solid Queue's recurring tasks run in one worker, as Solid Queue
+        # runs one scheduler: the one holding the lock. A worker, so its
+        # jobs drain on its loop and broadcast as any worker's do. The
+        # others retry on their loop, to take over when it exits.
+        if defined?(ActiveJob) && ActiveJob.respond_to?(:claim_recurring_tasks)
+          ActiveJob.claim_recurring_tasks(RECURRING_LOCK) { |work| Async(transient: true) { work.call } }
         end
         if defined?(Cable::Stats) && Cable::Stats::ON
           Cable::Stats.ensure_reporting

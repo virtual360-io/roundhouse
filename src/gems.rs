@@ -1608,6 +1608,15 @@ pub fn locked_external_gem_namespaces(app: &crate::App) -> std::collections::BTr
         .filter(|gem| !lock.is_from_git(&gem.name) && !app.extensions.is_rails_dependent(&gem.name))
         .map(|gem| namespace_of(&gem.name))
         .collect();
+    // Not the root's dependencies alone: an in-repo engine's unknown gem is wired into the Gemfile too (`project`).
+    namespaces.extend(
+        lock.direct_and_in_repo_dependencies()
+            .into_iter()
+            .filter(|dep| !lock.is_in_repo(dep) && !lock.is_source(dep) && !lock.dependencies.iter().any(|d| d == dep))
+            .filter(|dep| matches!(fate_of(dep), GemFate::Unknown))
+            .filter(|dep| !lock.is_from_git(dep) && !app.extensions.is_rails_dependent(dep))
+            .map(|dep| namespace_of(dep)),
+    );
     namespaces.extend(native_extension_gem_namespaces(app));
     namespaces
 }

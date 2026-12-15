@@ -360,6 +360,11 @@ module Main
   def self.job_loop
     while true
       sleep(JOB_POLL_INTERVAL)
+      # A job scheduled for later goes on the queue once it is due (with
+      # a lease: under solid_queue's SQL runner the release writes a row).
+      if ActiveJob.next_due_in == 0.0
+        Db.with_connection { ActiveJob.promote_due }
+      end
       if ActiveJob.pending_count > 0
         Db.with_connection { ActiveJob.drain }
       end
@@ -1107,6 +1112,10 @@ module Main
     Thread.new do
       Main.job_loop
     end
+    # Solid Queue's recurring tasks (config/recurring.yml), due on the
+    # queue `Main.job_loop` drains. Under `--workers N` they fire in this
+    # process alone: the loop's thread does not survive into the children.
+    Rails.application.start_recurring_tasks
     # The server announces itself by the app's own name (its GlobalID app
     # name, which ingest writes into config/application.rb), not by the
     # binary's file name.

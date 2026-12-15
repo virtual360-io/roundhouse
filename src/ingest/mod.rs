@@ -74,6 +74,7 @@ mod active_model_serializer_08;
 mod class_arg_specialize;
 mod action_cable_config;
 mod recurring_commands;
+pub(crate) mod recurring_schedule;
 mod session_config;
 pub(crate) mod alias_attribute;
 pub(crate) mod database_ownership;

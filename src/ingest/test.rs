@@ -918,9 +918,8 @@ fn test_case_wide_concerns() -> Vec<TestConcern> {
 /// Framework test-case bases the emitted test harness does not define
 /// (`runtime/spinel/test/test_helper.rb` has `ActiveSupport::TestCase`'s,
 /// the integration, controller, view and cable ones).
-pub(crate) const UNHARNESSED_TEST_BASES: [&str; 4] = [
+pub(crate) const UNHARNESSED_TEST_BASES: [&str; 3] = [
     "ActionMailer::TestCase",
-    "ActiveJob::TestCase",
     "ActionMailbox::TestCase",
     "ActionDispatch::SystemTestCase",
 ];

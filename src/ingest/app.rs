@@ -1931,6 +1931,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     app.wrap_parameters_by_default = read_wrap_parameters_by_default(vfs, dir);
     // Not for an app with no `config/application.rb`: the runtime's defaults are `load_defaults` 8.1's.
     app.hidden_field_autocomplete = vfs.exists(&dir.join("config/application.rb")) && !read_remove_hidden_field_autocomplete(vfs, dir);
+    let commit_callbacks_reversed = vfs.exists(&dir.join("config/application.rb"))
+        && !read_framework_default(vfs, dir, "active_record.run_after_transaction_callbacks_in_order_defined", 7.1);
+    for model in &mut app.models {
+        model.commit_callbacks_reversed = commit_callbacks_reversed;
+    }
     app.active_job_retry_jitter = read_active_job_retry_jitter(vfs, dir);
     app.yjit = read_yjit(vfs, dir);
     // The ActiveJob queue adapter (see `App::queue_adapter`).
@@ -3642,6 +3647,24 @@ end
     let class_evals_taken = keep_initializer_defined(&mut app, dir, &sources, &gem_mounts, initializer_defined, class_eval_openings, &callback_constants);
     // `self.queue_adapter =` on ApplicationJob (see `App::queue_adapter`).
     apply_application_job_queue_adapter(&mut app);
+    // Solid Queue's recurring tasks (`recurring_schedule`), started by the
+    // server once it drains jobs: synthesized onto the Application reopen
+    // here, once the adapter has settled (every admitted ApplicationJob
+    // read), as lowering's ledger reads it.
+    {
+        let recurring_job = app.library_classes.iter().any(|lc| lc.name.0.as_str() == "SolidQueue::RecurringJob");
+        let sidekiq = app.queue_adapter.as_deref() == Some("sidekiq");
+        if let Some(start) = super::recurring_schedule::synthesize(vfs, dir, recurring_job, sidekiq)? {
+            let synth = crate::runtime_src::parse_methods(&start).map_err(|message| IngestError::Unsupported {
+                file: "config/recurring.yml".to_string(),
+                message: format!("the app's recurring tasks do not parse once synthesized: {message}"),
+            })?;
+            app.rails_application
+                .get_or_insert_with(|| LibraryClass { ..crate::ingest::rails_application_class() })
+                .methods
+                .extend(synth);
+        }
+    }
     let const_resolver = crate::timings::phase("rubydex: wait", || const_resolver.finish());
     let (rate_limit_stores, rate_limit_store_values) = super::rate_limit::install_boot_stores(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources));
     if app.queue_adapter.as_deref() == Some("sidekiq") {
@@ -6657,6 +6680,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
     // methods, since an ordinary def of the same name in a later opening is
     // the module's and leaves the hook's standing on the includer (#2278).
     let mut hook_methods: HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>> = HashMap::default();
+    // Every def an `included do` makes, in order, including the ones a later def of the same name replaces: an
+    // `alias_method` in the hook copies the def that stands at its line (#2613).
+    let mut hook_def_history: HashMap<crate::ident::ClassId, Vec<&crate::dialect::MethodDef>> = HashMap::default();
     let settler = super::settled_conditionals::Settler::of(app, resolver);
     for lc in openings_gem_first(&app.library_classes, &app.sources) {
         let conditional = |m: &crate::dialect::MethodDef| settler.defines(lc, m).is_none();
@@ -6674,6 +6700,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         // sets of definitions, each read this way.
         for hooked in [false, true] {
             let defs: Vec<&crate::dialect::MethodDef> = instance.iter().copied().filter(|m| in_hook(m) == hooked).collect();
+            if hooked {
+                hook_def_history.entry(lc.name.clone()).or_default().extend(defs.iter().copied());
+            }
             let opened: Vec<&crate::dialect::MethodDef> = defs
                 .iter()
                 .enumerate()
@@ -7071,6 +7100,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 let this = order == ran;
                 let ahead = |span: &crate::span::Span| !this || (span.file == call.span.file && span.end <= call.span.start);
                 let defs = hook_methods.get(hook).into_iter().flatten().filter(|d| d.name == *from);
+                let history = hook_def_history.get(hook).into_iter().flatten().filter(|d| d.name == *from);
                 let definers: Vec<&(Option<Symbol>, crate::span::Span)> = app
                     .concern_hook_definers
                     .get(hook)
@@ -7080,7 +7110,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     .collect();
                 let found = if let Some((_, span)) = definers.last() {
                     let inside = |d: &&&crate::dialect::MethodDef| d.name_span.file == span.file && (span.start..span.end).contains(&d.name_span.start);
-                    Some(defs.clone().find(inside).map(|d| HookAliasSource::Def(hook.clone(), (*d).clone())))
+                    Some(history.clone().find(inside).map(|d| HookAliasSource::Def(hook.clone(), (*d).clone())))
                 } else if app.concern_hook_definers.get(hook).is_some_and(|all| !all.is_empty()) {
                     None
                 } else if this {
@@ -7184,11 +7214,15 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                             continue;
                         }
                         let mut body = def.body.clone();
+                        let mut copy = super::library_class::copy_aliased_method(&def, to.as_str());
                         if let Some(consts) = module_constants.get(&owner) {
                             qualify_lexical_consts(&mut body, &owner, consts);
+                            // The copy's parameter defaults too: they are read in the def's lexical scope (#2614).
+                            for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                                qualify_lexical_consts(default, &owner, consts);
+                            }
                         }
                         method_origins.push((to.clone(), owner.clone()));
-                        let mut copy = super::library_class::copy_aliased_method(&def, to.as_str());
                         copy.name_span = crate::span::Span::synthetic();
                         (spliced_action(&copy, body), matches!(def.visibility, crate::dialect::MethodVisibility::Public))
                     }
@@ -7383,9 +7417,20 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     &renamed
                 };
                 let mut body = method.body.clone();
-                if let Some(consts) = module_constants.get(module) {
-                    qualify_lexical_consts(&mut body, module, consts);
-                }
+                let defaults_qualified;
+                let method: &crate::dialect::MethodDef = match module_constants.get(module) {
+                    Some(consts) => {
+                        qualify_lexical_consts(&mut body, module, consts);
+                        // A parameter's default is evaluated in the method's lexical scope too, the module's (#2614).
+                        let mut copy = method.clone();
+                        for default in copy.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                            qualify_lexical_consts(default, module, consts);
+                        }
+                        defaults_qualified = copy;
+                        &defaults_qualified
+                    }
+                    None => method,
+                };
                 // `Action` keeps `*rest` in its own slot, between the
                 // optionals and the keywords; a required positional
                 // AFTER it has no slot, and the loop below would move it
@@ -8204,11 +8249,9 @@ fn qualify_lexical_consts(
     if let ExprNode::Const { path } = &mut *expr.node {
         if let [segment] = &path[..] {
             if consts.contains(segment) {
-                *path = owner
-                    .0
-                    .as_str()
-                    .split("::")
-                    .map(crate::ident::Symbol::from)
+                // Rooted (`::Owner::NAME`): the includer's own constant named like the owner doesn't answer (#2614).
+                *path = std::iter::once(crate::ident::Symbol::from(""))
+                    .chain(owner.0.as_str().split("::").map(crate::ident::Symbol::from))
                     .chain(std::iter::once(segment.clone()))
                     .collect();
             }
@@ -17729,6 +17772,12 @@ fn read_active_job_retry_jitter<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> f64 {
 /// `config.load_defaults` 8.1+ turns it on, and an explicit `config.action_view.remove_hidden_field_autocomplete = …`
 /// (application, production or an initializer, such as the upgrade's `new_framework_defaults_8_1.rb`) wins.
 fn read_remove_hidden_field_autocomplete<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    read_framework_default(vfs, dir, "action_view.remove_hidden_field_autocomplete", 8.1)
+}
+
+/// A boolean framework default `config.load_defaults` `since` or later turns on, which an explicit `config.<key> = …`
+/// (application, production or an initializer) overrides.
+fn read_framework_default<V: Vfs + ?Sized>(vfs: &V, dir: &Path, key: &str, since: f64) -> bool {
     // Not a trailing comment's assignment (`config.eager_load = true# config.action_view.… = false`).
     let code = |line: &str| -> String {
         let mut quote: Option<char> = None;
@@ -17747,14 +17796,10 @@ fn read_remove_hidden_field_autocomplete<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -
     };
     let mut files: Vec<Vec<String>> = Vec::new();
     let mut on = false;
-    if let Ok(source) = vfs.read(&dir.join("config/application.rb")) {
-        let lines = code_lines(&source);
-        for line in &lines {
-            if let Some(v) = load_defaults_version(line) {
-                on = v >= 8.1;
-            }
-        }
-        files.push(lines);
+    let read_application = vfs.read(&dir.join("config/application.rb")).ok();
+    let has_application = read_application.is_some();
+    if let Some(source) = read_application {
+        files.push(code_lines(&source));
     }
     if let Ok(source) = vfs.read(&dir.join("config/environments/production.rb")) {
         files.push(code_lines(&source));
@@ -17769,8 +17814,20 @@ fn read_remove_hidden_field_autocomplete<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -
             }
         }
     }
-    for line in files.iter().flatten() {
-        if let Some(i) = line.find("action_view.remove_hidden_field_autocomplete") {
+    // In source order: an assignment ahead of `load_defaults` is replaced by it.
+    for (at, line) in files.iter().enumerate().flat_map(|(at, lines)| lines.iter().map(move |l| (at, l))) {
+        if at == 0
+            && has_application
+            && let Some(v) = load_defaults_version(line)
+        {
+            // Not `on = v >= since`: older defaults never assign the setting, so an explicit one ahead of them stands.
+            if v >= since {
+                on = true;
+            }
+            continue;
+        }
+        // Not `config.x.<key>`: a custom setting of that name is not the framework's.
+        if let Some(i) = line.find(key).filter(|&i| line[..i].ends_with("config.")) {
             let rest = line[i..].split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
             // Not a prefix: `= false if ENV[…]` is set only when its condition holds, which is not known here.
             match rest.strip_suffix(';').unwrap_or(rest).trim_end() {

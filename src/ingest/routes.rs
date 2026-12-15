@@ -3760,7 +3760,8 @@ mod eval {
         FRAMES.with(|f| {
             for (frame, copy) in f.borrow_mut().iter_mut().rev().zip(inherited.iter().rev()) {
                 for value in frame.values_mut() {
-                    if matches!(value, RVal::List(_)) {
+                    // Not the lists alone: `patterns[:slug] = /…/` changes a Hash a later constraint reads.
+                    if matches!(value, RVal::List(_) | RVal::Hash(_)) {
                         *value = RVal::Unknown;
                     }
                 }

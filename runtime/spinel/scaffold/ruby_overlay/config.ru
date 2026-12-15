@@ -40,6 +40,9 @@ Db.checkpoint_in_background!
 # thread in each serving process instead of running it inside the
 # request (ActiveJob.drain_in_background!).
 ActiveJob.drain_in_background!
+# Solid Queue's recurring tasks (config/recurring.yml) on that drain.
+# falcon.rb starts them itself, in one worker (ROUNDHOUSE_RECURRING=0).
+ActiveJob.start_recurring_tasks unless ENV["ROUNDHOUSE_RECURRING"] == "0"
 # Under queue_adapter :sidekiq jobs go to Redis instead; say where.
 SidekiqPush.announce if JobRegistry.sidekiq?
 

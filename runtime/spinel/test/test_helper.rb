@@ -771,10 +771,33 @@ module ActiveJob
     # the controller's freshly-loaded row would never be equal. A check
     # that fails for the wrong reason is worse than a narrower one that
     # says so. Recorded in docs/pipeline/runtime.md.
-    def assert_enqueued_with(job: "", args: nil, &block)
+    #
+    # `at:` IS checked, against the jobs the `:test` adapter holds: a job
+    # `set(wait:/wait_until:)` scheduled is held with its time, and one
+    # within a second of `at` matches, as Rails' `at_range` does. A job
+    # held without a time never matches an `at:`, as in Rails, where its
+    # `at` is nil. With a block, the holds the block made are read off the
+    # append-only log (a job the block runs leaves it, and may hold itself
+    # again); without one, the jobs held now, as Rails reads its adapter's
+    # `enqueued_jobs`, so a job already performed does not match.
+    def assert_enqueued_with(job: "", args: nil, at: nil, &block)
+      held_from = block ? ActiveJob::HOLD_LOG_AT.length : 0
       actual = capture_enqueued_jobs(job.empty? ? [] : [job], &block).length
-      return if actual > 0
-      raise("assert_enqueued_with failed: no #{job} was enqueued")
+      raise("assert_enqueued_with failed: no #{job} was enqueued") if actual == 0
+      return if at.nil?
+      want = at.to_f
+      names = block ? ActiveJob::HOLD_LOG_NAMES : ActiveJob::HELD_NAMES
+      times = block ? ActiveJob::HOLD_LOG_AT : ActiveJob::HELD_AT
+      i = held_from
+      while i < times.length
+        name = names[i]
+        scheduled = times[i]
+        if (job.empty? || name == job) && scheduled > 0.0 && scheduled >= want - 1.0 && scheduled <= want + 1.0
+          return
+        end
+        i += 1
+      end
+      raise("assert_enqueued_with failed: no #{job} was enqueued at #{at}")
     end
   end
 end
@@ -1165,6 +1188,7 @@ class TestBase
     # callbacks enqueue.
     if defined?(ActiveJob)
       ActiveJob.clear_held
+      ActiveJob.reset_hold_log
       @__jobs_from = ActiveJob.performed.length
     end
     # Rails' integration test clears the :test delivery log around every
@@ -2002,6 +2026,13 @@ module ActionView
       super
       ActionController::Current.controller = ActionController::Base.new
     end
+  end
+end
+
+# `ActiveJob::TestCase` is `ActiveSupport::TestCase` with
+# `ActiveJob::TestHelper`, which TestBase already includes.
+module ActiveJob
+  class TestCase < TestBase
   end
 end
 

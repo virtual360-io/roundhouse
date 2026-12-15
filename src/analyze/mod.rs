@@ -4049,6 +4049,26 @@ impl Analyzer {
                     let mut queue: std::collections::VecDeque<(&Expr, &ClassId, usize)> =
                         std::collections::VecDeque::new();
                     queue.push_back((root_body, root_owner, 0));
+                    let callee = |method: &Symbol| -> Option<&Expr> {
+                        own_bodies.get(method).copied().or_else(|| chained_bodies.get(method).copied())
+                    };
+                    // The helpers every run of the action reaches, through calls no branch, block or earlier `return` can skip.
+                    let mut must: BTreeSet<Symbol> = BTreeSet::new();
+                    // Breadth first: a helper is expanded at its shallowest depth, which a deeper path seen first would cap.
+                    let mut must_queue: std::collections::VecDeque<(&Expr, usize)> = std::collections::VecDeque::from([(root_body, 0)]);
+                    while let Some((body, depth)) = must_queue.pop_front() {
+                        let mut calls: BTreeSet<Symbol> = BTreeSet::new();
+                        must_self_calls(body, &mut calls);
+                        for method in calls {
+                            if method == *root_name || !must.insert(method.clone()) || depth + 1 >= MAX_HELPER_CALL_DEPTH {
+                                continue;
+                            }
+                            if let Some(callee_body) = callee(&method) {
+                                must_queue.push_back((callee_body, depth + 1));
+                            }
+                        }
+                    }
+                    let mut assigned_on_every_run: BTreeSet<Symbol> = BTreeSet::new();
                     let mut helper_ivars: HashMap<Symbol, Ty> = HashMap::default();
                     while let Some((body, owner, depth)) = queue.pop_front() {
                         let mut sites: Vec<SendSite> = Vec::new();
@@ -4072,6 +4092,9 @@ impl Analyzer {
                                     if v.is_open() {
                                         continue;
                                     }
+                                    if must.contains(&method) {
+                                        assigned_on_every_run.insert(k.clone());
+                                    }
                                     let merged = match helper_ivars.remove(k) {
                                         Some(prev) => crate::analyze::body::union_of(prev, v.clone()),
                                         None => v.clone(),
@@ -4092,6 +4115,11 @@ impl Analyzer {
                         }
                     }
                     for (k, v) in helper_ivars {
+                        let v = if assigned_on_every_run.contains(&k) {
+                            v
+                        } else {
+                            crate::analyze::body::union_of(v, Ty::Nil)
+                        };
                         ivars.entry(k).or_insert(v);
                     }
                 };
@@ -13866,6 +13894,120 @@ mod keyword_splat_tests {
 }
 
 /// Does `body` call `super` anywhere (bare or with arguments)?
+/// The implicit-self calls `expr` makes on every run: not under a branch, a block, the right of `&&`/`||`, a
+/// `rescue`d body or past a statement that may `return`. A call both branches of an `if` make counts.
+fn must_self_calls(expr: &Expr, out: &mut BTreeSet<Symbol>) {
+    match &*expr.node {
+        // A `respond_to` arm runs on every render of its format's view: the view is rendered from that arm.
+        ExprNode::Send { recv: None, method, block: Some(block), .. } if method.as_str() == "respond_to" => {
+            if let ExprNode::Lambda { body, params, .. } = &*block.node {
+                for arm in format_arms(body, params.first()) {
+                    must_self_calls(arm, out);
+                }
+            }
+        }
+        ExprNode::Send { recv, method, args, .. } => {
+            match recv {
+                None => {
+                    out.insert(method.clone());
+                }
+                Some(r) if matches!(&*r.node, ExprNode::SelfRef) => {
+                    out.insert(method.clone());
+                }
+                Some(r) => must_self_calls(r, out),
+            }
+            must_in_order(args.iter(), out);
+        }
+        ExprNode::Seq { exprs } => {
+            for e in exprs {
+                must_self_calls(e, out);
+                if may_return(e) {
+                    break;
+                }
+            }
+        }
+        ExprNode::If { cond, then_branch, else_branch } => {
+            must_self_calls(cond, out);
+            let (mut then_calls, mut else_calls) = (BTreeSet::new(), BTreeSet::new());
+            must_self_calls(then_branch, &mut then_calls);
+            must_self_calls(else_branch, &mut else_calls);
+            out.extend(then_calls.intersection(&else_calls).cloned());
+        }
+        ExprNode::BoolOp { left, .. } => must_self_calls(left, out),
+        ExprNode::Assign { value, .. } | ExprNode::Return { value } | ExprNode::Cast { value, .. } => {
+            must_self_calls(value, out)
+        }
+        ExprNode::Let { value, body, .. } => {
+            must_self_calls(value, out);
+            if !may_return(value) {
+                must_self_calls(body, out);
+            }
+        }
+        ExprNode::Array { elements, .. } => must_in_order(elements.iter(), out),
+        ExprNode::Hash { entries, .. } => must_in_order(entries.iter().flat_map(|(k, v)| [k, v]), out),
+        ExprNode::StringInterp { parts } => must_in_order(
+            parts.iter().filter_map(|part| match part {
+                crate::expr::InterpPart::Expr { expr } => Some(expr),
+                _ => None,
+            }),
+            out,
+        ),
+        ExprNode::MultiAssign { value, .. } => must_self_calls(value, out),
+        ExprNode::OpAssign { op, value, .. }
+            if !matches!(op, crate::expr::OpAssignOp::OrOr | crate::expr::OpAssignOp::AndAnd) =>
+        {
+            must_self_calls(value, out)
+        }
+        _ => {}
+    }
+}
+
+/// Eagerly evaluated children, in order, up to one that may `return`: what follows it may not run.
+fn must_in_order<'a>(children: impl Iterator<Item = &'a Expr>, out: &mut BTreeSet<Symbol>) {
+    for child in children {
+        must_self_calls(child, out);
+        if may_return(child) {
+            break;
+        }
+    }
+}
+
+/// The bodies of a `respond_to` block's `format.<type> { … }` arms.
+fn format_arms<'a>(body: &'a Expr, collector: Option<&Symbol>) -> Vec<&'a Expr> {
+    let stmts: Vec<&Expr> = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        _ => vec![body],
+    };
+    stmts
+        .into_iter()
+        .filter_map(|stmt| match &*stmt.node {
+            // Only the collector's own arms: another block in the respond_to body (`[].each { … }`) may never run.
+            ExprNode::Send { recv: Some(recv), block: Some(block), .. }
+                if matches!(&*recv.node, ExprNode::Var { name, .. } if Some(name) == collector) =>
+            {
+                match &*block.node {
+                    ExprNode::Lambda { body, .. } => Some(body),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `expr` holds a `return` outside any block or lambda, which may end the method before what follows it.
+fn may_return(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Return { .. } => true,
+        ExprNode::Lambda { .. } => false,
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |child| found = found || may_return(child));
+            found
+        }
+    }
+}
+
 fn expr_calls_super(body: &Expr) -> bool {
     let mut found = matches!(&*body.node, ExprNode::Super { .. });
     body.node.for_each_child(&mut |c| found = found || expr_calls_super(c));
