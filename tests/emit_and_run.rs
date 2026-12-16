@@ -24062,6 +24062,8 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "emit_and_run/static_data_macro.rs"]
+mod static_data_macro;
 #[path = "support/loaded_framework_branch_app.rs"]
 mod loaded_framework_branch_app;
 #[path = "emit_and_run/loaded_framework_branch.rs"]

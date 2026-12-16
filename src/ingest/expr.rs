@@ -3239,6 +3239,16 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     message: "`class << obj` on an object other than self inside a method or block (its body defines on that object)".into(),
                 });
             }
+            // `class << self; self; end` (active_hash's `the_meta_class`): the body's `self` is the singleton class, not
+            // the object, as `obj.singleton_class` above.
+            if let Some(only) = sc.body().and_then(|b| b.as_statements_node()).and_then(|s| {
+                let stmts: Vec<_> = s.body().iter().collect();
+                (stmts.len() == 1).then(|| stmts.into_iter().next()).flatten()
+            }) && only.as_self_node().is_some()
+            {
+                let owner = Expr::new(span, ExprNode::SelfRef);
+                return Ok(Expr::new(span, ExprNode::Send { recv: Some(owner), method: Symbol::from("singleton_class"), args: Vec::new(), block: None, parenthesized: false }));
+            }
             match sc.body() {
                 Some(body) => return ingest_expr(&body, file),
                 None => ExprNode::Lit { value: Literal::Nil },

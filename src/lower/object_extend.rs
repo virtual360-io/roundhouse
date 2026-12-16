@@ -618,7 +618,15 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
             found
         }
         fn writes(e: &Expr, name: &str) -> bool {
-            let mut found = matches!(&*e.node, ExprNode::Assign { target: crate::expr::LValue::Var { name: n, .. }, .. } if n.as_str() == name);
+            let is_name = |t: &crate::expr::LValue| matches!(t, crate::expr::LValue::Var { name: n, .. } if n.as_str() == name);
+            // A pattern's bindings aren't walked: any match after the bind counts as a write.
+            let mut found = match &*e.node {
+                ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => is_name(target),
+                ExprNode::MultiAssign { targets, .. } => targets.iter().any(is_name),
+                ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|r| r.binding.as_ref().is_some_and(|b| b.as_str() == name)),
+                ExprNode::CaseMatch { .. } | ExprNode::MatchPredicate { .. } | ExprNode::MatchRequired { .. } => true,
+                _ => false,
+            };
             e.node.for_each_child(&mut |c| found |= writes(c, name));
             found
         }
