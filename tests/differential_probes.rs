@@ -27,11 +27,6 @@ use differential_probes::{Go, Known, Owner, Ruby, Ty, TypeScript, check, known};
 const KNOWN_RUBY: &[Known] = &[
     // Time#to_fs (#2709).
     known(
-        "s:Time.to_fs(i)#*",
-        "a bare Time#to_fs is emitted as is (lower/time_current.rs: every target is said to answer to_s), \
-         and the Ruby runtime has no Time#to_fs: NoMethodError",
-    ),
-    known(
         "s:Time.to_fs(:epoch)(i)#*",
         "to_fs with a format the app does not register is left in source shape (lower/time_current.rs, \
          decline), and the Ruby runtime has no Time#to_fs: NoMethodError, where Rails falls back to to_s",

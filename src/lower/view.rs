@@ -56,15 +56,54 @@ pub(crate) fn extract_pluralize_plural_arg(arg: &Expr) -> Option<&Expr> {
     }
 }
 
+pub(crate) fn pluralize_call_args_valid(args: &[Expr]) -> bool {
+    matches!(args.len(), 2 | 3)
+        && !matches!(&*args[0].node, ExprNode::Splat { .. })
+        && !matches!(&*args[1].node, ExprNode::Splat { .. })
+        && (args.len() == 2 || extract_pluralize_plural_arg(&args[2]).is_some())
+}
+
 pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
-    let mut label = Expr::new(span, ExprNode::Send {
-        recv: Some(count),
-        method: crate::ident::Symbol::from("to_s"),
-        args: vec![],
-        block: None,
-        parenthesized: false,
-    });
+    let mut label = if plural.is_some() {
+        match &*count.node {
+            ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => {
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "0".to_string() } })
+            }
+            ExprNode::Lit { value: Literal::Bool { value: true } } => {
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: "true".to_string() } })
+            }
+            ExprNode::Lit {
+                value: Literal::Int { .. }
+                    | Literal::Float { .. }
+                    | Literal::Str { .. }
+                    | Literal::Sym { .. },
+            } => Expr::new(span, ExprNode::Send {
+                recv: Some(count),
+                method: crate::ident::Symbol::from("to_s"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+            _ => Expr::new(span, ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const {
+                    path: vec![crate::ident::Symbol::from("Inflector")],
+                })),
+                method: crate::ident::Symbol::from("pluralize_count_label"),
+                args: vec![count],
+                block: None,
+                parenthesized: true,
+            }),
+        }
+    } else {
+        Expr::new(span, ExprNode::Send {
+            recv: Some(count),
+            method: crate::ident::Symbol::from("to_s"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        })
+    };
     label.ty = Some(crate::ty::Ty::Str);
     let (method, args) = match plural {
         Some(p) => ("pluralize_formatted_with", vec![label, word, p]),
@@ -886,12 +925,12 @@ pub fn classify_view_helper<'a>(
             record: &args[0],
             prefix: Some(&args[1]),
         }),
-        ("pluralize", 2) => Some(ViewHelperKind::Pluralize {
+        ("pluralize", 2) if pluralize_call_args_valid(args) => Some(ViewHelperKind::Pluralize {
             count: &args[0],
             word: &args[1],
             plural: None,
         }),
-        ("pluralize", 3) if extract_pluralize_plural_arg(&args[2]).is_some() => {
+        ("pluralize", 3) if pluralize_call_args_valid(args) => {
             Some(ViewHelperKind::Pluralize {
                 count: &args[0],
                 word: &args[1],

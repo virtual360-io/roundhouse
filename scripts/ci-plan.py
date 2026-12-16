@@ -136,6 +136,7 @@ SPINEL_TESTS = [
     "around_block_filter_spinel",
     "included_hook_constructor_spinel",
     "after_initialize_bare_new_spinel",
+    "enum_validate_integer_spinel",
     "find_or_create_bang_records",
     "before_action_return_spinel",
     "concern_filter_reach_spinel",

@@ -272,6 +272,8 @@ fn tiny_blog_round_trips() {
         html_safe_method_defs: Default::default(),
         html_safe_whole_defs: Default::default(),
         time_formats: std::collections::BTreeMap::new(),
+        date_format_names: std::collections::BTreeSet::new(),
+        typed_store_date_attrs: std::collections::BTreeSet::new(),
         generated_helper_methods: std::collections::BTreeMap::new(),
         module_mixins: Vec::new(),
         rake_tasks_source: None,

@@ -830,6 +830,15 @@ module Rails
       "UTC"
     end
 
+    # `config.action_dispatch.show_exceptions` in the test environment, as a
+    # String ("all", "rescuable" or "none"; `true`/`false` read as "all" and
+    # "none"). Rails' own default is "all"; ingest lifts an app's
+    # `config/environments/test.rb` line into an override on the reopen. The
+    # test harness answers a mapped exception with its status unless "none".
+    def config_test_show_exceptions
+      "all"
+    end
+
     # `config.filter_parameters`: the keys `request.filtered_parameters`
     # masks (Rails' `rails new` initializer lists `:passw`, `:token`,
     # ...). Same framework-default shape as `config_time_zone` above:

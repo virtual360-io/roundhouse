@@ -2626,6 +2626,13 @@ module ActiveRecord
       to_a.sort_by { |x| yield x }
     end
 
+    # `sort` — Rails delegates it to the loaded records, ordered by their
+    # `<=>` (AR core compares ids, in the Ruby-family overlays). The
+    # block form is not here yet.
+    def sort
+      to_a.sort
+    end
+
     # `inject(initial) { |acc, x| ... }` — the accumulator form the
     # corpus uses (vote-hash batchers). The no-initial and Symbol forms
     # aren't modeled; callers pass an explicit seed.

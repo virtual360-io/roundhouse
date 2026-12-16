@@ -1556,8 +1556,13 @@ fn every_runtime_method_body_concretely_typed() {
     // the time `due_index` and `next_due_in` read) are untyped as `drain`'s and `perform_held`'s `work` are (+3 in
     // active_job.rb). The ceiling is the measure.
     // MEASURED 1214 on merging main into this branch (main's 1204, this branch's +10). The ceiling is the measure.
-    // MEASURED 1284 on v360-once-all-prs merged with origin/main (2e4abbd82).
-    const CEILING: usize = 1284;
+    // MEASURED 1226 with `button_to`'s `params:` hidden inputs (+12 in action_view/view_helpers.rb):
+    // `button_to_params` reads the params Hash's keys and values, and a nested Hash's or Array's, which are
+    // as mixed as any options Hash's. The ceiling is the measure.
+    // MEASURED 1229 with an Array inside a Hash value (`article[tag_ids][]`, +3 in action_view/view_helpers.rb):
+    // its elements are as mixed as the Hash's values. The ceiling is the measure.
+    // MEASURED 1297 on v360-once-all-prs merged with origin/main (71487ab0f).
+    const CEILING: usize = 1297;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

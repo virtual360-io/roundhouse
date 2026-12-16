@@ -2005,12 +2005,27 @@ pub(crate) fn insert_framework_stubs(
         ),
     );
     inf.class_methods.insert(
+        Symbol::from("pluralize_count_label"),
+        fn_sig(
+            vec![(
+                Symbol::from("count"),
+                Ty::Union {
+                    variants: vec![Ty::Str, Ty::Int, Ty::Float, Ty::Bool, Ty::Nil].into(),
+                },
+            )],
+            Ty::Str,
+        ),
+    );
+    inf.class_methods.insert(
         Symbol::from("pluralize_formatted_with"),
         fn_sig(
             vec![
                 (Symbol::from("count"), Ty::Str),
                 (Symbol::from("singular"), Ty::Str),
-                (Symbol::from("plural"), Ty::Str),
+                (
+                    Symbol::from("plural"),
+                    Ty::Union { variants: vec![Ty::Str, Ty::Bool, Ty::Nil].into() },
+                ),
             ],
             Ty::Str,
         ),
@@ -3821,12 +3836,19 @@ pub(crate) fn view_uses_dynamic_url_hash(body: &Expr) -> bool {
 
 /// The views that need the request's controller, action and path
 /// parameters for a [`dynamic_url_hash`] URL or a recalled route segment
-/// (`route_param_recall`): those reading one, and those rendering a
-/// partial that does, so the values reach the partial.
+/// (`route_param_recall`), or a partial reading `action_name` /
+/// `controller_name` itself (auction-rails' form marks itself submitted
+/// `if action_name == "create"`): those reading one, and those rendering
+/// a partial that does, so the values reach the partial.
 pub(crate) fn request_context_views(views: &[View]) -> crate::det::HashSet<String> {
     let mut out: crate::det::HashSet<String> = views
         .iter()
-        .filter(|v| view_uses_dynamic_url_hash(&v.body) || view_uses_bare_name(&v.body, "path_parameters"))
+        .filter(|v| {
+            view_uses_dynamic_url_hash(&v.body)
+                || view_uses_bare_name(&v.body, "path_parameters")
+                || (split_view_name(v.name.as_str()).1.starts_with('_')
+                    && (view_uses_bare_name(&v.body, "action_name") || view_uses_bare_name(&v.body, "controller_name")))
+        })
         .map(|v| v.name.as_str().to_string())
         .collect();
     let pools = crate::det::HashMap::default();

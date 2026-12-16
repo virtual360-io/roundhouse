@@ -2032,6 +2032,15 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 methods.append(&mut synth);
             }
         }
+        // `config.action_dispatch.show_exceptions` in the test environment:
+        // whether a test request answers a mapped exception with its status
+        // (the harness's `run_controller`) or raises it into the test.
+        if let Ok(test_env) = vfs.read(&dir.join("config/environments/test.rb"))
+            && let Some(method) = show_exceptions_method(&test_env, &dir.join("config/environments/test.rb").display().to_string())
+            && let Ok(mut synth) = crate::runtime_src::parse_methods(&method)
+        {
+            methods.append(&mut synth);
+        }
         // `config.content_security_policy do |policy| … end`. The
         // request copies this per call; nil (the runtime default) when
         // the initializer is absent or DISABLE_CONTENT_SECURITY_POLICY
@@ -2553,6 +2562,9 @@ end
                     };
                     app.time_formats
                         .insert(crate::ident::Symbol::from(name.as_str()), format);
+                }
+                for name in extract_date_format_names(&bytes, &path_str) {
+                    app.date_format_names.insert(crate::ident::Symbol::from(name.as_str()));
                 }
                 // Same directory, same read: `X.prepend Y` / `X.include
                 // Y`. Recorded whether or not either constant is in the
@@ -4030,6 +4042,8 @@ end
     splice_concerns_into_controllers(&mut app, &splice_resolver);
     // After the splice: each controller's copy of a concern's body names that controller's model.
     super::controller_name_constants::fold(&mut app);
+    // After the splice: a concern's filter list, named by its constant, reads as the list.
+    super::params_filter_constants::fold(&mut app);
     // After the splice: a concern's filter reads the key as the controller's own body does.
     crate::lower::primary_key_send::rewrite_guarded(&mut app);
     // After the splice: an action a concern provides is not implicit.
@@ -15329,6 +15343,36 @@ pub(super) const FRAMEWORK_CONFIG_KEYS: &[&str] = &[
     "consider_all_requests_local",
 ];
 
+/// The keys an initializer assigns in `Date::DATE_FORMATS`, the Date's
+/// own `to_fs` table (`Date::DATE_FORMATS[:default] = "%Y"`), whatever
+/// the value. A Date reads it where a Time reads `Time::DATE_FORMATS`.
+pub(super) fn extract_date_format_names(source: &[u8], file: &str) -> Vec<String> {
+    let result = super::prism::parse(source, file);
+    let root = result.node();
+    let src = String::from_utf8_lossy(source).into_owned();
+    let stmts = root
+        .as_program_node()
+        .map(|p| p.statements().body().iter().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for stmt in stmts {
+        let Some(call) = stmt.as_call_node() else { continue };
+        if super::util::constant_id_str(&call.name()) != "[]=" {
+            continue;
+        }
+        let Some(path) = call.receiver().and_then(|r| r.as_constant_path_node()) else { continue };
+        let loc = path.location();
+        let text = &src[loc.start_offset()..loc.end_offset()];
+        if text.strip_prefix("::").unwrap_or(text) != "Date::DATE_FORMATS" {
+            continue;
+        }
+        let Some(key) = call.arguments().and_then(|a| a.arguments().iter().next()) else { continue };
+        let Some(key) = key.as_symbol_node() else { continue };
+        out.push(String::from_utf8_lossy(key.unescaped()).into_owned());
+    }
+    out
+}
+
 /// An app-registered `to_fs` format, in either spelling Rails accepts:
 ///
 /// ```ruby
@@ -15354,8 +15398,9 @@ pub(super) const FRAMEWORK_CONFIG_KEYS: &[&str] = &[
 /// `ActiveSupport::DateFormats` is a SEPARATE registry whose strings
 /// differ for the same names (`:number` is `"%Y%m%d"` there against
 /// `"%Y%m%d%H%M%S"` here), so it is deliberately not folded in:
-/// Date's format registry is not modeled, and sharing Time's table would
-/// render a full timestamp where Rails renders eight digits.
+/// Date's format registry keeps only its names (`extract_date_format_names`),
+/// and sharing Time's table would render a full timestamp where Rails
+/// renders eight digits.
 pub(super) fn extract_time_formats(source: &[u8], file: &str) -> Vec<(String, TimeFormatSource)> {
     let result = super::prism::parse(source, file);
     let root = result.node();
@@ -16262,6 +16307,26 @@ fn setting_program(source: &[u8], file: &str, wanted: &[String]) -> Option<Strin
                 *assigns |= here;
                 if here || touches_local(&stmt) {
                     out.push_str(&format!("if {}\n{inner}else\n{other}end\n", text(src, &branch.predicate(), wanted)));
+                }
+            } else if let Some(branch) = stmt.as_case_node() {
+                // `case`/`when`, kept whole as `if` is: each arm's assignments under its own conditions.
+                let mut here = false;
+                let mut arms = String::new();
+                for when in branch.conditions().iter() {
+                    let Some(when) = when.as_when_node() else { continue };
+                    let mut inner = String::new();
+                    emit(body_of(when.statements()), src, wanted, &mut inner, &mut here);
+                    let conditions: Vec<String> = when.conditions().iter().map(|c| text(src, &c, wanted)).collect();
+                    arms.push_str(&format!("when {}\n{inner}", conditions.join(", ")));
+                }
+                let mut other = String::new();
+                if let Some(e) = branch.else_clause() {
+                    emit(body_of(e.statements()), src, wanted, &mut other, &mut here);
+                }
+                *assigns |= here;
+                if here || touches_local(&stmt) {
+                    let subject = branch.predicate().map(|p| text(src, &p, wanted)).unwrap_or_default();
+                    out.push_str(&format!("case {subject}\n{arms}else\n{other}end\n"));
                 }
             } else if let Some(branch) = stmt.as_unless_node() {
                 let mut inner = String::new();
@@ -18405,6 +18470,20 @@ fn wrap_parameters_format_includes_json(rest: &str) -> bool {
         .any(|tok| tok == ":json" || tok == "json")
 }
 
+/// `config.action_dispatch.show_exceptions` as the test environment's file
+/// sets it: the reader runs that file's assignments of the setting, under the
+/// conditions written and with the locals they read, from Rails' default
+/// (`:all`), then names the mode: a Symbol names it, `true` is `:all` and
+/// `false` is `:none` (the pre-7.1 booleans). None when the file assigns it
+/// nowhere, which leaves the runtime's default.
+pub(super) fn show_exceptions_method(source: &[u8], file: &str) -> Option<String> {
+    let wanted = ["action_dispatch".to_string(), "show_exceptions".to_string()];
+    let program = setting_program(source, file, &wanted)?;
+    Some(format!(
+        "def config_test_show_exceptions\n__value = :all\n{program}case __value\nwhen :none, false then \"none\"\nwhen :rescuable then \"rescuable\"\nelse \"all\"\nend\nend\n"
+    ))
+}
+
 pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {
     let source = String::from_utf8_lossy(source);
     for line in source.lines() {
@@ -20019,5 +20098,38 @@ mod route_glob_tests {
         assert_eq!(rel("config/extra/linked/*.rb"), ["config/extra/linked/c.rb"]);
         assert_eq!(rel(&format!("{}/config/extra/*.rb", app.display())), ["config/extra/a.rb"]);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod show_exceptions_tests {
+    use super::show_exceptions_method;
+
+    fn read(body: &str) -> Option<String> {
+        show_exceptions_method(format!("Rails.application.configure do\n{body}end\n").as_bytes(), "config/environments/test.rb")
+    }
+
+    #[test]
+    fn the_reader_runs_the_assignments_in_order_from_rails_default() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  config.action_dispatch.show_exceptions = :rescuable\n").unwrap();
+        let start = method.find("__value = :all").unwrap();
+        let none = method.find("__value = (:none)").unwrap();
+        let rescuable = method.find("__value = (:rescuable)").unwrap();
+        assert!(start < none && none < rescuable, "{method}");
+        assert_eq!(read("  config.cache_classes = false\n"), None);
+    }
+
+    #[test]
+    fn a_case_arm_keeps_its_condition() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  case ENV[\"RESCUE\"]\n  when \"1\"\n    config.action_dispatch.show_exceptions = :rescuable\n  end\n").unwrap();
+        assert!(method.contains("case ENV[\"RESCUE\"]\nwhen \"1\"\n__value = (:rescuable)"), "{method}");
+    }
+
+    #[test]
+    fn a_conditional_assignment_keeps_its_condition() {
+        let method = read("  config.action_dispatch.show_exceptions = :none\n  if ENV[\"RESCUE\"]\n    config.action_dispatch.show_exceptions = :rescuable\n  end\n").unwrap();
+        assert!(method.contains("ENV[\"RESCUE\"]"), "{method}");
+        let method = read("  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n").unwrap();
+        assert!(method.contains("mode = :rescuable"), "{method}");
     }
 }

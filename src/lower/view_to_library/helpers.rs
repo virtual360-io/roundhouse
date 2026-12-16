@@ -229,9 +229,11 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // word is the caller's), so the template escapes it, as it does
         // `truncate`'s.
         Pluralize { count, word, plural } => {
+            let count = rewrite_helpers_in_expr(*count, ctx);
+            let word = rewrite_helpers_in_expr(*word, ctx);
             let plural = plural.cloned().map(|p| rewrite_helpers_in_expr(&p, ctx));
             let pluralized = crate::lower::view::pluralize_helper_call(
-                (*count).clone(), (*word).clone(), plural,
+                count, word, plural,
             );
             Some(view_helpers_call("html_escape", vec![pluralized]))
         }
@@ -963,8 +965,26 @@ pub(crate) fn button_to_wrapper_markup(
     mut opts_entries: Vec<(Expr, Expr)>,
 ) -> (Vec<InterpPart>, Vec<InterpPart>) {
     let method_expr = take_opt(&mut opts_entries, "method").unwrap_or_else(default_method_sym);
-    let form_class_expr =
-        take_opt(&mut opts_entries, "form_class").unwrap_or_else(default_form_class);
+    // `form:` — the `<form>`'s own attributes (`form: { data: { turbo:
+    // false } }`); a `class:` among them is the form's class, and then
+    // Rails leaves `form_class:` in the button's options. A computed
+    // Hash renders through `render_attrs`.
+    let form_opts = take_opt(&mut opts_entries, "form");
+    let mut form_entries: Vec<(Expr, Expr)> = Vec::new();
+    let mut form_computed: Option<Expr> = None;
+    match form_opts {
+        Some(f) => match &*f.node {
+            ExprNode::Hash { entries, .. } => form_entries = entries.clone(),
+            _ => form_computed = Some(f),
+        },
+        None => {}
+    }
+    let form_class_expr = match take_opt(&mut form_entries, "class") {
+        Some(class) => class,
+        None => take_opt(&mut opts_entries, "form_class").unwrap_or_else(default_form_class),
+    };
+    // `params:` — hidden inputs after the button and the token
+    // (`ViewHelpers.button_to_params`, Rails' `to_form_params`).
     let params_expr = take_opt(&mut opts_entries, "params");
     // Remaining entries become `<button>` attributes.
     let button_opts = opts_entries;
@@ -987,7 +1007,14 @@ pub(crate) fn button_to_wrapper_markup(
         expr: view_helpers_call("html_escape", vec![form_class_expr]),
     });
     parts.push(InterpPart::Text {
-        value: "\">".to_string(),
+        value: "\"".to_string(),
+    });
+    append_attr_parts(&mut parts, &form_entries);
+    if let Some(computed) = form_computed {
+        parts.push(InterpPart::Expr { expr: view_helpers_call("render_attrs", vec![computed]) });
+    }
+    parts.push(InterpPart::Text {
+        value: ">".to_string(),
     });
     // _method hidden input (empty string when method is :get/:post).
     parts.push(InterpPart::Expr {
@@ -1006,12 +1033,8 @@ pub(crate) fn button_to_wrapper_markup(
         // CSRF authenticity_token hidden input.
         suffix.push(InterpPart::Expr { expr: token_input });
     }
-    // Hidden `<input>` fields from `button_to ..., params: { ... }`, matching
-    // Rails' `UrlHelper#to_form_params`.
-    if let Some(params_expr) = params_expr {
-        suffix.push(InterpPart::Expr {
-            expr: view_helpers_call("button_to_params_inputs", vec![params_expr]),
-        });
+    if let Some(params) = params_expr {
+        suffix.push(InterpPart::Expr { expr: view_helpers_call("button_to_params", vec![params]) });
     }
     suffix.push(InterpPart::Text { value: "</form>".to_string() });
     (parts, suffix)

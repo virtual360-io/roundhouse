@@ -677,7 +677,7 @@ fn collect_specs_impl(controllers: &[Controller], report: bool) -> ParamsSpecs {
             collect_from_expr(&action.body, &c.name, &mut index, &mut specs, report);
         }
     }
-    assign_class_ids(&mut specs);
+    assign_class_ids(&mut specs, &mixed_in_names(controllers));
     let mut specs = ParamsSpecs { specs, ..Default::default() };
     scan_create_demand(controllers, &mut specs);
     scan_lookup_demand(controllers, &mut specs);
@@ -1338,7 +1338,33 @@ fn warn_nested_keys(resource: &Symbol, nested: &[Symbol], controller: &ClassId, 
 /// controller's name as a prefix: `Accounts::BotsController` →
 /// `AccountsBotsUserParams`. If no controller is named for the resource,
 /// every list is qualified and the model keeps its untyped `update`.
-fn assign_class_ids(specs: &mut [ParamsSpec]) {
+/// The modules the controllers `include` / `extend` / `prepend`, by
+/// their written name: constants the app defines, which a synthesized
+/// params class must not take (auction-rails' `AuctionParams` concern
+/// holds the `auction` form's field list, the name `<Resource>Params`
+/// gives that resource's class). Only mixins: lowering names its own
+/// params classes in action bodies, never in a mixin.
+fn mixed_in_names(controllers: &[Controller]) -> crate::det::HashSet<ClassId> {
+    let mut out = crate::det::HashSet::default();
+    for c in controllers {
+        for item in &c.body {
+            let crate::dialect::ControllerBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            if !matches!(method.as_str(), "include" | "extend" | "prepend") {
+                continue;
+            }
+            for arg in args {
+                if let ExprNode::Const { path } = &*arg.node {
+                    let name = path.iter().map(Symbol::as_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+                    out.insert(ClassId(Symbol::from(name)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn assign_class_ids(specs: &mut [ParamsSpec], reserved: &crate::det::HashSet<ClassId>) {
     let mut by_resource: BTreeMap<Symbol, Vec<usize>> = BTreeMap::new();
     for (i, spec) in specs.iter().enumerate() {
         by_resource.entry(spec.resource.clone()).or_default().push(i);
@@ -1367,7 +1393,9 @@ fn assign_class_ids(specs: &mut [ParamsSpec]) {
     // Backstop: one controller declaring two different lists for the
     // same resource would qualify to the same name. Rare enough that a
     // positional suffix is a better answer than another naming rule.
-    let mut taken: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    // An app's own mixin holds its name, as a second list of one
+    // controller does: the class takes the next suffix.
+    let mut taken: crate::det::HashSet<ClassId> = reserved.clone();
     for spec in specs.iter_mut() {
         if taken.insert(spec.class_id.clone()) {
             continue;

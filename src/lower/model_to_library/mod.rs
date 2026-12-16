@@ -1347,11 +1347,14 @@ fn writable_permit_fields(
     model: &Model,
     table: Option<&crate::schema::Table>,
     fields: &[crate::ident::Symbol],
+    ids_writers: &[crate::ident::Symbol],
 ) -> Vec<crate::ident::Symbol> {
     use crate::diagnostic::{Diagnostic, DiagnosticKind};
     use crate::ident::Symbol;
 
-    let writable = writable_field_set_for_table(model, table);
+    let mut writable = writable_field_set_for_table(model, table);
+    // A `has_many :through`'s `<singular>_ids=` (`associations::through_ids_writer`).
+    writable.extend(ids_writers.iter().cloned());
 
     fields
         .iter()
@@ -1608,6 +1611,7 @@ fn build_methods_with_finder_inputs(
 
     let through_joins = ThroughJoins::decide(model, models);
     let mut methods: Vec<MethodDef> = Vec::new();
+    let ids_writers = associations::through_ids_writer_fields(model, &through_joins, runtime_relation);
 
     if let Some(table) = schema.tables.get(&model.table.0) {
         let resource = crate::ident::Symbol::from(crate::naming::snake_case(model.name.0.as_str()));
@@ -1625,7 +1629,7 @@ fn build_methods_with_finder_inputs(
         // every permitted field (registration above uses the unfiltered
         // spec); only the assignment synthesis narrows.
         let writable_fields =
-            permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields));
+            permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields, &ids_writers));
         let permitted_fields = writable_fields.as_deref();
         push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name));
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
@@ -1672,18 +1676,18 @@ fn build_methods_with_finder_inputs(
                 .cloned()
                 .collect();
             if spec.is_canonical {
-                let writable = writable_permit_fields(model, Some(table), &scalar);
+                let writable = writable_permit_fields(model, Some(table), &scalar, &ids_writers);
                 self::schema::push_update_typed_variants(
                     &mut methods, model, &writable, &assocs, table, spec,
                 );
                 continue;
             }
-            let writable = writable_permit_fields(model, Some(table), &spec.fields);
+            let writable = writable_permit_fields(model, Some(table), &spec.fields, &ids_writers);
             self::schema::push_from_params_method(
                 &mut methods, model, &writable, Some(table), spec,
                 crate::lower::controller_to_library::params::model_from_params_name(spec),
             );
-            let writable = writable_permit_fields(model, Some(table), &scalar);
+            let writable = writable_permit_fields(model, Some(table), &scalar, &ids_writers);
             self::schema::push_update_typed_variants(
                 &mut methods, model, &writable, &assocs, table, spec,
             );
@@ -1723,7 +1727,7 @@ fn build_methods_with_finder_inputs(
             }) {
                 continue;
             }
-            let writable = writable_permit_fields(model, None, &spec.fields);
+            let writable = writable_permit_fields(model, None, &spec.fields, &[]);
             self::schema::push_from_params_method(
                 &mut methods, model, &writable, None, spec,
                 factory,

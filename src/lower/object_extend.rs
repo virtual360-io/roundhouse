@@ -48,19 +48,19 @@ const DETAIL: &str = "mixing a module into one live object needs a per-object me
                       table, which no compiled target has; the site raises";
 
 pub fn apply_object_extend_stub(app: &mut App) -> Vec<Diagnostic> {
-    apply_object_extend_stub_for(app, crate::project::BuildTarget::Ruby)
+    apply_object_extend_stub_for(app, crate::build_target::BuildTarget::Ruby)
 }
 
 pub fn apply_object_extend_stub_for(
     app: &mut App,
-    target: crate::project::BuildTarget,
+    target: crate::build_target::BuildTarget,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let native = app.native_object_extend;
     mark_hook_bases(app);
     if !native {
         lift_fresh_builtin_extends(app);
-        if target == crate::project::BuildTarget::Spinel {
+        if target == crate::build_target::BuildTarget::Spinel {
             lift_net_http_socket_rbuf_fill_extends(app);
         }
         super::for_each_hook_body(app, &mut |e| stub_sites(e, &mut diags));

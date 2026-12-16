@@ -73,18 +73,18 @@ require "tmpdir"
 
 html_editor = Views::Sites.edit(true, ["index.html"], "tok_secret")
 raise "must not emit params attr on button: #{html_editor}" if html_editor.include?("params=")
-raise "missing path hidden input: #{html_editor}" unless html_editor.include?('<input type="hidden" name="path" value="index.html" autocomplete="off" />')
+raise "missing path hidden input: #{html_editor}" unless html_editor.include?('<input type="hidden" name="path" value="index.html">')
 raise "unexpected token input for editor: #{html_editor}" if html_editor.include?('name="token"')
 
 html_token = Views::Sites.edit(false, ["docs/guide.html"], "tok_secret")
-raise "missing path input: #{html_token}" unless html_token.include?('<input type="hidden" name="path" value="docs/guide.html" autocomplete="off" />')
-raise "missing token input: #{html_token}" unless html_token.include?('<input type="hidden" name="token" value="tok_secret" autocomplete="off" />')
+raise "missing path input: #{html_token}" unless html_token.include?('<input type="hidden" name="path" value="docs/guide.html">')
+raise "missing token input: #{html_token}" unless html_token.include?('<input type="hidden" name="token" value="tok_secret">')
 
 # Nested hash, array, and nil params.
-raise "missing nested a[b]: #{html_editor}" unless html_editor.include?('<input type="hidden" name="a[b]" value="1" autocomplete="off" />')
-raise "missing tags[] x: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="x" autocomplete="off" />')
-raise "missing tags[] y: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="y" autocomplete="off" />')
-raise "missing nil empty: #{html_editor}" unless html_editor.include?('<input type="hidden" name="empty" autocomplete="off" />')
+raise "missing nested a[b]: #{html_editor}" unless html_editor.include?('<input type="hidden" name="a[b]" value="1">')
+raise "missing tags[] x: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="x">')
+raise "missing tags[] y: #{html_editor}" unless html_editor.include?('<input type="hidden" name="tags[]" value="y">')
+raise "missing nil empty: #{html_editor}" unless html_editor.include?('<input type="hidden" name="empty">')
 
 # form_with multipart: true emits enctype="multipart/form-data" even with raw <input type="file">.
 multipart_count = html_editor.scan('enctype="multipart/form-data"').size

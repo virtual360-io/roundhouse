@@ -40,7 +40,11 @@ end
             "app/controllers/demo_controller.rb",
             r#"class DemoController < ApplicationController
   def meta
-    render xml: "<root><ok/></root>"
+    render xml: build_xml
+  end
+
+  def build_xml
+    "<root><ok/></root>"
   end
 
   def sso
@@ -65,7 +69,7 @@ end
         );
         app.write(
             "app/views/demo/list.html.erb",
-            "<p><%= pluralize(@count, \"página\", \"páginas\") %> | <%= pluralize(1, \"página\", \"páginas\") %></p>\n",
+            "<p><%= pluralize(@count, \"página\", \"páginas\") %> | <%= pluralize(1, \"página\", \"páginas\") %> | <%= pluralize(nil, \"person\", \"people\") %> | <%= pluralize(false, \"person\", \"people\") %> | <%= pluralize(\"\", \"person\", \"people\") %></p>\n",
         );
         app
     }
@@ -125,16 +129,48 @@ require_relative "runtime/action_controller_send_data"
 raise "p2" unless Inflector.pluralize_formatted_with("2", "página", "páginas") == "2 páginas"
 raise "p1" unless Inflector.pluralize_formatted_with("1", "página", "páginas") == "1 página"
 raise "p0" unless Inflector.pluralize_formatted_with("0", "página", "páginas") == "0 páginas"
+raise "p_nil_irreg" unless Inflector.pluralize_formatted_with("2", "person", nil) == "2 people"
+raise "p_false_irreg" unless Inflector.pluralize_formatted_with("2", "person", false) == "2 people"
+raise "p_empty_str" unless Inflector.pluralize_formatted_with("2", "item", "") == "2 "
 
-uf = ActionDispatch::Http::UploadedFile.new("PK\x03\x04hello", "site.zip", "application/zip")
+uf = ActionDispatch::Http::UploadedFile.new(+"PK\x03\x04hello", "site.zip", "application/zip")
 tf = uf.tempfile
+uf.read.clear
+raise "upload.read.clear corrupted upload.read" unless uf.read == "PK\x03\x04hello"
+raise "upload.read.clear corrupted tempfile.read" unless tf.read == "PK\x03\x04hello"
+tf.rewind
 raise "missing path" unless File.exist?(tf.path)
 raise "bad disk bytes" unless File.binread(tf.path) == "PK\x03\x04hello"
+z = tf.read(0)
+raise "read(0) must be mutable empty string" unless z == "" && !z.frozen?
+z << "ok"
+raise "read(0) mutate failed" unless z == "ok"
 raise "bad read" unless tf.read(2) == "PK" && tf.read == "\x03\x04hello"
 tf.rewind
 raise "bad rewind" unless tf.read == "PK\x03\x04hello"
 tf.unlink
 raise "unlink failed" if File.exist?(tf.path)
+
+long_ext_upload = ActionDispatch::Http::UploadedFile.new("abc", "report." + ("x" * 220), "application/octet-stream")
+long_tf = long_ext_upload.tempfile
+raise "basename exceeded 255 bytes" unless File.basename(long_tf.path).bytesize <= 255
+raise "long ext file missing" unless File.exist?(long_tf.path)
+long_tf.unlink
+
+require_relative "runtime/action_view/view_helpers"
+module ViewBufferCap
+  def self.alloc(_sym); +""; end
+  def self.store(_sym, _len); end
+end unless defined?(ViewBufferCap)
+module ActiveSupport
+  module Notifications
+    def self.render_start; nil; end
+    def self.render_finish(*); end
+  end
+end unless defined?(ActiveSupport::Notifications)
+require_relative "app/views/demo/list"
+rendered = Views::Demo.list(2)
+raise "expected 0 people for nil/false and empty count preserved: #{rendered.inspect}" unless rendered.include?("2 páginas | 1 página | 0 people | 0 people |  people")
 
 puts "CTRL_PARITY_OK"
 "#;
@@ -149,5 +185,81 @@ puts "CTRL_PARITY_OK"
     assert!(
         run.status.success() && stdout.contains("CTRL_PARITY_OK"),
         "probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn render_xml_refuses_non_string_values() {
+    let app = App::new();
+    app.write(
+        "app/controllers/demo_controller.rb",
+        r#"class DemoController < ApplicationController
+  def meta
+    render xml: { ok: true }
+  end
+
+  def list
+    @count = 2
+  end
+end
+"#,
+    );
+    let (ok, err, _out) = app.emit("spinel");
+    assert!(!ok, "non-String render xml: must refuse rather than pass object as body");
+    assert!(
+        err.contains("`render xml:` with a non-String value is not lowered"),
+        "expected render xml non-String diagnostic, got:\n{err}"
+    );
+}
+
+#[test]
+fn boolean_pluralize_counts_emit_valid_rust_without_bool_or_int() {
+    let app = App::new();
+    app.write(
+        "app/controllers/demo_controller.rb",
+        r#"class DemoController < ApplicationController
+  def list
+    @flag = false
+    @count = 2
+  end
+end
+"#,
+    );
+    app.write(
+        "app/views/demo/list.html.erb",
+        "<p><%= pluralize(false, \"person\", \"people\") %> | <%= pluralize(true, \"person\", \"people\") %> | <%= pluralize(@flag, \"person\", \"people\") %> | <%= pluralize(@count, \"person\", \"people\") %></p>\n",
+    );
+    let (ok, err, out) = app.emit("rust");
+    assert!(ok, "rust emit failed:\n{err}");
+    let mut rs_sources = Vec::new();
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<(PathBuf, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_rs(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    collect_rs(&out.join("src"), &mut rs_sources);
+    let view_rs = rs_sources
+        .iter()
+        .find(|(p, src)| !p.ends_with("inflector.rs") && src.contains("pluralize_formatted_with"))
+        .map(|(_, src)| src.as_str())
+        .expect("emitted Rust view calling pluralize_formatted_with");
+    assert!(
+        !view_rs.contains("|| 0"),
+        "Rust view must not emit invalid bool || 0:\n{view_rs}"
+    );
+    assert!(
+        view_rs.contains("Inflector::pluralize_count_label("),
+        "Rust view must normalize dynamic count via Inflector::pluralize_count_label:\n{view_rs}"
+    );
+    let inf_rs = std::fs::read_to_string(out.join("src/inflector.rs"))
+        .expect("read emitted src/inflector.rs");
+    assert!(
+        inf_rs.contains("pub fn pluralize_count_label("),
+        "Rust Inflector must define pluralize_count_label:\n{inf_rs}"
     );
 }

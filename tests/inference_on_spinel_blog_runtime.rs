@@ -800,8 +800,11 @@ fn untyped_subexpressions_baseline() {
     // `where` does) in place of `Base.sanitize_sql_array` (1624): that was the only call seeding
     // `sanitize_sql_array` / `sanitize_sql`'s parameters, which now read as untyped on this RBS-less probe (+7, in
     // active_record/connection.rb); the RBS-paired gate stays fully typed.
-    // MEASURED 1642 on v360-once-all-prs merged with origin/main (2e4abbd82).
-    const CEILING: usize = 1642;
+    // MEASURED 1633 on `attributes=` beside `assign_attributes` (1631): each hands its unseeded `attributes` to the
+    // shared `_assign_attributes_hash` (+2, in active_record/connection.rb); connection.rbs types them for the
+    // RBS-paired gate.
+    // MEASURED 1644 on v360-once-all-prs merged with origin/main (71487ab0f).
+    const CEILING: usize = 1644;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
