@@ -267,7 +267,7 @@ module ActiveRecord
     def self.sum: (String | Symbol expr) -> (Integer | Float)
     def self.touch_all: (?Symbol? name) -> Integer
     def self.unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
-    def self.update_all: (Hash[Symbol, untyped] | String updates) -> Integer
+    def self.update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
     def self.with_recursive: (Hash[Symbol, Array[Relation]] ctes) -> Relation
     def self.without: (*untyped records) -> Relation
     def self.all: () -> Relation

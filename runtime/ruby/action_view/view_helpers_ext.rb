@@ -465,8 +465,17 @@ module ActionView
     MINUTES_IN_QUARTER_YEAR = 131400
     MINUTES_IN_THREE_QUARTERS_YEAR = 394200
 
+    # Rails measures from `Time.current`; this reads `Time.now`, so a
+    # test's `travel_to` does not move it (this file's typing sees no
+    # travelled clock: `ActiveSupport.now` is the Ruby-family overlay's).
     def self.time_ago_in_words(from_time, include_seconds: false)
       distance_of_time_in_words(from_time, Time.now, include_seconds: include_seconds)
+    end
+
+    # Rails' `alias_method :distance_of_time_in_words_to_now,
+    # :time_ago_in_words` (auction-rails' "3 days left").
+    def self.distance_of_time_in_words_to_now(from_time, include_seconds: false)
+      time_ago_in_words(from_time, include_seconds: include_seconds)
     end
 
     def self.distance_of_time_in_words(from_time, to_time, include_seconds: false)

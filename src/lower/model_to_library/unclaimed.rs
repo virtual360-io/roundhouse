@@ -499,6 +499,7 @@ mod tests {
                 .collect(),
             enums: Default::default(),
             enum_defaults: Default::default(),
+            enum_validated: Default::default(),
             attribute_defaults: Default::default(),
             class_attr_defaults: Default::default(),
             lexical_shadows: Vec::new(),

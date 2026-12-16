@@ -191,7 +191,7 @@ fn subclass_column_default(call: &Expr, methods: &[crate::dialect::MethodDef], b
         return None;
     }
     let class_methods = crate::ingest::column_attribute_defaults::public_class_methods(methods.iter());
-    let (name, default) = crate::ingest::column_attribute_defaults::column_default(call, &[], &base.table, &base.enums, &class_methods)?;
+    let (name, default) = crate::ingest::column_attribute_defaults::column_default(call, &[], &base.table, &base.enums, &class_methods, false)?;
     let setter = format!("{}=", name.as_str());
     let writes_it = methods.iter().any(|m| m.name.as_str() == setter && m.receiver == crate::dialect::MethodReceiver::Instance)
         || base.base_writers.contains(&setter);

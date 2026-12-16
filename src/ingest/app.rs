@@ -912,6 +912,12 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     super::library_class::reset_conditional_constants();
     super::each_validator::reset();
     let _source_root = super::sources::set_root(dir);
+    let _frameworks = super::util::loading_frameworks(
+        vfs.read_to_string(&dir.join("config/application.rb"))
+            .ok()
+            .and_then(|source| crate::lower::defined_const_fold::loaded_frameworks(&source))
+            .unwrap_or_default(),
+    );
     let config = roundhouse_config(vfs, dir)?;
     let extensions = project_extensions(vfs, dir, &config)?;
     if let Some(mode) = config.spinel.int_overflow.as_deref()
@@ -1517,6 +1523,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     app.boot_gem_entries = boot_gem_entries(vfs, dir, lock.as_ref(), &path_gems);
     let mut support_seen: crate::det::HashSet<PathBuf> = crate::det::HashSet::default();
     let boot_required = boot_required_files(vfs, dir);
+    let before_rails = required_before_rails(vfs, dir);
     let mut support_batches: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
     for sub in support_roots(vfs, dir, &roots, &path_gems, &lib_ignores) {
         let support_dir = dir.join(&sub);
@@ -1564,6 +1571,9 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             }
             let Ok(source) = vfs.read(&entry) else { continue };
             let path_str = entry.display().to_string();
+            // Not with the frameworks loaded where `config/application.rb` requires the file above its `rails`
+            // require: Ruby runs it before they load, so their constants decide no branch of it.
+            let _before_rails = before_rails.contains(&entry).then(|| super::util::loading_frameworks(Vec::new()));
             // An ActiveRecord class is one wherever it lives. A
             // packwerk package under `lib/`, or an engine's models
             // reached through an autoload path, used to land here as
@@ -2687,6 +2697,7 @@ end
             }
         }
     }
+    rename_colliding_struct_bases(&mut app, &initializer_defined);
 
     let mut model_files = Vec::new();
     for root in &roots {
@@ -3666,7 +3677,7 @@ end
         }
     }
     let const_resolver = crate::timings::phase("rubydex: wait", || const_resolver.finish());
-    let (rate_limit_stores, rate_limit_store_values) = super::rate_limit::install_boot_stores(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources));
+    let (rate_limit_stores, rate_limit_store_values) = super::rate_limit::install_boot_stores(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources), &sources);
     if app.queue_adapter.as_deref() == Some("sidekiq") {
         sidekiq_warnings.into_iter().for_each(warn_sidekiq);
         sidekiq_redis_refused.into_iter().for_each(refuse_sidekiq);
@@ -3989,7 +4000,7 @@ end
     // the controller that called it directly.
     super::allow_browser::lower_allow_browser(&mut app);
     super::controller_csp::expand(&mut app);
-    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources));
+    super::rate_limit::lower_rate_limit(&mut app, rate_limit_stores, &const_resolver.for_sources(&sources), &sources);
     // The concern that wraps the pagy gem's `pagy` in a bounds check.
     super::pagy::lower_pagy(&mut app)?;
     super::invisible_captcha::lower_invisible_captcha(&mut app);
@@ -10962,6 +10973,9 @@ fn fold_concern_enums_into_models(
                         .entry(decl.column.clone())
                         .or_insert_with(|| d.clone());
                 }
+                if decl.validated && !model.enum_validated.contains(&decl.column) {
+                    model.enum_validated.push(decl.column.clone());
+                }
             }
         }
     }
@@ -12407,6 +12421,94 @@ fn nested_under(
         .collect()
 }
 
+/// The generated base of a `class X < Struct.new(…)`, or of a `X = Struct.new(…)` whose block defines `initialize`, is
+/// named `XStruct` (`struct_base_id`). Where the app names a class or constant that way besides (`PairStruct =
+/// Struct.new(:tag)` beside `class Pair < Struct.new(:value)`, in this opening of the owner or another), the two
+/// would be one class and the later `initialize` would replace the earlier. Ruby's base is anonymous, so it takes
+/// the first of `XStruct2`, `XStruct3`, … that nothing names, and the classes that inherit it follow (#2562).
+///
+/// Every name is compared as the constant path Ruby resolves it to: what a reopened `Object` declares (`class Object;
+/// PairStruct2 = 5; end`, a class or module in its body, or a struct subclass whose base is `Object::PairStruct`) is
+/// recorded under `Object::` and is the top-level name, and a file of constants alone writes its constants at the
+/// top level.
+fn rename_colliding_struct_bases(app: &mut App, initializer_defined: &[crate::dialect::LibraryClass]) {
+    use crate::dialect::{LibraryClass, LibraryClassOrigin};
+    let owner_of = |lc: &LibraryClass| match &lc.origin {
+        Some(LibraryClassOrigin::StructSuperclass { owner, .. }) => Some(owner.clone()),
+        _ => None,
+    };
+    let canonical = |name: &str| name.strip_prefix("Object::").unwrap_or(name).to_string();
+    let mut taken: HashSet<String> = HashSet::default();
+    // A class or module's own name (a generated base's is what may move) and its constants: the support files' and,
+    // kept or dropped later (`keep_initializer_defined`), an initializer's, which would give way to a base of their
+    // name.
+    for lc in app.library_classes.iter().chain(initializer_defined) {
+        let name = lc.name.0.as_str();
+        if owner_of(lc).is_none() {
+            taken.insert(canonical(name));
+        }
+        for (constant, _) in &lc.constants {
+            let path = if lc.is_file_constants() { constant.as_str().to_string() } else { format!("{name}::{}", constant.as_str()) };
+            taken.insert(canonical(&path));
+        }
+    }
+    taken.extend(app.models.iter().map(|m| canonical(m.name.0.as_str())));
+    taken.extend(app.controllers.iter().map(|c| canonical(c.name.0.as_str())));
+    // A model's or a controller's own constants (`PairStruct2 = 5` in its body).
+    let own_constant = |owner: &ClassId, expr: &crate::expr::Expr| match &*expr.node {
+        crate::expr::ExprNode::Assign { target: crate::expr::LValue::Const { path }, .. } if path.len() == 1 => {
+            Some(canonical(&format!("{}::{}", owner.0.as_str(), path[0].as_str())))
+        }
+        _ => None,
+    };
+    for model in &app.models {
+        taken.extend(model.body.iter().filter_map(|item| match item {
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } => own_constant(&model.name, expr),
+            _ => None,
+        }));
+    }
+    for controller in &app.controllers {
+        // The empty top-level classes its file declares beside it (`class PairStruct2 < StandardError; end`).
+        taken.extend(controller.sibling_classes.iter().map(|sibling| canonical(sibling.name.as_str())));
+        taken.extend(controller.body.iter().filter_map(|item| match item {
+            crate::dialect::ControllerBodyItem::Unknown { expr, .. } => own_constant(&controller.name, expr),
+            _ => None,
+        }));
+    }
+    let mut renames: Vec<(Symbol, String, String)> = Vec::new();
+    for lc in &app.library_classes {
+        let Some(owner) = owner_of(lc) else { continue };
+        let old = lc.name.0.as_str();
+        if !taken.contains(&canonical(old)) || renames.iter().any(|(o, _, _)| *o == owner) {
+            continue;
+        }
+        let bases: HashSet<String> = app.library_classes.iter().map(|c| canonical(c.name.0.as_str())).collect();
+        let Some(new) = (2..).map(|n| format!("{old}{n}")).find(|name| {
+            let name = canonical(name);
+            !taken.contains(&name) && !bases.contains(&name)
+        }) else {
+            continue;
+        };
+        taken.insert(canonical(&new));
+        renames.push((owner, old.to_string(), new));
+    }
+    for (owner, old, new) in renames {
+        let new_id = ClassId(Symbol::from(new.as_str()));
+        for lc in &mut app.library_classes {
+            if lc.name.0.as_str() == old && owner_of(lc).as_ref() == Some(&owner) {
+                lc.name = new_id.clone();
+                for m in &mut lc.methods {
+                    if m.enclosing_class.as_ref().is_some_and(|c| c.as_str() == old) {
+                        m.enclosing_class = Some(new_id.0.clone());
+                    }
+                }
+            } else if lc.name.0 == owner && lc.parent.as_ref().is_some_and(|p| p.0.as_str() == old) {
+                lc.parent = Some(new_id.clone());
+            }
+        }
+    }
+}
+
 /// The support roots to walk for library classes: every `app/*`
 /// subdirectory that has no ingest pass of its own, plus `extras` and
 /// `lib`, each in-repository path gem's `lib/`, and the autoload or
@@ -12499,6 +12601,65 @@ fn support_roots<V: Vfs + ?Sized>(
 /// support code. A target must be an existing `.rb` file inside the app,
 /// reached without a symbolic link. A computed path, or one outside the
 /// app, is not followed; survey mode records it as a gap.
+/// The files `config/application.rb` requires with `require_relative` above its first `require` of `rails` (or a
+/// framework's railtie): they run before any framework loads.
+fn required_before_rails<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<PathBuf> {
+    let config_dir = dir.join("config");
+    let Ok(source) = vfs.read(&config_dir.join("application.rb")) else { return Vec::new() };
+    let parsed = super::prism::parse_silent(&source);
+    let Some(program) = parsed.node().as_program_node() else { return Vec::new() };
+    let mut out = Vec::new();
+    for statement in program.statements().body().iter() {
+        let Some(call) = statement.as_call_node() else { continue };
+        if call.receiver().is_some() {
+            continue;
+        }
+        let arguments: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [argument] = arguments.as_slice() else { continue };
+        let Some(request) = super::util::string_value(argument) else { continue };
+        match super::util::constant_id_str(&call.name()) {
+            "require" if request == "rails" || request.starts_with("rails/") || request.ends_with("/railtie") || request.ends_with("/engine") => break,
+            "require_relative" => {
+                if let Some(mut target) = normalize_engine_library_require(dir, &config_dir, &request) {
+                    if target.extension().is_none() {
+                        target.set_extension("rb");
+                    }
+                    out.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Not those alone: what they `require_relative` in turn runs before the frameworks too (`config/early.rb`
+    // requiring `lib/tasks/setup.rb`).
+    let mut at = 0;
+    while at < out.len() {
+        let file = out[at].clone();
+        at += 1;
+        let Some(parent) = file.parent() else { continue };
+        let Ok(source) = vfs.read(&file) else { continue };
+        let parsed = super::prism::parse_silent(&source);
+        let Some(program) = parsed.node().as_program_node() else { continue };
+        for statement in program.statements().body().iter() {
+            let Some(call) = statement.as_call_node() else { continue };
+            if call.receiver().is_some() || super::util::constant_id_str(&call.name()) != "require_relative" {
+                continue;
+            }
+            let arguments: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+            let [argument] = arguments.as_slice() else { continue };
+            let Some(request) = super::util::string_value(argument) else { continue };
+            let Some(mut target) = normalize_engine_library_require(dir, parent, &request) else { continue };
+            if target.extension().is_none() {
+                target.set_extension("rb");
+            }
+            if vfs.exists(&target) && !out.contains(&target) {
+                out.push(target);
+            }
+        }
+    }
+    out
+}
+
 fn boot_required_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<PathBuf> {
     let config_dir = dir.join("config");
     let boot_chain = ["boot.rb", "application.rb", "environment.rb"].map(|name| config_dir.join(name));
@@ -18754,7 +18915,11 @@ fn inherit_enums(models: &mut [crate::dialect::Model]) {
         models.iter().map(|m| (m.name.clone(), (m.parent.clone(), m.enums.clone()))).collect();
     let defaults: crate::det::HashMap<crate::ident::ClassId, indexmap::IndexMap<crate::ident::Symbol, crate::expr::Literal>> =
         models.iter().map(|m| (m.name.clone(), m.enum_defaults.clone())).collect();
+    let validated: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::Symbol>> =
+        models.iter().map(|m| (m.name.clone(), m.enum_validated.clone())).collect();
     for m in models.iter_mut() {
+        // A column the class declares itself keeps its own `validate:`, over an ancestor's.
+        let own: Vec<crate::ident::Symbol> = m.enums.keys().cloned().collect();
         let mut current = m.parent.clone();
         for _ in 0..32 {
             let Some(p) = current else { break };
@@ -18765,6 +18930,11 @@ fn inherit_enums(models: &mut [crate::dialect::Model]) {
             if let Some(d) = defaults.get(&p) {
                 for (col, v) in d {
                     m.enum_defaults.entry(col.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            for col in validated.get(&p).into_iter().flatten() {
+                if !own.contains(col) && !m.enum_validated.contains(col) {
+                    m.enum_validated.push(col.clone());
                 }
             }
             current = grand.clone();

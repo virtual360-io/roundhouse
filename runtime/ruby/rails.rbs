@@ -83,6 +83,11 @@ module Rails
   end
 
   class Logger
+    SEVERITIES: Array[String]
+    @level: Integer
+    def initialize: () -> void
+    def level: () -> Integer
+    def level=: (Integer | Symbol | String value) -> void
     def info: (?untyped message) -> void
     def error: (?untyped message) -> void
     def warn: (?untyped message) -> void

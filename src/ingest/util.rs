@@ -969,28 +969,61 @@ pub(super) fn flatten_statements<'pr>(node: Node<'pr>) -> Vec<Node<'pr>> {
 /// Constants every Rails this compiler reads defines before any app or gem file loads.
 const FRAMEWORK_DEFINED: &[&str] = &["ActiveSupport::CurrentAttributes", "ActionDispatch::RequestId", "Rails::Railtie", "Rails::Engine"];
 
+thread_local! {
+    /// The framework roots the app being ingested loads (`config/application.rb`'s requires), which Bundler has loaded
+    /// before any gem or app file: `defined?(ActiveModel)` is true there.
+    static LOADED_FRAMEWORKS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Sets the framework roots [`LOADED_FRAMEWORKS`] holds until the returned guard drops.
+pub(super) fn loading_frameworks(roots: Vec<String>) -> impl Drop {
+    struct Reset(Vec<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOADED_FRAMEWORKS.with(|f| *f.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    Reset(LOADED_FRAMEWORKS.with(|f| std::mem::replace(&mut *f.borrow_mut(), roots)))
+}
+
 /// `if defined?(ActiveSupport::CurrentAttributes) … else … end` (rails-settings-cached's `RequestCache`): the branch
 /// Ruby takes, as the guarded constant is always defined; the other is for a Rails this compiler does not read.
 fn framework_defined_branch<'pr>(node: &Node<'pr>) -> Option<Vec<Node<'pr>>> {
     let branch = node.as_if_node()?;
     branch.end_keyword_loc()?;
     let predicate = branch.predicate();
+    // Not a path whose parent is a value (`Module.new::ActiveModel`): `constant_path_of` drops that parent.
+    let static_path = |node: &Node<'_>| node.as_constant_path_node().is_none_or(|p| !constant_path_has_value_parent(&p));
     let path = match predicate.as_defined_node() {
-        Some(defined) => constant_path_of(&defined.value())?,
+        Some(defined) if static_path(&defined.value()) => constant_path_of(&defined.value())?,
+        Some(_) => return None,
         // `ActionDispatch.const_defined?(:RequestId)` (request_store's Railtie) asks the same of the owner.
         None => {
             let call = predicate.as_call_node()?;
             if constant_id_str(&call.name()) != "const_defined?" {
                 return None;
             }
-            let owner = constant_path_of(&call.receiver()?)?;
+            let receiver = call.receiver()?;
+            if !static_path(&receiver) {
+                return None;
+            }
+            let owner = constant_path_of(&receiver)?;
             let args: Vec<_> = call.arguments()?.arguments().iter().collect();
             let [name] = args.as_slice() else { return None };
             let name = String::from_utf8_lossy(name.as_symbol_node()?.unescaped()).into_owned();
+            // `Object.const_defined?(:ActiveModel)` (active_hash's `Base`) asks of the top level, as `defined?(::X)` does;
+            // not an `Object` inside a namespace (`ActiveSupport::Object`), which is a module of its own.
+            let owner: Vec<String> = match owner.as_slice() {
+                [only] if only.trim_start_matches("::") == "Object" => Vec::new(),
+                _ => owner,
+            };
             owner.into_iter().chain(std::iter::once(name)).collect()
         }
     };
-    if !FRAMEWORK_DEFINED.contains(&path.join("::").trim_start_matches("::")) {
+    let joined = path.join("::");
+    let joined = joined.trim_start_matches("::");
+    let loaded_root = !joined.contains("::") && LOADED_FRAMEWORKS.with(|f| f.borrow().iter().any(|r| r == joined));
+    if !FRAMEWORK_DEFINED.contains(&joined) && !loaded_root {
         return None;
     }
     Some(branch.statements().map(|s| s.body().iter().collect()).unwrap_or_default())

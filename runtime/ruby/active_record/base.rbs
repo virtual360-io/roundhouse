@@ -62,6 +62,8 @@ module ActiveRecord
   def self.enum_int_or_nil: (String text, Array[String] labels, Array[Integer] values, Array[String] texts, String attr) -> Integer?
   def self.enum_str: (String text, Array[String] labels, Array[String] values, String attr) -> String
   def self.enum_str_or_nil: (String text, Array[String] labels, Array[String] values, String attr) -> String?
+  def self.enum_str_kept: (String text, Array[String] labels, Array[String] values, String attr) -> String
+  def self.enum_str_kept_or_nil: (String text, Array[String] labels, Array[String] values, String attr) -> String?
   def self.enum_label_str: (String value, Array[String] labels, Array[String] values) -> String?
   def self.enum_label: (Integer value, Array[String] labels, Array[Integer] values) -> String?
 

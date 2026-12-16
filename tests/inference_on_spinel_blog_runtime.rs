@@ -793,8 +793,15 @@ fn untyped_subexpressions_baseline() {
     // RBS-paired gate stays fully typed.
     // MEASURED 1616 with the column dirty affixes beside them: `attribute_change` reads the pending pair's two halves
     // (+2); the RBS-paired gate stays fully typed.
-    // MEASURED 1627 on v360-once-all-prs merged with origin/main (3262f25da).
-    const CEILING: usize = 1627;
+    // MEASURED 1624 on `enum …, validate: true` (1616): `enum_str_kept` / `enum_str_kept_or_nil`, the writers that
+    // keep an unknown value for the inclusion validation, read their unseeded `text`, `labels`, `values` and `attr`
+    // as `enum_str` does (+8, in active_record/base.rb); base.rbs types them for the RBS-paired gate.
+    // MEASURED 1631 on `update_all`'s Array form taking `Relation#substitute_binds` (named and Array binds, as
+    // `where` does) in place of `Base.sanitize_sql_array` (1624): that was the only call seeding
+    // `sanitize_sql_array` / `sanitize_sql`'s parameters, which now read as untyped on this RBS-less probe (+7, in
+    // active_record/connection.rb); the RBS-paired gate stays fully typed.
+    // MEASURED 1642 on v360-once-all-prs merged with origin/main (2e4abbd82).
+    const CEILING: usize = 1642;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

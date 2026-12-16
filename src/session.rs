@@ -180,6 +180,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     if !target.has_runtime_relation() {
         refused.extend(crate::lower::untyped_subclass_diagnostics(app));
+        refused.extend(crate::lower::model_to_library::schema::temporal_attribute_default_diagnostics(app, target.as_str()));
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     refused

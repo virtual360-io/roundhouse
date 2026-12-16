@@ -638,6 +638,9 @@ fn assert_not_self_persisted(cond: &roundhouse::Expr) {
 fn self_call_name(e: &roundhouse::Expr) -> &str {
     match &*e.node {
         roundhouse::ExprNode::Send { recv: None, method, .. } => method.as_str(),
+        roundhouse::ExprNode::Send { recv: Some(recv), method, .. } if matches!(&*recv.node, roundhouse::ExprNode::SelfRef) => {
+            method.as_str()
+        }
         other => panic!("expected self-call; got {other:?}"),
     }
 }

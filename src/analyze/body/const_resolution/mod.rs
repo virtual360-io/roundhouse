@@ -1143,6 +1143,109 @@ fn answer_files(graph: &Graph, sources: &[SourceFile], order: &load_order::LoadO
         .collect()
 }
 
+fn has_shorthand_call_syntax(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Same alias-rebind guard as the normal reference path: follow a
+/// `Declaration::ConstantAlias` only when it has a single definition in an
+/// app file that declares no class or module (elsewhere a later
+/// `Core &&= Other` can rebind it dynamically).
+fn can_follow_constant_alias(graph: &Graph, declaration: &Declaration) -> bool {
+    declaration.definitions().len() == 1
+        && declaration.definitions().iter().all(|definition| {
+            graph.definitions().get(definition).is_some_and(|definition| {
+                matches!(definition, Definition::ConstantAlias(_))
+                    && graph.documents().get(definition.uri_id()).is_some_and(|document| {
+                        !document.uri().starts_with(RUNTIME_URI_PREFIX)
+                            && document.definitions().iter().all(|other| {
+                                !matches!(
+                                    graph.definitions().get(other),
+                                    Some(Definition::Class(_) | Definition::Module(_))
+                                )
+                            })
+                    })
+            })
+        })
+}
+
+fn resolve_constant_alias<'g>(
+    graph: &'g Graph,
+    id: DeclarationId,
+    declaration: &'g Declaration,
+) -> (DeclarationId, &'g Declaration) {
+    match declaration {
+        Declaration::ConstantAlias(_) if can_follow_constant_alias(graph, declaration) => graph
+            .resolve_alias(&id)
+            .and_then(|target| graph.declarations().get(&target).map(|decl| (target, decl)))
+            .filter(|(_, target)| target.as_namespace().is_some() && !is_assigned_value(graph, target))
+            .unwrap_or((id, declaration)),
+        _ => (id, declaration),
+    }
+}
+
+/// Look up `segment` directly on `owner_id` and then across its Rubydex
+/// ancestors in MRO order. `include_object` is false for qualified paths
+/// (`A::B` when `A != Object`) and for ancestor checks ahead of the explicit
+/// top-level fallback, matching Ruby 2.5+ semantics.
+fn lookup_in_namespace_and_ancestors<'g>(
+    graph: &'g Graph,
+    owner_id: DeclarationId,
+    segment: &str,
+    include_object: bool,
+) -> Option<(DeclarationId, &'g Declaration)> {
+    let raw_owner = graph.declarations().get(&owner_id)?;
+    let (resolved_owner_id, owner_decl) = resolve_constant_alias(graph, owner_id, raw_owner);
+    let owner_ns = owner_decl.as_namespace()?;
+    let owner_is_object = owner_decl.name() == "Object";
+
+    let own_lookup = if owner_is_object {
+        segment.to_string()
+    } else {
+        format!("{}::{segment}", hoisted_name(owner_decl.name()))
+    };
+    let own_id = rubydex::model::ids::declaration_id_from_lookup_name(&own_lookup);
+    if let Some(decl) = graph.declarations().get(&own_id) {
+        return Some((own_id, decl));
+    }
+
+    for ancestor in owner_ns.ancestors() {
+        let Ancestor::Complete(anc_id) = ancestor else { continue };
+        if *anc_id == resolved_owner_id {
+            continue;
+        }
+        let Some(anc_decl) = graph.declarations().get(anc_id) else { continue };
+        let anc_name = anc_decl.name();
+        if anc_name == "Object" && !include_object && !owner_is_object {
+            continue;
+        }
+        let lookup_name = if anc_name == "Object" {
+            segment.to_string()
+        } else {
+            format!("{}::{segment}", hoisted_name(anc_name))
+        };
+        let cand_id = rubydex::model::ids::declaration_id_from_lookup_name(&lookup_name);
+        if let Some(decl) = graph.declarations().get(&cand_id) {
+            return Some((cand_id, decl));
+        }
+    }
+    None
+}
+
 // Rubydex skips parenthesized receivers; retain only literal constant `.define` mutations.
 /// Workaround for Rubydex v0.4.2 (`ruby_indexer.rs:visit_call_node`):
 /// shorthand calls (`fn.(arg)` / `fn&.(arg)`) have `name() == "call"` and
@@ -1150,7 +1253,7 @@ fn answer_files(graph: &Graph, sources: &[SourceFile], order: &load_order::LoadO
 /// receiver, arguments, or block and drops every constant reference inside
 /// them. Collect those constant references directly from Prism so `answer_file`
 /// can supply their resolution against `graph`.
-fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
+fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool, bool)> {
     fn static_const_path(node: &ruby_prism::Node<'_>) -> Option<(Vec<String>, bool)> {
         if let Some(read) = node.as_constant_read_node() {
             let name = std::str::from_utf8(read.name().as_slice()).ok()?.to_string();
@@ -1172,10 +1275,47 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
 
     struct Collector {
         inside: usize,
-        refs: Vec<(u32, Vec<String>, bool)>,
+        scope_is_singleton: Vec<bool>,
+        refs: Vec<(u32, Vec<String>, bool, bool)>,
+    }
+
+    impl Collector {
+        fn in_singleton(&self) -> bool {
+            self.scope_is_singleton.last().copied().unwrap_or(false)
+        }
     }
 
     impl<'pr> ruby_prism::Visit<'pr> for Collector {
+        fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+            ruby_prism::Visit::visit(self, &node.constant_path());
+            if let Some(superclass) = node.superclass() {
+                ruby_prism::Visit::visit(self, &superclass);
+            }
+            self.scope_is_singleton.push(false);
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.scope_is_singleton.pop();
+        }
+
+        fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+            ruby_prism::Visit::visit(self, &node.constant_path());
+            self.scope_is_singleton.push(false);
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.scope_is_singleton.pop();
+        }
+
+        fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+            ruby_prism::Visit::visit(self, &node.expression());
+            self.scope_is_singleton.push(true);
+            if let Some(body) = node.body() {
+                ruby_prism::Visit::visit(self, &body);
+            }
+            self.scope_is_singleton.pop();
+        }
+
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let shorthand = node.message_loc().is_none() && node.call_operator_loc().is_some();
             if shorthand {
@@ -1195,6 +1335,7 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
                     node.location().start_offset() as u32,
                     vec![name.to_string()],
                     false,
+                    self.in_singleton(),
                 ));
             }
         }
@@ -1202,8 +1343,12 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
         fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
             if self.inside > 0 {
                 if let Some((parts, rooted)) = static_const_path(&node.as_node()) {
-                    self.refs
-                        .push((node.name_loc().start_offset() as u32, parts, rooted));
+                    self.refs.push((
+                        node.name_loc().start_offset() as u32,
+                        parts,
+                        rooted,
+                        self.in_singleton(),
+                    ));
                     return;
                 }
             }
@@ -1214,6 +1359,7 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool)> {
     let parsed = ruby_prism::parse(text.as_bytes());
     let mut collector = Collector {
         inside: 0,
+        scope_is_singleton: Vec::new(),
         refs: Vec::new(),
     };
     if parsed.errors().next().is_none() {
@@ -1462,32 +1608,7 @@ fn answer_file(
             // in a file that declares no class or module: elsewhere a later
             // `Core &&= Class`, which the index records as no definition,
             // can rebind it.
-            .map(|(id, declaration)| match declaration {
-                Declaration::ConstantAlias(_)
-                    if declaration.definitions().len() == 1
-                        && declaration.definitions().iter().all(|definition| {
-                            graph.definitions().get(definition).is_some_and(|definition| {
-                                matches!(definition, Definition::ConstantAlias(_))
-                                    && graph.documents().get(definition.uri_id()).is_some_and(|document| {
-                                        !document.uri().starts_with(RUNTIME_URI_PREFIX)
-                                            && document.definitions().iter().all(|other| {
-                                                !matches!(
-                                                    graph.definitions().get(other),
-                                                    Some(Definition::Class(_) | Definition::Module(_))
-                                                )
-                                            })
-                                    })
-                            })
-                        }) =>
-                {
-                    graph
-                        .resolve_alias(&id)
-                        .and_then(|target| graph.declarations().get(&target).map(|decl| (target, decl)))
-                        .filter(|(_, target)| target.as_namespace().is_some() && !is_assigned_value(graph, target))
-                        .unwrap_or((id, declaration))
-                }
-                _ => (id, declaration),
-            })
+            .map(|(id, declaration)| resolve_constant_alias(graph, id, declaration))
             .map(|(id, declaration)| {
                 if declaration.kind() == "Class" {
                     answers.class_references.insert(key);
@@ -1605,52 +1726,86 @@ fn answer_file(
         }
     }
     // Workaround for Rubydex v0.4.2 skipping arguments/receivers/blocks of
-    // shorthand `.()` calls (`fn.(JSON.generate(...))`): recover any constant
-    // references omitted by Rubydex so both app declarations and modeled stdlib
-    // classes resolve the same way as inside `fn.call(...)`.
-    if source.text.contains(".(") {
-        for (key, parts, rooted) in shorthand_call_const_refs(&source.text) {
+    // shorthand `.()` calls (`fn.(JSON.generate(...))` / `fn. (...)`): recover
+    // any constant references omitted by Rubydex so both app declarations and
+    // modeled stdlib classes resolve the same way as inside `fn.call(...)`.
+    if has_shorthand_call_syntax(&source.text) {
+        for (key, parts, rooted, in_singleton) in shorthand_call_const_refs(&source.text) {
             if answers.references.contains_key(&key) {
                 continue;
             }
-            let joined = parts.join("::");
-            let mut found: Option<(DeclarationId, &Declaration)> = None;
+            let Some(first) = parts.first() else {
+                continue;
+            };
+            let is_bare = !rooted && parts.len() == 1;
+            let mut head: Option<(DeclarationId, &Declaration)> = None;
             if rooted {
-                let id = rubydex::model::ids::declaration_id_from_lookup_name(&joined);
+                let id = rubydex::model::ids::declaration_id_from_lookup_name(first);
                 if let Some(decl) = graph.declarations().get(&id) {
-                    found = Some((id, decl));
+                    head = Some((id, decl));
                 }
             } else {
                 let lex = lexical.get_or_init(|| load_order::Lexical::of(&source.text));
-                for cref in lex.crefs(key) {
+                let crefs = lex.crefs(key);
+                for cref in &crefs {
                     if cref.starts_with(load_order::UNKNOWN) {
                         continue;
                     }
-                    let candidate = format!("{cref}::{joined}");
+                    let candidate = format!("{cref}::{first}");
                     let id = rubydex::model::ids::declaration_id_from_lookup_name(&candidate);
                     if let Some(decl) = graph.declarations().get(&id) {
-                        found = Some((id, decl));
+                        // Not only a bare name: `Marker::TOKEN` read before an inner `Marker` opens names the outer one too.
+                        let (outer_id, outer_decl) = defined_by_then(
+                            graph,
+                            order,
+                            &source.path,
+                            key,
+                            &|| lexical.get_or_init(|| load_order::Lexical::of(&source.text)),
+                            id,
+                            decl,
+                        );
+                        if is_bare && outer_id != id {
+                            answers.rooted.insert(key);
+                        }
+                        head = Some((outer_id, outer_decl));
                         break;
                     }
                 }
-                if found.is_none() {
-                    let id = rubydex::model::ids::declaration_id_from_lookup_name(&joined);
+                // Check the innermost enclosing namespace's ancestors before
+                // falling back to a top-level namesake (`Child < Base` reading
+                // `Base::MARK` instead of `::MARK`), unless we are inside a
+                // `class << self` singleton scope whose ancestors are `Class`,
+                // not the ordinary class hierarchy.
+                if head.is_none()
+                    && !in_singleton
+                    && let Some(inner) = crefs.first()
+                    && !inner.starts_with(load_order::UNKNOWN)
+                {
+                    let inner_id = rubydex::model::ids::declaration_id_from_lookup_name(inner);
+                    head = lookup_in_namespace_and_ancestors(graph, inner_id, first, false);
+                }
+                if head.is_none() {
+                    let id = rubydex::model::ids::declaration_id_from_lookup_name(first);
                     if let Some(decl) = graph.declarations().get(&id) {
-                        found = Some((id, decl));
+                        head = Some((id, decl));
                     }
                 }
             }
-            let resolved = found.map(|(id, declaration)| {
-                let (id, declaration) = match declaration {
-                    Declaration::ConstantAlias(_) => graph
-                        .resolve_alias(&id)
-                        .and_then(|target| graph.declarations().get(&target).map(|d| (target, d)))
-                        .filter(|(_, target)| {
-                            target.as_namespace().is_some() && !is_assigned_value(graph, target)
-                        })
-                        .unwrap_or((id, declaration)),
-                    _ => (id, declaration),
+
+            // Resolve remaining qualified segments strictly through the resolved
+            // owner and its ancestors; once the head resolves, never retry the
+            // whole path in an outer scope.
+            let mut found = head;
+            for seg in &parts[1..] {
+                let Some((owner_id, owner_decl)) = found else {
+                    break;
                 };
+                let include_object = owner_decl.name() == "Object";
+                found = lookup_in_namespace_and_ancestors(graph, owner_id, seg, include_object);
+            }
+
+            let resolved = found.map(|(id, declaration)| {
+                let (id, declaration) = resolve_constant_alias(graph, id, declaration);
                 if declaration.kind() == "Class" {
                     answers.class_references.insert(key);
                 }

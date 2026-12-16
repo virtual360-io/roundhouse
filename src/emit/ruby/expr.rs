@@ -513,7 +513,7 @@ fn emit_node(n: &ExprNode) -> String {
             let rhs = emit_expr(value);
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
-            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) {
+            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
                 format!("({rhs})")
             } else {
                 rhs
@@ -527,7 +527,7 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) { format!("({rhs})") } else { rhs };
+            let rhs = if assigns_as_modifier_if(value) || is_word_bool_op(value) { format!("({rhs})") } else { rhs };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -635,7 +635,13 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::KeywordSplat { value } => format!("**{}", paren_multiline(emit_arg(value))),
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
-            format!("{} = {}", lhs.join(", "), emit_expr(value))
+            let rhs = emit_expr(value);
+            let rhs = if is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            if lhs.len() == 1 {
+                format!("{}, = {rhs}", lhs[0])
+            } else {
+                format!("{} = {rhs}", lhs.join(", "))
+            }
         }
         ExprNode::While { cond, body, until_form } => {
             let kw = if *until_form { "until" } else { "while" };
@@ -1234,6 +1240,11 @@ fn renders_as_trailing_modifier(e: &Expr) -> bool {
         ExprNode::RescueModifier { .. } => true,
         _ => false,
     }
+}
+
+/// `x = (a or b)`: bare, `or` binds looser than `=`, so `x = a or b` assigns `a`.
+fn is_word_bool_op(value: &Expr) -> bool {
+    matches!(&*value.node, ExprNode::BoolOp { surface: crate::expr::BoolOpSurface::Word, .. })
 }
 
 /// Does `e` emit as a modifier `if`? On an assignment's right it would

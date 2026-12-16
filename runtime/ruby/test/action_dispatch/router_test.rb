@@ -530,7 +530,7 @@ class RouterTest < Minitest::Test
     root = ActionDispatch::Router.match("GET", "/v720/", table)
     refute_nil root
     assert_equal "v720", root.path_params["slug"]
-    assert_nil root.path_params["path"]
+    assert_equal false, root.path_params.key?("path")
     assert_nil ActionDispatch::Router.match("GET", "/v720.html", table)
   end
 

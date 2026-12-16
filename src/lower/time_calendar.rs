@@ -8,11 +8,10 @@ use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 use crate::ty::Ty;
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
-    // Crystal prints these names literally. The rewrite used to live in
-    // `emit/crystal/expr.rs`. `time_current` calls the same function on
-    // the node it just built (`Time.current`, `to_fs(:iso8601)`).
-    ground_crystal_time_bridge(expr);
+/// `Time.find_zone(name)` → `ActiveSupport::TimeZone.lookup(name)`, the
+/// runtime port's zone-or-nil. Test bodies take this one rewrite too
+/// (`fused::rewrite_test_node`): a test reads a zone as the app does.
+pub(crate) fn rewrite_find_zone(expr: &mut Expr) -> bool {
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node {
         let time_class = matches!(&*r.node, ExprNode::Const { path }
             if path.last().is_some_and(|s| s.as_str() == "Time")
@@ -22,8 +21,19 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
                 path: vec![Symbol::from("ActiveSupport"), Symbol::from("TimeZone")],
             });
             *method = Symbol::from("lookup");
-            return;
+            return true;
         }
+    }
+    false
+}
+
+pub(crate) fn rewrite_node(expr: &mut Expr) {
+    // Crystal prints these names literally. The rewrite used to live in
+    // `emit/crystal/expr.rs`. `time_current` calls the same function on
+    // the node it just built (`Time.current`, `to_fs(:iso8601)`).
+    ground_crystal_time_bridge(expr);
+    if rewrite_find_zone(expr) {
+        return;
     }
     // Not `TimeZone[name]`: a class-side index is an operator on the strict targets; the runtime port answers it as `lookup`.
     if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &mut *expr.node {

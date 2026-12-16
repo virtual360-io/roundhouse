@@ -1787,6 +1787,7 @@ pub(crate) fn insert_framework_stubs(
         "hidden_field",
         "render",
         "time_ago_in_words",
+        "distance_of_time_in_words_to_now",
         "number_to_currency",
         "number_to_human",
         "number_to_human_size",

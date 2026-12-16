@@ -619,6 +619,7 @@ fn rewrite_test_node(e: &mut Expr, full_messages: &super::errors_full_messages::
     super::ruby2_keywords_hash::rewrite_node(e);
     super::dirty_predicate_kwargs::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
+    super::time_calendar::rewrite_find_zone(e);
 }
 
 fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool) {

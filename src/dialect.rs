@@ -102,6 +102,12 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub enum_defaults: IndexMap<Symbol, crate::expr::Literal>,
 
+    /// `enum :status, …, validate: true` (Rails 7.1): the columns whose
+    /// writer keeps an unknown value for the enum's inclusion validation
+    /// to reject, instead of raising ArgumentError.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_validated: Vec<Symbol>,
+
     /// `attribute :column, default: v` over one of the table's own columns:
     /// the value an unset attribute of a new record starts at, which Rails
     /// prefers over the column default (`ingest::column_attribute_defaults`).

@@ -3427,7 +3427,8 @@ fn synth_initialize(
                 ty_of_column(&col.col_type),
             )),
             // Not the column's default: `attribute :col, default:` replaces it for a new record (`Model::attribute_defaults`).
-            None => match model.attribute_defaults.get(&col.name) {
+            // A temporal column's is a Time the raw slot can't take: the temporal branch below formats it instead.
+            None => match model.attribute_defaults.get(&col.name).filter(|_| !ColumnSlot::classify(col, model).is_temporal()) {
                 Some(default) => Some(with_ty(default.clone(), ty_of_column(&col.col_type))),
                 None => column_default_literal(model, col),
             },
@@ -3565,6 +3566,41 @@ fn synth_initialize(
                 },
             );
             stmts.push(guard_unless_nil(lookup, raw_assign));
+            // `attribute :placed_at, :datetime, default: -> { Time.current }`: a
+            // record not given the attribute starts at the default, formatted as
+            // a given value is, and evaluated only then, as Rails' lazy default
+            // is. Ruby-family only: a strict target reports it
+            // (`temporal_attribute_default_diagnostics`).
+            // Not under a static `default_scope { where(col: v) }`: its value
+            // (nil too) is what Rails seeds `new` with, over the default.
+            if runtime_relation == super::RuntimeRelation::Present
+                && scoped.is_none()
+                && let Some(attr_default) = model.attribute_defaults.get(&col.name)
+            {
+                let given = Expr::new(Span::synthetic(), ExprNode::Send {
+                    recv: Some(var_ref(attrs.clone())),
+                    method: Symbol::from("key?"),
+                    args: vec![lit_sym(col.name.clone())],
+                    block: None,
+                    parenthesized: false,
+                });
+                // Lifted from the class body before the post-analyze lowerings
+                // ran: the calendar reads (`Date.current`, `Time.zone.now`) and
+                // `Time.current` are grounded here (`ActiveSupport.now`, the
+                // zoned, travelled clock this branch's targets carry), as they
+                // are in a method body. No app `to_fs` formats are in reach.
+                let mut attr_default = attr_default.clone();
+                crate::lower::fused::walk_postorder(&mut attr_default, &mut |e| crate::lower::time_calendar::rewrite_node(e));
+                crate::lower::time_current::rewrite_time_current(&mut attr_default, &Default::default(), true);
+                let assign = Expr::new(Span::synthetic(), ExprNode::Send {
+                    recv: Some(self_ref()),
+                    method: col_storage_setter(col),
+                    args: vec![column.format_cast(attr_default).expect("temporal format")],
+                    block: None,
+                    parenthesized: false,
+                });
+                stmts.push(Expr::new(Span::synthetic(), ExprNode::If { cond: given, then_branch: nil_lit(), else_branch: assign }));
+            }
         } else {
             // A has_json column: `new(settings: { … })` is Rails'
             // `settings=`, the per-key cast-and-merge — through the
@@ -5288,9 +5324,14 @@ fn enum_int_call(model: &Model, col: &Column, text: Expr) -> Option<Expr> {
 fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> Option<Expr> {
     let (_, values, value_ty) = enum_arrays(model, col)?;
     let text_for_nil = text.clone();
+    // `validate: true`: an unknown value is kept for the enum's inclusion
+    // validation to reject (ingest refuses it on an Integer mapping).
+    let kept = model.enum_validated.contains(&col.name);
     let method = match (&value_ty, nullable) {
         (Ty::Int, false) => "enum_int",
         (Ty::Int, true) => "enum_int_or_nil",
+        (_, false) if kept => "enum_str_kept",
+        (_, true) if kept => "enum_str_kept_or_nil",
         (_, false) => "enum_str",
         (_, true) => "enum_str_or_nil",
     };
@@ -6695,4 +6736,28 @@ fn synth_update_hash(
             mutates_self: false,
             block_param: None,
     }
+}
+
+/// `attribute :col, default:` over a temporal column is lowered by the
+/// Ruby-family constructor only (`RuntimeRelation::Present`): a strict
+/// target's constructor has no formatted-default route yet, so the
+/// declaration is reported rather than dropped.
+pub(crate) fn temporal_attribute_default_diagnostics(app: &crate::App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        for (name, default) in &model.attribute_defaults {
+            let Some(col) = table.columns.iter().find(|c| &c.name == name) else { continue };
+            if !ColumnSlot::classify(col, model).is_temporal() {
+                continue;
+            }
+            out.push(crate::diagnostic::Diagnostic::unsupported(
+                default.span,
+                Some(Symbol::from(target)),
+                "attribute",
+                format!("`attribute :{name}, default:` over a date/time column is lowered for the Ruby-family targets only"),
+            ));
+        }
+    }
+    out
 }

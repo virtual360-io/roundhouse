@@ -1834,7 +1834,8 @@ fn lowered_form_partial_pluralize_count_uses_inflector() {
     // blog uses `.length` instead of `.count` — both work in Ruby;
     // size/length/count normalization is a future slice.)
     assert!(
-        src.contains("Inflector.pluralize_formatted(article.errors.count.to_s, \"error\")"),
+        src.contains("Inflector.pluralize_formatted(article.errors.count.to_s, \"error\")")
+            || src.contains("Inflector.pluralize_formatted(article.errors.count.to_s, \"error\".freeze)"),
         "expected Inflector.pluralize on errors.count; got:\n{src}",
     );
 }

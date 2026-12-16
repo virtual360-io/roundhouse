@@ -2819,9 +2819,17 @@ fn push_block_callback(
                 block_param: None,
             });
             for hook in lifecycles {
+                // Not receiverless: the method is synthesized here, after the index a strict emitter reads a bare
+                // call's owner from (Rust wrote `__commit_callback_comment_0()` with no `self.`).
                 let call = Expr::new(
                     expr.span,
-                    ExprNode::Send { recv: None, method: name.clone(), args: vec![], block: None, parenthesized: false },
+                    ExprNode::Send {
+                        recv: Some(Expr::new(expr.span, ExprNode::SelfRef)),
+                        method: name.clone(),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
                 );
                 fold_callback(methods, model, hook, call);
             }
