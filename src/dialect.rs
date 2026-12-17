@@ -2626,6 +2626,15 @@ pub struct TestModule {
     /// import-stripper, so the field is informational only there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub includes: Vec<ClassId>,
+    /// `Model.prepend(Hooks)` in the test class body, Hooks a module of
+    /// `inner_classes` (one the body declared, or the one a block
+    /// callback such as `Model.after_create { … }` became), as (model,
+    /// module, statement) in source order. Ruby runs the statement as the
+    /// class body loads, so the model keeps the module for the rest of
+    /// the run. The ruby-family emit writes it after the hoisted modules;
+    /// a target that cannot reopen a model from a test reports it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepends: Vec<(ClassId, ClassId, Span)>,
     /// Set when the class derives from a base the emitted tests have no
     /// harness for: that base, resolved (or the class itself, for a
     /// reopen of a class already left out). Its body is not read, and

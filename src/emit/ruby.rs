@@ -1915,6 +1915,17 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                     // type (matz/spinel#1255).
                     files.push(library::emit_rbs_sidecar(inner, &inner_rb_path));
                 }
+                // `Bid.prepend(BidHooks)` from the test class body, after
+                // the modules it names: the model keeps them for the run,
+                // as it does when Rails loads the class body.
+                if let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name) {
+                    for (model, module, _) in &tm.prepends {
+                        writeln!(companion_block, "{}.prepend({})", model.0.as_str(), module.0.as_str()).unwrap();
+                    }
+                    if !tm.prepends.is_empty() {
+                        companion_block.push('\n');
+                    }
+                }
                 // Splice companions ahead of the main class body but
                 // after the file-level `require_relative` headers
                 // produced by `emit_library_class_decl_with_synthesized`.

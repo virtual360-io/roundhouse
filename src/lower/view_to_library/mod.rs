@@ -1545,6 +1545,9 @@ pub fn insert_db_stub(
     // opened or one opened beneath it (connection.rb's
     // `self.transaction` joins the latter instead of nesting a BEGIN).
     db_info.class_methods.insert(Symbol::from("transaction_open?"), fn_sig(vec![], Ty::Bool));
+    // Whether this thread is being killed (connection.rb's `transaction`
+    // rolls back rather than committing a block that never finished).
+    db_info.class_methods.insert(Symbol::from("thread_aborting?"), fn_sig(vec![], Ty::Bool));
     // The open transaction's enlisted writes (connection.rb's
     // `_commit_enlisted`), boxed per thread the same way.
     db_info.class_methods.insert(

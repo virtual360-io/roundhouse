@@ -24105,6 +24105,8 @@ mod auction_runtime_app;
 mod auction_runtime;
 #[path = "emit_and_run/auction_forms.rs"]
 mod auction_forms;
+#[path = "emit_and_run/auction_concurrency.rs"]
+mod auction_concurrency;
 #[path = "support/column_attribute_default_app.rs"]
 mod column_attribute_default_app;
 #[path = "emit_and_run/column_attribute_default.rs"]

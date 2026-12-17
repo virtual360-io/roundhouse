@@ -803,8 +803,13 @@ fn untyped_subexpressions_baseline() {
     // MEASURED 1633 on `attributes=` beside `assign_attributes` (1631): each hands its unseeded `attributes` to the
     // shared `_assign_attributes_hash` (+2, in active_record/connection.rb); connection.rbs types them for the
     // RBS-paired gate.
-    // MEASURED 1644 on v360-once-all-prs merged with origin/main (71487ab0f).
-    const CEILING: usize = 1644;
+    // MEASURED 1645 on a killed thread's transaction rolling back and destroy/touch enlisting ahead of their
+    // after_* callback in a transaction ActiveRecord owns (1633): `transaction`'s ensure asks
+    // `Db.thread_aborting?` (+1), and destroy and touch each read `Db._txn_depth > 0` into `owned` and test it
+    // twice (+11), `Db` results that read as untyped on this RBS-less probe, as the others do (all in
+    // active_record/connection.rb); the RBS-paired gate stays fully typed.
+    // MEASURED 1656 on v360-once-all-prs merged with origin/main (17704129a).
+    const CEILING: usize = 1656;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
