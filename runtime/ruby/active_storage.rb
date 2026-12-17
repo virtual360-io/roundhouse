@@ -473,6 +473,13 @@ module ActiveStorage
       "/rails/active_storage/representations/redirect/" + b.signed_id +
         "/" + (v.nil? ? "original" : v.encode) + "/" + ActiveStorage.url_filename(filename)
     end
+
+    # The String reader `lower::attached_url` puts in a URL position
+    # (`image_tag(x.image)`). It picks the reader by name, so it can
+    # reach this class as well as `Attached`, whose `url` is nilable.
+    def route_url
+      url
+    end
   end
 
   # One `attachable.variant :name, resize_to_limit: [w, h], format: :f`
@@ -976,6 +983,16 @@ module ActiveStorage
     def url(disposition = "inline")
       DiskKey.disk_url(self, disposition)
     end
+
+    # The String reader `lower::attached_url` puts in a URL position
+    # (`image_tag(x.image)`). It picks the reader by name, so it can
+    # reach a Blob as well as `Attached`, whose `url` is nilable. Rails'
+    # `image_tag(blob)` / `url_for(blob)` resolve a Blob to
+    # `rails_blob_path`, the redirect route, not the service URL `url`
+    # answers.
+    def route_url
+      redirect_url("")
+    end
   end
 
   # What Rails' `DiskService#url` signs into the disk route: the key
@@ -1326,6 +1343,13 @@ module ActiveStorage
       "/rails/active_storage/representations/redirect/" + b.signed_id +
         "/" + (v.nil? ? "original" : v.encode) + "/" + ActiveStorage.url_filename(filename)
     end
+
+    # The String reader `lower::attached_url` puts in a URL position
+    # (`image_tag(x.image)`). It picks the reader by name, so it can
+    # reach this class as well as `Attached`, whose `url` is nilable.
+    def route_url
+      url
+    end
   end
 
   class Attached
@@ -1561,9 +1585,21 @@ module ActiveStorage
       Preview.new(blob, find_variation(transformations))
     end
 
-    # `url_for(attachment)` / `polymorphic_url(attachment)`: the blob's
-    # own route, inline.
+    # Rails' `Attached::One` delegates `url` to its attachment with
+    # `allow_nil: true`, so with nothing attached `record.image.url`
+    # (and `record.image&.url`, the proxy itself is never nil) answers
+    # nil and a jbuilder `json.image record.image&.url` renders null.
     def url
+      b = blob
+      b.nil? ? nil : b.redirect_url("")
+    end
+
+    # `url_for(attachment)` / `image_tag(attachment)` /
+    # `polymorphic_url(attachment)`: the blob's own route, inline. A URL
+    # position takes a String, so `lower::attached_url` and the spinel
+    # `polymorphic_url` reopen call this reader rather than `url`; with
+    # nothing attached it answers "" (Rails raises there).
+    def route_url
       b = blob
       b.nil? ? "" : b.redirect_url("")
     end
@@ -1682,6 +1718,13 @@ module ActiveStorage
     def url
       b = @blob
       b.nil? ? "" : b.redirect_url("")
+    end
+
+    # The String reader `lower::attached_url` puts in a URL position
+    # (`image_tag(x.image)`). It picks the reader by name, so it can
+    # reach this class as well as `Attached`, whose `url` is nilable.
+    def route_url
+      url
     end
   end
 

@@ -101,6 +101,7 @@ module ActiveStorage
     def content_type_for_serving: () -> String
     def forced_disposition_for_serving: () -> String
     def url: (?String disposition) -> String
+    def route_url: () -> String
   end
 
   def self.content_types_to_serve_as_binary: () -> Array[String]
@@ -203,6 +204,7 @@ module ActiveStorage
     def key: () -> String
     def filename: () -> String
     def url: () -> String
+    def route_url: () -> String
   end
 
   class Processor
@@ -245,6 +247,7 @@ module ActiveStorage
     def key: () -> String
     def filename: () -> String
     def url: () -> String
+    def route_url: () -> String
   end
 
   class Attached
@@ -286,7 +289,10 @@ module ActiveStorage
     def representation: (Symbol | Hash[Symbol, untyped] transformations) -> ActiveStorage::VariantWithRecord
     def find_variation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Variation?
     def preview: (Symbol | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Preview
-    def url: () -> String
+    # nil when nothing is attached, as Rails' delegate does.
+    def url: () -> String?
+    # The String a URL position (`image_tag`, `url_for`) takes.
+    def route_url: () -> String
     def attach_blob: (ActiveStorage::Blob blob) -> nil
     def attach: (String data, String filename, String content_type) -> nil
     def purge: () -> nil
@@ -307,6 +313,7 @@ module ActiveStorage
     def filename: () -> ActiveStorage::Filename?
     def content_type: () -> String?
     def url: () -> String
+    def route_url: () -> String
   end
 
   # `has_many_attached` proxy — always non-nil; `attach_blob` appends.

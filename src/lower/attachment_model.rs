@@ -220,6 +220,21 @@ pub(crate) fn push_attachment_record_methods(methods: &mut Vec<MethodDef>, model
         Some(fn_sig(vec![], Ty::Str)),
     );
 
+    // def route_url; url; end — the String reader `lower::attached_url`
+    // puts in a URL position. It picks the reader by name, so an
+    // Attachment row whose name matches a `has_one_attached` reader gets
+    // it as well as the `Attached` proxy, whose `url` is nilable.
+    push(
+        methods,
+        model,
+        Symbol::from("route_url"),
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: None, method: Symbol::from("url"), args: vec![], block: None, parenthesized: false },
+        ),
+        Some(fn_sig(vec![], Ty::Str)),
+    );
+
     // def filename; b = blob; b.nil? ? nil : b.filename; end
     push(
         methods,

@@ -1936,7 +1936,7 @@ module ActionView
             "ActionView::ViewHelpers.polymorphic_url: a record's route is " \
             "resolved at transpile time — no runtime record-to-route " \
             "mapping is modeled; for the Active Storage case see " \
-            "ActiveStorage::Attached#url"
+            "ActiveStorage::Attached#route_url"
     end
   end
 end

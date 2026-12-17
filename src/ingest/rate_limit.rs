@@ -2157,7 +2157,7 @@ fn collect_limits(
             },
             _ => None,
         }).collect();
-    let mut scope_consts = super::controller::ScopeConsts::for_owner(controller.name.clone());
+    let mut scope_consts = super::controller::ScopeConsts::for_controller(controller);
     for (i, item) in controller.body.iter().enumerate() {
         let ControllerBodyItem::Unknown { expr, .. } = item else {
             continue;
@@ -2166,13 +2166,12 @@ fn collect_limits(
         let Some(mut limit) = limit_from_call(
             expr,
             &path,
-            &controller.name,
-            &scope_consts,
             controller,
             ctrl_idx,
             i,
             overrides_controller_path,
             env,
+            &scope_consts,
         ) else {
             continue;
         };
@@ -2207,13 +2206,12 @@ fn collect_limits(
 fn limit_from_call(
     call: &Expr,
     controller_path: &str,
-    owner: &crate::ident::ClassId,
-    scope_consts: &super::controller::ScopeConsts,
     controller: &Controller,
     ctrl_idx: Option<usize>,
     call_idx: usize,
     overrides_controller_path: bool,
     env: Option<&HandlerEnv>,
+    scope_consts: &super::controller::ScopeConsts,
 ) -> Option<Limit> {
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
         return None;
@@ -2273,10 +2271,10 @@ fn limit_from_call(
                 ScopeValue::Literal(lit) => scope_src = Some(lit),
             },
             "only" => {
-                only = super::controller::resolve_expr_symbol_list(v, Some(owner), scope_consts)?;
+                only = super::controller::resolve_expr_symbol_list(v, Some(&controller.name), scope_consts)?;
                 only_present = true;
             }
-            "except" => except = super::controller::resolve_expr_symbol_list(v, Some(owner), scope_consts)?,
+            "except" => except = super::controller::resolve_expr_symbol_list(v, Some(&controller.name), scope_consts)?,
             "if" => match &*v.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => if_cond = Some(value.clone()),
                 // The guard evaluates the predicate. Storing the lambda
