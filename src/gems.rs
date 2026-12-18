@@ -113,7 +113,6 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "mini_profiler",
     "rest-client",
     "elastic_apm",
-    "rails_pulse",
     "onelogin/ruby-saml",
     "marcel",
     "net/ssh",
@@ -132,7 +131,6 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
     ("net/ssh", "Net::SSH"), ("ed25519", "Ed25519"),
     // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator"),
-    ("rails_pulse", "RailsPulse"),
 ];
 
 /// Optional gems a runtime gem loads by itself when they are installed:
@@ -157,7 +155,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 36] = [
+    const RUNTIME_GEMS: [(Marker, &str); 35] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -291,9 +289,6 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // moderator: the real gem on this lane, its package
         // (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("Rack::MiniProfiler"), "rack-mini-profiler"),
-        // Rails Pulse remote-mode telemetry: the real gem on ruby/jruby,
-        // its package (`GEM_PACKAGES`) on spinel.
-        (Marker::Constant("RailsPulse"), "rails_pulse"),
         // The compiled `config/sitemap.rb` (`ingest::sitemap_config`) reopens its Interpreter: the real gem on this
         // lane, its package (`GEM_PACKAGES`) on spinel.
         (Marker::Constant("SitemapGenerator"), "sitemap_generator"),

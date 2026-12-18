@@ -25,6 +25,7 @@ const GEMS: &[(&str, &str, &str)] = &[
     ("ElasticAPM", "elastic-apm", "a missing APM agent"),
     ("Net::SSH", "net-ssh", "a missing SSH client"),
     ("Ed25519", "ed25519", "a missing signature library"),
+    ("Puma", "puma", "a missing Puma server"),
 ];
 
 /// As [`GEMS`], for the gems spinel also ships, as a spin package.
