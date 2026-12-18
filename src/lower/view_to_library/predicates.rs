@@ -267,6 +267,10 @@ pub(super) fn rewrite_predicates(
         other => other.clone(),
     };
     let mut out = Expr::new(cond.span, new_node);
+    out.decisions |= cond.decisions
+        & (crate::expr::CONST_PATH
+            | crate::expr::GROUNDED_TIME_FORMAT
+            | crate::expr::ERASED_KEYWORD_SPLAT);
     out.ty = cond.ty.clone();
     out.set_hint(*cond.hint());
     out

@@ -320,6 +320,12 @@ fn parse_default_literal(s: &str) -> Expr {
             ExprNode::Array { elements: Vec::new(), style: ArrayStyle::default() },
         );
     }
+    if s == "{}" {
+        return Expr::new(
+            Span::synthetic(),
+            ExprNode::Hash { entries: Vec::new(), kwargs: false },
+        );
+    }
     let lit = match s {
         "true" => Literal::Bool { value: true },
         "false" => Literal::Bool { value: false },

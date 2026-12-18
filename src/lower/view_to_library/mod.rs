@@ -5718,7 +5718,7 @@ fn classify_local_assigns_read(expr: &Expr) -> Option<LocalAssignsRead> {
         return None;
     }
     match (method.as_str(), args.as_slice(), block) {
-        ("[]", [key], None) => Some(LocalAssignsRead::Index(literal_local_key(key)?)),
+        ("[]" | "fetch", [key], None) => Some(LocalAssignsRead::Index(literal_local_key(key)?)),
         ("key?" | "has_key?" | "include?", [key], None) => {
             Some(LocalAssignsRead::Key(literal_local_key(key)?))
         }

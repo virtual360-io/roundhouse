@@ -5609,35 +5609,88 @@ fn collect_ivar_reads(e: &Expr, out: &mut std::collections::BTreeSet<Symbol>) {
 /// names `helper_read_ivars` collected.
 fn rewrite_helper_ivars(e: &mut Expr, names: &std::collections::BTreeSet<Symbol>) {
     e.node.for_each_child_mut(&mut |c| rewrite_helper_ivars(c, names));
+    let span = e.span;
+    let current_controller = || {
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    span,
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
+                    },
+                )),
+                method: Symbol::from("controller"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    let ivar_sym = |name: &Symbol| {
+        Expr::new(
+            span,
+            ExprNode::Lit { value: crate::expr::Literal::Sym { value: Symbol::from(format!("@{}", name.as_str())) } },
+        )
+    };
+    match &*e.node {
+        ExprNode::Assign { target: crate::expr::LValue::Ivar { name }, value } if names.contains(name) => {
+            let name = name.clone();
+            let value = value.clone();
+            *e.node = ExprNode::Send {
+                recv: Some(current_controller()),
+                method: Symbol::from("instance_variable_set"),
+                args: vec![ivar_sym(&name), value],
+                block: None,
+                parenthesized: true,
+            };
+            return;
+        }
+        ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, op: crate::expr::OpAssignOp::OrOr, value }
+            if names.contains(name) =>
+        {
+            let name = name.clone();
+            let value = value.clone();
+            let get = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(current_controller()),
+                    method: Symbol::from("instance_variable_get"),
+                    args: vec![ivar_sym(&name)],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            let set = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(current_controller()),
+                    method: Symbol::from("instance_variable_set"),
+                    args: vec![ivar_sym(&name), value],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            *e.node = ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left: get,
+                right: set,
+            };
+            return;
+        }
+        _ => {}
+    }
     let name = match &*e.node {
         ExprNode::Ivar { name } if names.contains(name) => name.clone(),
         _ => return,
     };
-    let span = e.span;
     let shadows_object = ivar_reader_shadows_object_method(name.as_str());
-    let controller = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(Expr::new(
-                span,
-                ExprNode::Const {
-                    path: vec![Symbol::from("ActionController"), Symbol::from("Current")],
-                },
-            )),
-            method: Symbol::from("controller"),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let controller = current_controller();
     // A reader named like an Object/Kernel method is not synthesized
     // (`push_helper_ivar_readers`), so the read goes by the ivar itself.
     let (method, args) = if shadows_object {
-        let ivar = Symbol::from(format!("@{}", name.as_str()));
-        (
-            Symbol::from("instance_variable_get"),
-            vec![Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Sym { value: ivar } })],
-        )
+        (Symbol::from("instance_variable_get"), vec![ivar_sym(&name)])
     } else {
         (name, vec![])
     };
@@ -7056,9 +7109,20 @@ fn rewrite_helper_calls(
         {
             args.last().and_then(|last| {
                 let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
-                (!std::ptr::eq(query, last)).then(|| {
-                    (query.clone(), crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned())
-                })
+                if !std::ptr::eq(query, last) {
+                    Some((
+                        query.clone(),
+                        crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned(),
+                    ))
+                } else if let ExprNode::KeywordSplat { value } = &*last.node {
+                    Some((value.clone(), None))
+                } else if last.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 {
+                    let mut val = last.clone();
+                    val.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                    Some((val, None))
+                } else {
+                    None
+                }
             })
         }
         _ => None,
@@ -7534,8 +7598,20 @@ fn url_for_options_of(stem: &str, mut args: Vec<Expr>, owner: Option<Expr>) -> E
     // generated helper takes no parameter for.
     let splat = args.last().and_then(|last| {
         let query = crate::lower::controller_to_library::rewrites::route_helper_query_splat_value(last);
-        (!std::ptr::eq(query, last))
-            .then(|| (query.clone(), crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned()))
+        if !std::ptr::eq(query, last) {
+            Some((
+                query.clone(),
+                crate::lower::controller_to_library::rewrites::route_helper_query_splat_anchor(last).cloned(),
+            ))
+        } else if let ExprNode::KeywordSplat { value } = &*last.node {
+            Some((value.clone(), None))
+        } else if last.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 {
+            let mut val = last.clone();
+            val.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            Some((val, None))
+        } else {
+            None
+        }
     });
     if splat.is_some() {
         args.pop();
