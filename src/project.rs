@@ -1583,7 +1583,7 @@ fn report_tzinfo_reads(app: &App, target: BuildTarget) {
             span,
             Some(crate::ident::Symbol::from(target.as_str())),
             "tzinfo",
-            "`ActiveSupport::TimeZone` and its `tzinfo` are ruby-family runtime classes; this target's runtime has no time-zone class",
+            "`ActiveSupport::TimeZone` (a zone looked up by name) and its `tzinfo` are ruby-family runtime classes; this target's runtime has no time-zone class",
         ));
     }
 }

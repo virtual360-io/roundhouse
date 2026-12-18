@@ -808,8 +808,12 @@ fn parse_uniqueness_conditions(
     node: &Node<'_>,
     file: &str,
 ) -> Option<crate::dialect::UniquenessConditions> {
-    use crate::expr::{Expr, ExprNode};
+    use crate::expr::{Expr, ExprNode, LValue};
+    let before = super::super::survey::recorded().len();
     let expr = super::super::expr::ingest_expr(node, file).ok()?;
+    if super::super::survey::recorded().len() != before {
+        return None;
+    }
     let lambda = match &*expr.node {
         ExprNode::Lambda { .. } => expr,
         ExprNode::Send { recv: None, method, args, block: Some(block), .. }
@@ -835,15 +839,32 @@ fn parse_uniqueness_conditions(
     if !extra_params.is_empty() || params.len() > 1 || numbered_parameters(node).is_some_and(|n| n > 0) {
         return None;
     }
+    fn unmovable_lvalue(lv: &LValue) -> bool {
+        match lv {
+            LValue::Ivar { .. } => true,
+            LValue::Attr { recv, .. } => unmovable(recv),
+            LValue::Index { recv, index } => unmovable(recv) || unmovable(index),
+            LValue::Var { .. } | LValue::Const { .. } => false,
+        }
+    }
     fn unmovable(e: &Expr) -> bool {
-        if matches!(
-            &*e.node,
+        match &*e.node {
             ExprNode::Ivar { .. }
-                | ExprNode::Return { .. }
-                | ExprNode::Next { .. }
-                | ExprNode::Break { .. }
-        ) {
-            return true;
+            | ExprNode::Return { .. }
+            | ExprNode::Next { .. }
+            | ExprNode::Break { .. } => return true,
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+                if unmovable_lvalue(target) {
+                    return true;
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                if targets.iter().any(unmovable_lvalue) {
+                    return true;
+                }
+            }
+            ExprNode::Defined { operand } => return unmovable(operand),
+            _ => {}
         }
         let mut found = false;
         e.node.for_each_child(&mut |c| found = found || unmovable(c));

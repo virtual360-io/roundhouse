@@ -431,14 +431,14 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 let msg = validation
                                     .message
                                     .as_deref()
-                                    .map(crate::emit::ruby::expr::ruby_str_literal)
+                                    .map(|m| crate::emit::ruby::expr::ruby_str_literal(&m.replace("%%", "%")))
                                     .unwrap_or_else(|| "\"is invalid\"".to_string());
                                 let mut guards = Vec::new();
                                 if *allow_nil == Some(true) {
                                     guards.push("!__val.nil?".to_string());
                                 }
                                 if *allow_blank == Some(true) {
-                                    guards.push("!(__val.nil? || __val.to_s.strip.empty?)".to_string());
+                                    guards.push("!db.send(:blank_object?, __val)".to_string());
                                 }
                                 guards.push(format!("/{body}/{flags}.match?(__val.to_s)"));
                                 validate_lines.push(format!(

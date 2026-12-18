@@ -2434,6 +2434,27 @@ fn try_js_async_hof(
                 vec![for_of(p, vec![miss]), return_stmt(Some(Js::synth(JsExpr::Bool(true))))],
             ))
         }
+        // Without this arm the fallback summed `map(async ...)`'s Promises with `+`, a string before they settled.
+        "sum" if args.len() <= 1 => {
+            // A block with no parameter (`arr.sum { save }`) still runs once per element.
+            let p = single_param().unwrap_or_else(|| "__rh_sum_el".to_string());
+            let acc = "__rh_sum".to_string();
+            // The receiver runs before the initial value, as Ruby evaluates them.
+            let recv_decl = const_decl("__rh_sum_recv", js_expr(recv));
+            let init = args.first().map(js_expr).unwrap_or_else(|| Js::synth(JsExpr::Num("0".to_string())));
+            let acc_decl = JsStmt::synth(JsStmtNode::VarDecl { kind: VarKind::Let, name: acc.clone(), ty: None, init: Some(init) });
+            let step = JsStmt::expr(Js::synth(JsExpr::Assign {
+                target: synth_ident(&acc),
+                op: "=",
+                value: Js::binary(Span::synthetic(), "+", synth_ident(&acc), js_expr(body)),
+            }));
+            let mut loop_body = vec![step];
+            if splat && p == "__row" {
+                loop_body.insert(0, const_decl(&row_pattern(params, rest_param.as_ref()), synth_ident("__row")));
+            }
+            let each = JsStmt::synth(JsStmtNode::ForOf { binding: p, iterable: synth_ident("__rh_sum_recv"), body: loop_body });
+            Some(async_iife_awaited(span, vec![recv_decl, acc_decl, each, return_stmt(Some(synth_ident(&acc)))]))
+        }
         "reduce" | "inject" if args.len() == 1 && params.len() == 2 => {
             // `arr.reduce(init) { |acc, x| op }` — accumulator
             // pattern. `params[0]` is the accumulator name,
@@ -4903,6 +4924,34 @@ mod async_hof_tests {
         );
         assert!(out.contains("for (const x of arr)"), "got: {out}");
         assert!(out.contains("await x.save()"), "got: {out}");
+    }
+
+    #[test]
+    fn sum_with_async_block_awaits_each_term() {
+        // arr.sum(10) { |x| x.save } → IIFE that adds each awaited term to the init.
+        let body = synth_send(Some(synth_var("x")), "save", vec![], None);
+        let block = synth_lambda(vec!["x"], body);
+        let init = Expr::new(Span::synthetic(), ExprNode::Lit { value: crate::expr::Literal::Int { value: 10 } });
+        let send = synth_send(Some(synth_var("arr")), "sum", vec![init], Some(block));
+        let out = with_async(&["save"], || emit_expr(&send));
+        assert!(out.starts_with("await (async () => {"), "got: {out}");
+        assert!(out.contains("let __rh_sum = 10"), "got: {out}");
+        assert!(out.contains("__rh_sum = __rh_sum + await x.save()"), "got: {out}");
+        assert!(out.contains("return __rh_sum"), "got: {out}");
+        assert!(
+            out.find("const __rh_sum_recv = arr").unwrap() < out.find("let __rh_sum = 10").unwrap(),
+            "receiver before init: {out}"
+        );
+    }
+
+    #[test]
+    fn sum_with_a_parameterless_async_block_still_awaits_each_term() {
+        let body = synth_send(None, "save", vec![], None);
+        let block = synth_lambda(vec![], body);
+        let send = synth_send(Some(synth_var("arr")), "sum", vec![], Some(block));
+        let out = with_async(&["save"], || emit_expr(&send));
+        assert!(out.contains("for (const __rh_sum_el of __rh_sum_recv)"), "got: {out}");
+        assert!(out.contains("__rh_sum = __rh_sum + await"), "got: {out}");
     }
 
     #[test]

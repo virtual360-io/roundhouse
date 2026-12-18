@@ -3001,7 +3001,6 @@ end
         walked.push(super::view_paths::WalkedRoot { root: root.clone(), dir: views_dir, files });
     }
     app.views.extend(view_lookup.select(&app, dir, &walked, &ingested));
-    super::turbo_frame_layout::add(vfs, dir, &mut app)?;
 
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
@@ -3986,7 +3985,7 @@ end
     // After the macros: a configured object's readers and its builder's writers are methods by now.
     super::configured_superclass::fold(vfs, dir, &mut app);
     super::configured_superclass::fold_class_names(vfs, dir, &mut app);
-    super::class_new_factory::expand_class_method_factories(&mut app);
+    super::class_new_factory::expand_class_method_factories(&mut app, &const_resolver.for_sources(&sources));
     super::configured_superclass::fold_middleware_loops(vfs, dir, &mut app, middleware_loops, &env_writes_by_class);
     super::gem_routes::expand(vfs, dir, &path_gems, &mut app);
     super::class_macros::drop_expanded_hook_macros(&mut app, &hook_macros_called, &mentions);
