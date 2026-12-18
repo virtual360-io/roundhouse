@@ -705,14 +705,28 @@ fn str_lit(value: String) -> Expr {
 
 fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
     use crate::lower::broadcasts::Streamable;
-    // ONE streamable that is not a bare record name is the app spelling
-    // the stream itself — `turbo_stream_from "article_#{@article.id}
-    // _comments"` is the blog's, and the name it builds is already the
-    // whole convention. Pass it through untouched; only the multi-part
-    // form needs a spelling, because only it has parts to join. A sole
-    // String-typed value is that too; a Symbol-typed one is not, since
-    // the name is its text (`turbo_stream_from Broadcasts::PUBLIC_INDEX`).
-    if let [only] = streamables {
+    // Strip trailing options hashes (`channel: ...`) before checking the
+    // streamable operands: `turbo_stream_from *parts, channel: Foo` still has
+    // a single splatted streamable list.
+    let non_hash: Vec<&Expr> = streamables
+        .iter()
+        .filter(|arg| !matches!(&*arg.node, ExprNode::Hash { .. }))
+        .collect();
+    if let [only] = non_hash.as_slice() {
+        // `turbo_stream_from *expr`: unwrap the splat so `expr` (an Array of
+        // streamables) passes as the single `stream` argument to
+        // `ActionView::ViewHelpers.turbo_stream_from(stream, channel)` instead
+        // of splatting multiple positional args before `channel`.
+        if let ExprNode::Splat { value } = &*only.node {
+            return Some(value.clone());
+        }
+        // ONE streamable that is not a bare record name is the app spelling
+        // the stream itself — `turbo_stream_from "article_#{@article.id}
+        // _comments"` is the blog's, and the name it builds is already the
+        // whole convention. Pass it through untouched; only the multi-part
+        // form needs a spelling, because only it has parts to join. A sole
+        // String-typed value is that too; a Symbol-typed one is not, since
+        // the name is its text (`turbo_stream_from Broadcasts::PUBLIC_INDEX`).
         let bare = matches!(&*only.node,
             ExprNode::Lit { value: Literal::Sym { .. } })
             || streamable_record_name(only).is_some_and(|n| ctx.model_singulars.contains(&n))
@@ -721,6 +735,18 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
         if !bare {
             return Some((*only).clone());
         }
+    }
+    // Mixed splat + other streamables (`turbo_stream_from *parts, :extra`):
+    // pack them into a single Array so runtime `stream_name_from` flattens
+    // and encodes them with the right `:`-joined stream name.
+    if non_hash.iter().any(|arg| matches!(&*arg.node, ExprNode::Splat { .. })) {
+        return Some(Expr::new(
+            crate::span::Span::synthetic(),
+            ExprNode::Array {
+                elements: non_hash.into_iter().cloned().collect(),
+                style: crate::expr::ArrayStyle::Brackets,
+            },
+        ));
     }
     let mut parts = Vec::new();
     for arg in streamables {
@@ -1613,14 +1639,34 @@ pub(super) fn rewrite_path_args(helper: &str, args: &[Expr], ctx: &ViewCtx) -> V
     let resource = resource.strip_prefix("edit_").unwrap_or(resource);
     let param = if args.len() == 1 && ctx.slug_models.iter().any(|m| m == resource) { "to_param" } else { "id" };
     let typed = !(ctx.app_helper_names.contains(helper) || ctx.direct_route_helpers.contains(helper));
-    args.iter().map(|a| project_path_arg(a, ctx, param, typed)).collect()
+    args.iter().map(|a| project_path_arg(a, resource, ctx, param, typed)).collect()
 }
 
 pub(super) fn rewrite_path_arg(arg: &Expr, ctx: &ViewCtx) -> Expr {
-    project_path_arg(arg, ctx, "id", false)
+    project_path_arg(arg, "", ctx, "id", false)
 }
 
-fn project_path_arg(arg: &Expr, ctx: &ViewCtx, param: &str, typed: bool) -> Expr {
+fn is_scalar_param_local(name: &str) -> bool {
+    matches!(name, "id" | "name" | "slug" | "key")
+        || name.ends_with("_id")
+        || name.ends_with("_name")
+        || name.ends_with("_slug")
+        || name.ends_with("_key")
+}
+
+fn resource_names_model(resource: &str, model_singulars: &crate::det::HashSet<String>) -> bool {
+    if resource.is_empty() {
+        return true;
+    }
+    if model_singulars.contains(resource) || model_singulars.contains(&singularize(resource)) {
+        return true;
+    }
+    model_singulars.iter().any(|m| {
+        resource.starts_with(&format!("{m}_")) || resource.ends_with(&format!("_{m}"))
+    })
+}
+
+fn project_path_arg(arg: &Expr, resource: &str, ctx: &ViewCtx, param: &str, typed: bool) -> Expr {
     let local_name = match &*arg.node {
         ExprNode::Var { name, .. } if ctx.is_local(name.as_str()) => Some(name.clone()),
         ExprNode::Send {
@@ -1634,8 +1680,26 @@ fn project_path_arg(arg: &Expr, ctx: &ViewCtx, param: &str, typed: bool) -> Expr
     };
     match local_name {
         Some(name) => {
+            if let Some(ty) = arg.ty.as_ref().map(Ty::peel_nilable) {
+                if matches!(ty, Ty::Str | Ty::Int | Ty::Float | Ty::Sym | Ty::Bool) {
+                    return arg.clone();
+                }
+                if matches!(ty, Ty::Class { .. }) {
+                    return match super::walker::record_segment_method(arg, ctx) {
+                        Some(method) => send(Some(var_ref(name)), method, Vec::new(), None, false),
+                        None => arg.clone(),
+                    };
+                }
+            }
+            if is_scalar_param_local(name.as_str()) {
+                return arg.clone();
+            }
+            let singular = singularize(name.as_str());
+            if !ctx.model_singulars.contains(&singular) && !resource_names_model(resource, &ctx.model_singulars) {
+                return arg.clone();
+            }
             // The record's own `to_param` whatever the helper (`edit_mod_domain_path(domain)` is a domain name).
-            let own = ctx.slug_models.iter().any(|m| *m == singularize(name.as_str()));
+            let own = ctx.slug_models.iter().any(|m| *m == singular);
             send(Some(var_ref(name)), if own { "to_param" } else { param }, Vec::new(), None, false)
         }
         None if typed => match super::walker::record_segment_method(arg, ctx) {

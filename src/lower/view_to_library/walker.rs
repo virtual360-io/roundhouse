@@ -234,7 +234,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     target: LValue::Var { name: name.clone(), id: *id },
                     op: op.clone(),
                     value: rewrite_predicates(
-                        value,
+                        &rewrite_helpers_in_expr(value, ctx),
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
@@ -256,7 +256,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         ExprNode::Assign { target: LValue::Ivar { name }, value } => {
             let local = Symbol::from(ctx.ivar_local(name.as_str()));
             let rewritten = rewrite_predicates(
-                value,
+                &rewrite_helpers_in_expr(value, ctx),
                 &ctx.nullable_locals,
                 &ctx.reference_reads,
                 &ctx.nilable_scalar_reads,
@@ -336,7 +336,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 ExprNode::Assign {
                     target: LValue::Var { name: name.clone(), id: *id },
                     value: rewrite_predicates(
-                        value,
+                        &rewrite_helpers_in_expr(value, ctx),
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
@@ -357,7 +357,7 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 ExprNode::MultiAssign {
                     targets: targets.clone(),
                     value: rewrite_predicates(
-                        value,
+                        &rewrite_helpers_in_expr(value, ctx),
                         &ctx.nullable_locals,
                         &ctx.reference_reads,
                         &ctx.nilable_scalar_reads,
@@ -2138,6 +2138,27 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             block: None,
             parenthesized,
         } => {
+            // Expression-position `render("partial", ...)` (e.g. passed inside
+            // another partial's locals hash or a conditional expression): lower
+            // directly to the named partial call returning the rendered String.
+            if method.as_str() == "render" && !ctx.is_local("render") {
+                let is_local = |n: &str| ctx.is_local(n);
+                let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
+                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) =
+                    classify_render_partial(None, method.as_str(), args, None, &is_local, &is_options_ivar)
+                {
+                    let render_ctx = ctx.for_render(args);
+                    if let Some(call) = super::partial::named_partial_object_call(partial, arg, locals, object, &render_ctx) {
+                        // Rails' `render` returns an html-safe SafeBuffer so
+                        // callers that pass the fragment through a local or
+                        // hash (`<%= filter[:fields] %>`, `<%= empty %>`) do
+                        // not double-escape the partial's markup.
+                        let mut wrapped = view_helpers_call("raw", vec![call]);
+                        wrapped.inherit_span(e.span);
+                        return wrapped;
+                    }
+                }
+            }
             if let Some(kind) = classify_template_helper(method.as_str(), args, *parenthesized, ctx) {
                 // Rails' `pluralize` returns a String that isn't html-safe,
                 // so inside a larger expression (`pluralize(n, w) + "!"`,

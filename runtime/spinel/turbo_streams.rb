@@ -182,7 +182,8 @@ end
 module ActionView
   module ViewHelpers
     def self.signed_stream_name(stream)
-      Turbo::Streams::StreamName.signed(stream)
+      name = stream.is_a?(String) ? stream : Turbo::Streams::StreamName.stream_name_from(stream)
+      Turbo::Streams::StreamName.signed(name)
     end
   end
 end

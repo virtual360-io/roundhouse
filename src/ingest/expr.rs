@@ -5165,9 +5165,55 @@ fn ingest_hash_literal(
     Ok(chain)
 }
 
+/// Whether a `**expr` splat operand can syntactically evaluate to `nil`.
+///
+/// In Ruby 3+, `**nil` inside a Hash literal or keyword call is a no-op
+/// (`{}`), e.g. `create!(a: 1, **({ details: d } if d))`. The local
+/// desugar rewrites `**expr` into `.merge(expr)` (or `expr.merge(...)`
+/// when leading), which raises `TypeError` / `NoMethodError` on `nil`.
+/// Guarding syntactically nullable operands with `|| {}` preserves Ruby
+/// semantics without altering pure variable/ivar/constant reads that
+/// `lower::kwsplat` and `lower::tag_builder` match directly.
+fn maybe_nil_splat(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Lit { value: Literal::Nil } => true,
+        ExprNode::If { then_branch, else_branch, .. } => {
+            maybe_nil_splat(then_branch) || maybe_nil_splat(else_branch)
+        }
+        ExprNode::Case { arms, .. } => {
+            arms.iter().any(|arm| maybe_nil_splat(&arm.body))
+                || !arms.iter().any(|arm| matches!(arm.pattern, crate::expr::Pattern::Wildcard))
+        }
+        ExprNode::CaseMatch { arms, else_body, .. } => {
+            arms.iter().any(|arm| maybe_nil_splat(&arm.body))
+                || else_body.as_ref().is_some_and(maybe_nil_splat)
+        }
+        ExprNode::BoolOp { op: BoolOpKind::And, .. } => true,
+        ExprNode::BoolOp { op: BoolOpKind::Or, right, .. } => maybe_nil_splat(right),
+        ExprNode::Seq { exprs } => exprs.last().is_none_or(maybe_nil_splat),
+        _ => false,
+    }
+}
+
+fn nil_safe_splat(value: Expr, span: Span) -> Expr {
+    if !maybe_nil_splat(&value) {
+        return value;
+    }
+    Expr::new(
+        span,
+        ExprNode::BoolOp {
+            op: BoolOpKind::Or,
+            surface: BoolOpSurface::Symbol,
+            left: value,
+            right: Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+        },
+    )
+}
+
 /// Append one `**value` link to a merge chain, first folding in any
 /// literal pairs that preceded it.
 fn merge_into(chain: Option<Expr>, pending: Vec<(Expr, Expr)>, span: Span, value: Expr) -> Expr {
+    let value = nil_safe_splat(value, span);
     let base = match (chain, pending.is_empty()) {
         // Leading `**value` with nothing before it: the value *is* the
         // base. `{ **h }` copies in Ruby where this aliases; the copy

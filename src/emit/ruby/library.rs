@@ -8436,24 +8436,65 @@ fn singular_association_targets(app: &App) -> crate::det::HashMap<String, String
             }
         }
     }
+    // A non-model class (e.g. a view-model / query PORO defining `attr_reader :tag`
+    // returning a String) makes an untyped `x.tag` ambiguous: a known model
+    // receiver still resolves via `owned_singular_associations`, while an
+    // untyped `cards.tag` must not be guessed as a `Tag` record.
+    let model_includes: crate::det::HashSet<ClassId> = app
+        .models
+        .iter()
+        .flat_map(crate::analyze::model_includes)
+        .collect();
+    for lc in &app.library_classes {
+        if lc.is_module
+            || model_includes.contains(&lc.name)
+            || lc.parent.as_ref().is_some_and(|p| p.0.as_str() == "ActiveSupport::CurrentAttributes")
+            || lc.name.0.as_str().starts_with("Views::")
+            || lc.name.0.as_str() == "RouteHelpers"
+            || lc.name.0.as_str().ends_with("Controller")
+            || lc.name.0.as_str().ends_with("Helper")
+        {
+            continue;
+        }
+        for m in &lc.methods {
+            if m.receiver != MethodReceiver::Instance {
+                continue;
+            }
+            let key = m.name.as_str();
+            if let Some(target) = out.get(key) {
+                let returns_target = matches!(
+                    m.signature.as_ref(),
+                    Some(crate::ty::Ty::Fn(fn_ty))
+                        if matches!(fn_ty.ret.peel_nilable(), crate::ty::Ty::Class { id, .. } if id.0.as_str() == target)
+                );
+                if !returns_target {
+                    ambiguous.insert(key.to_string());
+                }
+            }
+        }
+    }
     for k in ambiguous {
         out.remove(&k);
     }
     out
 }
 
-fn owned_singular_associations(app: &App) -> crate::det::HashSet<(String, String)> {
+fn owned_singular_associations(app: &App) -> crate::det::HashMap<(String, String), String> {
     use crate::dialect::Association;
-    let mut out = crate::det::HashSet::default();
+    let mut out = crate::det::HashMap::default();
     for m in &app.models {
         // Not the model's own declarations alone: an STI subclass (campfire's `Rooms::Open < Room`) answers its parent's associations.
         let mut current = Some(m);
         let mut seen = 0;
         while let Some(owner) = current {
             for a in owner.associations() {
-                if let Association::BelongsTo { name, .. } | Association::HasOne { name, .. } = a {
-                    out.insert((m.name.0.as_str().to_string(), name.as_str().to_string()));
-                }
+                let (name, target) = match a {
+                    Association::BelongsTo { name, target, .. }
+                    | Association::HasOne { name, target, .. } => (name, target),
+                    _ => continue,
+                };
+                out.entry((m.name.0.as_str().to_string(), name.as_str().to_string()))
+                    .or_insert_with(|| target.0.as_str().to_string());
             }
             seen += 1;
             current = owner
@@ -8554,7 +8595,7 @@ pub(crate) struct RecordSignals<'a> {
     slug_models: &'a crate::det::HashSet<String>,
     assoc_targets: &'a crate::det::HashMap<String, String>,
     /// `(model, name)` for each singular association a model declares.
-    owned_assocs: &'a crate::det::HashSet<(String, String)>,
+    owned_assocs: &'a crate::det::HashMap<(String, String), String>,
     collection_targets: &'a crate::det::HashMap<String, String>,
     /// A model CLASS METHOD whose body answers one record of that model
     /// — `Room.original` is `order(:created_at).first`. Unambiguous
@@ -9056,6 +9097,10 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
         // unreachable, since this pattern matches those method names too.
         ExprNode::Send { recv: Some(r), method, args, block: None, .. } if args.is_empty() => {
             // Not by name alone when the receiver's model is known: lobsters' `category.category` and `tag.tag` are columns, named like another model's `belongs_to`.
+            let non_model_class = matches!(
+                r.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                Some(crate::ty::Ty::Class { id, .. }) if !all_models.contains(id.0.as_str())
+            );
             let recv_model = match (r.ty.as_ref().map(crate::ty::Ty::peel_nilable), &*r.node) {
                 (Some(crate::ty::Ty::Class { id, .. }), _) if all_models.contains(id.0.as_str()) => Some(id.0.as_str().to_string()),
                 (_, ExprNode::Var { name, .. }) if all_models.contains(&crate::naming::camelize(name.as_str())) => {
@@ -9064,14 +9109,21 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
                 (_, ExprNode::Var { name, .. }) => sig.local_records.get(name.as_str()).cloned(),
                 _ => None,
             };
-            let owned = recv_model
-                .as_ref()
-                .is_none_or(|m| sig.owned_assocs.contains(&(m.clone(), method.as_str().to_string())));
-            if let Some(target) = assoc_targets
-                .get(method.as_str())
-                .filter(|target| owned && all_models.contains(*target))
-            {
-                return Some(target.clone());
+            if let Some(m) = recv_model {
+                if let Some(target) = sig
+                    .owned_assocs
+                    .get(&(m, method.as_str().to_string()))
+                    .filter(|target| all_models.contains(*target))
+                {
+                    return Some(target.clone());
+                }
+            } else if !non_model_class {
+                if let Some(target) = assoc_targets
+                    .get(method.as_str())
+                    .filter(|target| all_models.contains(*target))
+                {
+                    return Some(target.clone());
+                }
             }
             // (7b) `self.<method>` — the same self-call as (7) below,
             // with the receiver spelled out. campfire writes

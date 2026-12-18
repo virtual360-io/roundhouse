@@ -954,10 +954,11 @@ pub(super) fn ingest_model_body_items(
             span,
         }]);
     }
-    // Only `serialize` and `scope` beside the `define_method`s: the other macros are read from the statement, not from a rewritten Expr.
+    // `serialize`, `scope`, and association macros (`belongs_to`, `has_one`, `has_many`) beside or instead of `define_method`s.
     enum Unrolled {
         Serialize(Expr),
         Scope(crate::dialect::Scope),
+        Association(crate::dialect::Association, Span),
     }
     let mut macros = Vec::new();
     if let Some(methods) = super::define_method_loop::unroll_with_macros(stmt, owner, file, &mut macros)
@@ -966,6 +967,11 @@ pub(super) fn ingest_model_body_items(
             .map(|expr| match &*expr.node {
                 ExprNode::Send { recv: None, method, .. } if method.as_str() == "serialize" => Some(Unrolled::Serialize(expr)),
                 ExprNode::Send { recv: None, method, .. } if method.as_str() == "scope" => unrolled_scope(&expr).map(Unrolled::Scope),
+                ExprNode::Send { recv: None, method, .. }
+                    if matches!(method.as_str(), "belongs_to" | "has_one" | "has_many") =>
+                {
+                    unrolled_association(&expr, owner).map(|assoc| Unrolled::Association(assoc, expr.span))
+                }
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -977,6 +983,9 @@ pub(super) fn ingest_model_body_items(
             items.push(match item {
                 Unrolled::Serialize(expr) => ModelBodyItem::Unknown { expr, leading_comments, leading_blank_line: false },
                 Unrolled::Scope(scope) => ModelBodyItem::Scope { scope, leading_comments, leading_blank_line: false },
+                Unrolled::Association(assoc, assoc_span) => {
+                    ModelBodyItem::Association { assoc, leading_comments, leading_blank_line: false, span: assoc_span }
+                }
             });
         }
         for method in methods {
@@ -5499,6 +5508,165 @@ fn unrolled_scope(expr: &Expr) -> Option<crate::dialect::Scope> {
     }
     let params = params.iter().map(|p| crate::dialect::Param::positional(p.clone())).collect();
     Some(crate::dialect::Scope { name, params, body: body.clone() })
+}
+
+fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::Association> {
+    use crate::dialect::{Association, Dependent, Touch};
+    let ExprNode::Send { method, args, block: None, .. } = &*expr.node else { return None };
+    let name_str = match &*args.first()?.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
+        _ => return None,
+    };
+    let name = Symbol::from(name_str.as_str());
+    let mut class_name: Option<String> = None;
+    let mut foreign_key: Option<String> = None;
+    let mut foreign_key_explicit = false;
+    let mut optional: Option<bool> = None;
+    let mut polymorphic: Option<bool> = None;
+    let mut dependent: Option<Dependent> = None;
+    let mut through: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut source_type: Option<String> = None;
+    let mut as_interface: Option<String> = None;
+    let mut primary_key: Option<String> = None;
+    let mut inverse_of: Option<String> = None;
+    let mut autosave: Option<bool> = None;
+    let mut validate: Option<bool> = None;
+    let mut touch: Option<Touch> = None;
+    let lit_str_or_sym = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+        _ => None,
+    };
+    let lit_bool = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Bool { value } } => Some(*value),
+        _ => None,
+    };
+    for arg in &args[1..] {
+        let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+        for (k, v) in entries {
+            let key = lit_str_or_sym(k)?;
+            match key.as_str() {
+                "class_name" => class_name = Some(lit_str_or_sym(v)?),
+                "foreign_key" => {
+                    foreign_key = Some(lit_str_or_sym(v)?);
+                    foreign_key_explicit = true;
+                }
+                "optional" => optional = Some(lit_bool(v)?),
+                "required" => optional = Some(!lit_bool(v)?),
+                "polymorphic" => polymorphic = Some(lit_bool(v)?),
+                "dependent" => {
+                    dependent = match lit_str_or_sym(v)?.as_str() {
+                        "destroy" => Some(Dependent::Destroy),
+                        "destroy_async" => Some(Dependent::DestroyAsync),
+                        "delete" => Some(Dependent::Delete),
+                        "delete_all" => Some(Dependent::DeleteAll),
+                        "nullify" => Some(Dependent::Nullify),
+                        "restrict_with_exception" | "restrict_with_error" => Some(Dependent::Restrict),
+                        _ => return None,
+                    };
+                }
+                "through" => through = Some(lit_str_or_sym(v)?),
+                "source" => source = Some(lit_str_or_sym(v)?),
+                "source_type" => source_type = Some(lit_str_or_sym(v)?),
+                "as" => as_interface = Some(lit_str_or_sym(v)?),
+                "primary_key" => primary_key = Some(lit_str_or_sym(v)?),
+                "inverse_of" => {
+                    if lit_bool(v) == Some(false) {
+                        inverse_of = None;
+                    } else {
+                        inverse_of = Some(lit_str_or_sym(v)?);
+                    }
+                }
+                "autosave" => autosave = Some(lit_bool(v)?),
+                "validate" => validate = Some(lit_bool(v)?),
+                "touch" => {
+                    touch = if lit_bool(v) == Some(true) {
+                        Some(Touch::UpdatedAt)
+                    } else if lit_bool(v) == Some(false) {
+                        None
+                    } else {
+                        Some(Touch::Column(Symbol::from(lit_str_or_sym(v)?.as_str())))
+                    };
+                }
+                _ => return None,
+            }
+        }
+    }
+    let owner_snake = snake_case(owner.0.as_str().rsplit("::").next().unwrap_or(owner.0.as_str()));
+    let class_explicit = class_name.is_some();
+    let source_name = source.as_deref().map(Symbol::from);
+    match method.as_str() {
+        "belongs_to" => Some(Association::BelongsTo {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .unwrap_or_else(|| ClassId(Symbol::from(camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| Symbol::from(format!("{name_str}_id"))),
+            foreign_key_explicit,
+            optional: optional.unwrap_or(false),
+            polymorphic: polymorphic.unwrap_or(false),
+            polymorphic_targets: Vec::new(),
+            default: None,
+            touch,
+            foreign_type: None,
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            scope: None,
+        }),
+        "has_one" => Some(Association::HasOne {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .or_else(|| source_type.map(|s| ClassId(Symbol::from(s.as_str()))))
+                .or_else(|| source.map(|s| ClassId(Symbol::from(camelize(s.as_str())))))
+                .unwrap_or_else(|| ClassId(Symbol::from(camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| match &as_interface {
+                    Some(intf) => Symbol::from(format!("{intf}_id")),
+                    None => Symbol::from(format!("{owner_snake}_id")),
+                }),
+            foreign_key_explicit,
+            dependent: dependent.unwrap_or_default(),
+            through: through.map(|s| Symbol::from(s.as_str())),
+            source: source_name,
+            class_explicit,
+            as_interface: as_interface.as_deref().map(Symbol::from),
+            scope: None,
+            autosave: autosave.unwrap_or(false),
+            validate: validate.unwrap_or(false),
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            inverse_of: inverse_of.as_deref().map(Symbol::from),
+        }),
+        "has_many" => Some(Association::HasMany {
+            name,
+            target: class_name
+                .map(|s| ClassId(Symbol::from(s.as_str())))
+                .or_else(|| source_type.map(|s| ClassId(Symbol::from(s.as_str()))))
+                .or_else(|| source.map(|s| ClassId(Symbol::from(singularize_camelize(s.as_str())))))
+                .unwrap_or_else(|| ClassId(Symbol::from(singularize_camelize(name_str.as_str())))),
+            foreign_key: foreign_key
+                .map(|s| Symbol::from(s.as_str()))
+                .unwrap_or_else(|| match &as_interface {
+                    Some(intf) => Symbol::from(format!("{intf}_id")),
+                    None => Symbol::from(format!("{owner_snake}_id")),
+                }),
+            foreign_key_explicit,
+            through: through.map(|s| Symbol::from(s.as_str())),
+            source: source_name,
+            class_explicit,
+            dependent: dependent.unwrap_or_default(),
+            as_interface: as_interface.as_deref().map(Symbol::from),
+            scope: None,
+            primary_key: primary_key.as_deref().map(Symbol::from),
+            inverse_of: inverse_of.as_deref().map(Symbol::from),
+            extension: Vec::new(),
+        }),
+        _ => None,
+    }
 }
 
 fn parse_scope(
