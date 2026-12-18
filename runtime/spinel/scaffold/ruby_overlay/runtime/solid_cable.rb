@@ -34,6 +34,7 @@
 # `enabled?` is false and broadcasts stay in the process that made them,
 # as Rails' `async` adapter keeps them.
 require "digest"
+require "fileutils"
 
 module CableSolid
   # >>> generated: solid-cable
@@ -100,7 +101,8 @@ module CableSolid
   # Action Cable's `channel_with_prefix`.
   def self.channel(stream)
     prefix = channel_prefix
-    prefix.empty? ? stream : prefix + ":" + stream
+    name = stream.to_s
+    prefix.empty? ? name : prefix + ":" + name
   end
 
   # The stream a stored channel names, past the prefix; nil for another
@@ -127,12 +129,21 @@ module CableSolid
     require "sqlite3"
     path = database_file
     dir = File.dirname(path)
-    Dir.mkdir(dir) unless dir.empty? || File.directory?(dir)
+    FileUtils.mkdir_p(dir) unless dir.empty? || File.directory?(dir)
     db = SQLite3::Database.new(path)
-    db.busy_timeout = BUSY_TIMEOUT_MS
-    db.execute("PRAGMA journal_mode = WAL")
-    SCHEMA.each { |statement| db.execute(statement) }
-    db
+    begin
+      db.busy_timeout = BUSY_TIMEOUT_MS
+      db.execute("PRAGMA journal_mode = WAL")
+      SCHEMA.each { |statement| db.execute(statement) }
+      db
+    rescue StandardError
+      begin
+        db.close unless db.closed?
+      rescue StandardError
+        nil
+      end
+      raise
+    end
   end
 
   # This process's writer, opened at its first publish (per pid: a forked
@@ -155,44 +166,65 @@ module CableSolid
         "INSERT INTO \"solid_cable_messages\" (\"created_at\", \"channel\", \"payload\", \"channel_hash\") VALUES (?, ?, ?, ?)",
         [timestamp(Time.now), SQLite3::Blob.new(name), SQLite3::Blob.new(message_json), channel_hash(name)]
       )
-      trim(db, 1) if autotrim?
+      inserted_id = db.last_insert_row_id
+      if autotrim?
+        begin
+          trim(db, 1, inserted_id)
+        rescue StandardError => e
+          $stderr.puts("solid_cable trim failed: #{e.class}: #{e.message}")
+        end
+      end
     end
     nil
   end
 
   # `SolidCable::Trimming#trim_batches` and `TrimJob#perform`, inline.
-  def self.trim(db, count)
+  def self.trim(db, count, exclude_from_id = nil)
+    return nil unless message_retention > 0
     per_write = (1 / trim_batch_size.to_f) * TRIM_MULTIPLIER
     batches = (count * per_write).floor
     batches += 1 if rand < count * per_write - batches
     return nil if batches == 0
     cutoff = timestamp(Time.now - message_retention)
     batches.times do
-      db.execute(
-        "DELETE FROM \"solid_cable_messages\" WHERE \"id\" IN (SELECT \"id\" FROM \"solid_cable_messages\" " \
-          "WHERE \"created_at\" < ? ORDER BY \"id\" LIMIT ?)",
-        [cutoff, trim_batch_size]
-      )
+      if exclude_from_id
+        db.execute(
+          "DELETE FROM \"solid_cable_messages\" WHERE \"id\" IN (SELECT \"id\" FROM \"solid_cable_messages\" " \
+            "WHERE \"created_at\" < ? AND \"id\" < ? ORDER BY \"id\" LIMIT ?)",
+          [cutoff, exclude_from_id, trim_batch_size]
+        )
+      else
+        db.execute(
+          "DELETE FROM \"solid_cable_messages\" WHERE \"id\" IN (SELECT \"id\" FROM \"solid_cable_messages\" " \
+            "WHERE \"created_at\" < ? ORDER BY \"id\" LIMIT ?)",
+          [cutoff, trim_batch_size]
+        )
+      end
     end
     nil
   end
 
-  # This process's poller, started once per pid. The last id is read
-  # before it returns, so a broadcast after the first socket connects is
-  # never missed.
+  # This process's poller, started once per pid. Opening the cable DB and
+  # reading the initial `MAX(id)` happen inside `SUB_LOCK` so concurrent
+  # upgrades wait until the cursor is established and never miss a broadcast,
+  # and `SUBSCRIBER_PID` is recorded only after startup succeeds so a transient
+  # failure remains retryable.
   def self.ensure_subscriber
     return nil unless enabled?
     pid = Process.pid
-    db = nil
     SUB_LOCK.synchronize do
-      if SUBSCRIBER_PID[0] != pid
-        SUBSCRIBER_PID[0] = pid
+      return nil if SUBSCRIBER_PID[0] == pid
+      db = nil
+      begin
         db = open
+        last_id = db.get_first_value("SELECT MAX(\"id\") FROM \"solid_cable_messages\"").to_i
+        Thread.new { CableSolid.poll_loop(db, last_id) }
+        SUBSCRIBER_PID[0] = pid
+      rescue StandardError
+        db.close if db && !db.closed? rescue nil
+        raise
       end
     end
-    return nil if db.nil?
-    last_id = db.get_first_value("SELECT MAX(\"id\") FROM \"solid_cable_messages\"").to_i
-    Thread.new { CableSolid.poll_loop(db, last_id) }
     nil
   end
 
@@ -216,10 +248,15 @@ module CableSolid
       [last_id]
     ).each do |id, channel, payload|
       last_id = id
-      stream = stream_of(channel.to_s)
-      next if stream.nil?
       begin
-        Cable.deliver_json(stream, payload.to_s)
+        raw_channel = channel.to_s.dup
+        raw_channel.force_encoding(Encoding::UTF_8)
+        next unless raw_channel.valid_encoding?
+        stream = stream_of(raw_channel)
+        next if stream.nil?
+        raw_payload = payload.to_s.dup
+        raw_payload.force_encoding(Encoding::UTF_8)
+        Cable.deliver_json(stream, raw_payload)
       rescue StandardError => e
         $stderr.print "[cable solid_cable] delivery failed: " + e.message + "\n"
       end

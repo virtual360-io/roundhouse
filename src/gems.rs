@@ -113,6 +113,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "mini_profiler",
     "rest-client",
     "elastic_apm",
+    "rails_pulse",
     "onelogin/ruby-saml",
     "marcel",
     "net/ssh",
@@ -131,6 +132,7 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str)] = &[
     ("net/ssh", "Net::SSH"), ("ed25519", "Ed25519"),
     // Not every tree: the gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator"),
+    ("rails_pulse", "RailsPulse"),
 ];
 
 /// Optional gems a runtime gem loads by itself when they are installed:
@@ -1148,7 +1150,10 @@ pub(crate) fn is_framework_feature(feature: &str) -> bool {
 /// the boot program runs as written (`ingest::boot_program`): every target
 /// that ships the gem ships its real configuration — webauthn is the gem
 /// itself on ruby and jruby and the spinel-webauthn package on spinel.
-pub const BOOT_CONFIGURED: &[(&str, &str)] = &[("webauthn", "WebAuthn")];
+pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
+    ("webauthn", "WebAuthn"),
+    ("rails_pulse", "RailsPulse"),
+];
 
 pub fn fate_of(name: &str) -> GemFate {
     if PRELOADED.iter().any(|(feature, _, _)| *feature == name) {

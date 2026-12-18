@@ -295,8 +295,14 @@ module ActionView
     # Marks generated option markup as trusted across value boundaries even on
     # runtimes without the CRuby `SafeString` overlay, so
     # `opts = options_for_select(...); select_tag("x", opts)` renders `<option>`
-    # tags unescaped while ordinary Strings stay escaped.
-    class SafeOptionTags < String
+    # tags unescaped while ordinary Strings stay escaped. Uses a plain wrapper
+    # rather than subclassing `String` to keep the shared runtime free of
+    # built-in subclasses.
+    class SafeOptionTags
+      def initialize(html)
+        @html = html.to_s
+      end
+
       def html_safe?
         true
       end
@@ -306,13 +312,23 @@ module ActionView
       end
 
       def to_s
-        self
+        @html
+      end
+
+      def +(other)
+        @html + other.to_s
+      end
+
+      def ==(other)
+        other.is_a?(SafeOptionTags) ? @html == other.to_s : @html == other.to_s
       end
     end
 
     def self.mark_option_tags(html)
       return html if html.is_a?(SafeOptionTags)
-      html.respond_to?(:html_safe) ? html.html_safe : SafeOptionTags.new(html).freeze
+      marked = raw(html)
+      return marked.freeze unless marked.class == String
+      SafeOptionTags.new(html).freeze
     end
 
     # Rails' `options_for_select(container, selected = nil)`: renders an
@@ -322,6 +338,7 @@ module ActionView
     # the result is marked safe so a subsequent `select_tag` does not escape
     # entities a second time.
     def self.options_for_select(container, selected = nil)
+      return container if container.is_a?(SafeOptionTags)
       return mark_option_tags(html_escape(container)) if container.is_a?(String)
       return mark_option_tags("") if container.nil?
 
@@ -330,15 +347,17 @@ module ActionView
       if selected.is_a?(Hash)
         selected_val = selected.key?(:selected) ? selected[:selected] : selected["selected"]
         disabled_val = selected.key?(:disabled) ? selected[:disabled] : selected["disabled"]
-      elsif selected.is_a?(Array) && !selected.empty? && selected.last.is_a?(Hash)
-        opts = selected.last
-        rest = selected[0, selected.length - 1]
-        selected_val = opts.key?(:selected) ? opts[:selected] : (opts.key?("selected") ? opts["selected"] : rest)
-        disabled_val = opts.key?(:disabled) ? opts[:disabled] : opts["disabled"]
+      elsif selected.is_a?(Array) && !selected.empty?
+        last = selected.last
+        if last.is_a?(Hash)
+          rest = selected[0, selected.length - 1]
+          selected_val = last.key?(:selected) ? last[:selected] : (last.key?("selected") ? last["selected"] : rest)
+          disabled_val = last.key?(:disabled) ? last[:disabled] : last["disabled"]
+        end
       end
 
-      selected_list = selected_val.nil? ? [] : (selected_val.is_a?(Array) ? selected_val.map(&:to_s) : [selected_val.to_s])
-      disabled_list = disabled_val.nil? ? [] : (disabled_val.is_a?(Array) ? disabled_val.map(&:to_s) : [disabled_val.to_s])
+      selected_list = selected_val.nil? ? [] : (selected_val.is_a?(Array) ? selected_val.map { |v| v.to_s } : [selected_val.to_s])
+      disabled_list = disabled_val.nil? ? [] : (disabled_val.is_a?(Array) ? disabled_val.map { |v| v.to_s } : [disabled_val.to_s])
 
       out = []
       container.each do |element|
@@ -399,7 +418,7 @@ module ActionView
             has_prompt = true
             prompt = v
           else
-            multiple = true if sym == :multiple && v
+            multiple = v ? true : false if sym == :multiple
             has_custom_name = true if sym == :name
             attrs[sym] = v
           end
@@ -415,7 +434,7 @@ module ActionView
             has_prompt = true
             prompt = v
           else
-            multiple = true if sym == :multiple && v
+            multiple = v ? true : false if sym == :multiple
             has_custom_name = true if sym == :name
             attrs[sym] = v
           end

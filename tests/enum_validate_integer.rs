@@ -1,14 +1,14 @@
-//! `enum …, validate: true` over an Integer mapping, and `validate:` with
-//! options, keep the enum.
+//! `enum …, validate: true` over an Integer mapping keeps the enum, and so
+//! does `validate:` with options.
 //!
-//! `validate: true` is modeled for String-valued mappings only (an
-//! Integer column can't hold the unknown label the writer keeps for the
-//! inclusion check). Any other `validate:` used to fail the whole enum
-//! declaration, so the model lost its reader, predicates, scopes and the
-//! plural class method (`Ticket.priorities`), and a call site such as
-//! `Ticket.priorities.key(n)` stopped compiling. The enum is emitted as it
-//! was before `validate:` was modeled, and the option is reported as a
-//! warning. The Spinel side is `tests/enum_validate_integer_spinel.rs`.
+//! An Integer mapping's writer keeps nil for an unknown value, which the
+//! inclusion validation rejects. `validate:` with options is not modeled:
+//! it used to fail the whole enum declaration, so the model lost its
+//! reader, predicates, scopes and the plural class method
+//! (`Ticket.priorities`), and a call site such as `Ticket.priorities.key(n)`
+//! stopped compiling. The enum is emitted without the option, which is
+//! reported as a warning. The Spinel side is
+//! `tests/enum_validate_integer_spinel.rs`.
 
 #[path = "support/emit_and_run.rs"]
 mod emit_and_run;
@@ -59,4 +59,31 @@ fn integer_enum_with_validate_true_runs() {
 #[test]
 fn enum_with_validate_options_runs() {
     app("validate: { allow_nil: true }").run_ruby(SCRIPT).assert_passes();
+}
+
+/// A reader the model writes answers the label, and Rails validates through
+/// it, so the check lists labels there, not the stored values.
+#[test]
+fn enum_validate_true_through_a_custom_reader_checks_labels() {
+    emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"lots\", force: :cascade do |t|\n    t.integer \"stage\", default: 0, null: false\n    t.string \"grade\", default: \"H\", null: false\n  end\nend\n",
+        )
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write(
+            "app/models/lot.rb",
+            "class Lot < ApplicationRecord\n  enum :stage, { draft: 0, listed: 1 }, validate: true\n  enum :grade, { high: \"H\", low: \"L\" }, validate: true\n\n  def stage\n    super\n  end\n\n  def grade\n    super\n  end\nend\n",
+        )
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .run_ruby(
+            r#"
+raise "known stage" unless Lot.new(stage: :listed).valid?
+raise "known grade" unless Lot.new(grade: :high).valid?
+raise "unknown stage" if Lot.new(stage: "bogus").valid?
+raise "unknown grade" if Lot.new(grade: "bogus").valid?
+puts "labels checked"
+"#,
+        )
+        .assert_passes();
 }

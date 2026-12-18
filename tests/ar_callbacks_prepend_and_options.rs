@@ -114,7 +114,7 @@ raise "unless: :quiet? should skip commit_lambda: #{Parent::EVENTS.inspect}" unl
 # 2. after_update_commit lambda with if:
 Parent::EVENTS.clear
 p1.update!(name: "updated")
-raise "unexpected update events: #{Parent::EVENTS.inspect}" unless Parent::EVENTS == ["update_lambda:updated", "save_commit:updated", "commit_lambda:updated"]
+raise "unexpected update events: #{Parent::EVENTS.inspect}" unless Parent::EVENTS == ["save_commit:updated", "update_lambda:updated", "commit_lambda:updated"]
 
 # 3. after_touch with unless: -> { @blind_touch } (Rails touch also fires update/commit callbacks)
 Parent::EVENTS.clear
@@ -155,7 +155,7 @@ fn unsupported_callback_prepend_and_on_combinations_stay_declined() {
     let source = r#"class BadCallbacks < ApplicationRecord
   after_save :x, prepend: true
   after_create_commit :x, on: :create
-  after_commit :x, on: %i[create destroy]
+  after_commit :x, on: []
   after_touch :x, on: :create
   before_save -> { 1 }, if: [:a, :b]
   after_save -> { 1 }, prepend: true
@@ -182,4 +182,89 @@ end
             "expected `{hook}` to be reported unsupported; got: {errors:#?}"
         );
     }
+}
+
+#[test]
+fn condition_lambda_capturing_outer_local_stays_declined() {
+    let source = r#"class CapturedCond < ApplicationRecord
+  enabled = true
+  before_save(if: -> { enabled }) { self.name = "x" }
+  after_save(if: ->(r) { enabled && r.name == "x" }) { self.name = "y" }
+end
+"#;
+    let schema = r#"ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "captured_conds" do |t|
+    t.string "name"
+  end
+end
+"#;
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write("app/models/captured_cond.rb", source)
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    for hook in ["before_save", "after_save"] {
+        assert!(
+            errors.iter().any(|e| e.contains(&format!("`{hook}`"))),
+            "expected `{hook}` with captured outer local in condition lambda to stay declined; got: {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn condition_lambda_defined_record_or_outer_stays_declined_while_defined_method_substitutes() {
+    let schema = r#"ActiveRecord::Schema[8.0].define(version: 1) do
+  create_table "defined_conds" do |t|
+    t.string "name"
+  end
+end
+"#;
+    let (_, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/defined_cond.rb",
+            r#"class DefinedCond < ApplicationRecord
+  outer = true
+  before_save(if: ->(r) { defined?(r) }) { self.name = "x" }
+  after_save(if: -> { defined?(outer) }) { self.name = "y" }
+end
+"#,
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    for hook in ["before_save", "after_save"] {
+        assert!(
+            errors.iter().any(|e| e.contains(&format!("`{hook}`"))),
+            "expected `{hook}` with defined?(record/outer) to stay declined; got: {errors:#?}"
+        );
+    }
+
+    let app = emit_and_run::empty_app()
+        .write("db/schema.rb", schema)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/defined_cond.rb",
+            r#"class DefinedCond < ApplicationRecord
+  before_save(if: ->(r) { defined?(r.name) && r.name == "go" }) { self.name = "ran" }
+end
+"#,
+        );
+    let probe = r#"
+rec = DefinedCond.create!(name: "go")
+raise "expected callback to fire, got #{rec.name.inspect}" unless rec.name == "ran"
+puts "OK"
+"#;
+    let run = app.run_ruby(probe);
+    assert!(run.errors.is_empty(), "emit errors: {:#?}", run.errors);
+    run.assert_passes();
+    assert_eq!(run.stdout.trim(), "OK", "stderr: {}", run.stderr);
 }

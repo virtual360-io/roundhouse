@@ -14545,7 +14545,7 @@ fn writer_column(name: &Symbol) -> Symbol {
 /// `x` in the `ActiveRecord.enum_*(x.to_s, ...)` a write casts through.
 fn enum_cast_input(e: &Expr) -> Option<Expr> {
     if let ExprNode::Send { method, args, .. } = &*e.node
-        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil")
+        && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil" | "enum_int_kept")
         && let Some(first) = args.first()
     {
         // The text is `x.to_s`, or a String cast of `x`.

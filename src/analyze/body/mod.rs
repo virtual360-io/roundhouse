@@ -9461,8 +9461,13 @@ fn never_falsy(ty: &Ty) -> bool {
         | Ty::Tuple { .. }
         | Ty::Record { .. }
         | Ty::Relation { .. }
-        | Ty::Class { .. }
         | Ty::Fn(_) => true,
+        // `Object` and `BasicObject` (and `Kernel`, included in `Object`)
+        // admit `nil` and `false`, as do `NilClass` and `FalseClass`.
+        Ty::Class { id, .. } => !matches!(
+            id.0.as_str().trim_start_matches("::"),
+            "Object" | "BasicObject" | "Kernel" | "NilClass" | "FalseClass"
+        ),
         // `Bool` is the whole point of the exclusion — it is the one
         // scalar that carries `false`.
         Ty::Union { variants } => variants.iter().all(never_falsy),
@@ -9848,7 +9853,7 @@ pub(crate) fn resolve_declared_type(
     let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);
     match ty {
         Ty::Class { id, args } => {
-            if args.is_empty() && resolve_id(id).is_none() {
+            if args.is_empty() {
                 let raw = id.0.as_str();
                 let rooted = raw.starts_with("::");
                 let trimmed = raw.trim_start_matches("::");
@@ -9864,7 +9869,12 @@ pub(crate) fn resolve_declared_type(
                         if let Some(owner) = resolve_id(&owner_raw)
                             && classes.get(&owner).is_some_and(|info| info.active_record_model)
                         {
-                            return Ty::Relation { of: owner };
+                            let concrete = ClassId(Symbol::from(
+                                format!("{}{suffix}", owner.0.as_str()).as_str(),
+                            ));
+                            if !classes.contains_key(&concrete) {
+                                return Ty::Relation { of: owner };
+                            }
                         }
                     }
                 }
@@ -9879,10 +9889,16 @@ pub(crate) fn resolve_declared_type(
                     if let Some(owner) = resolve_id(&owner_raw)
                         && classes.get(&owner).is_some_and(|info| info.is_module)
                     {
-                        return Ty::Class {
-                            id: ClassId(Symbol::from("Class")),
-                            args: vec![Ty::Class { id: owner, args: vec![].into() }].into(),
-                        };
+                        let concrete = ClassId(Symbol::from(
+                            format!("{}::ClassMethods", owner.0.as_str()).as_str(),
+                        ));
+                        if !classes.contains_key(&concrete) {
+                            return Ty::Class {
+                                id: ClassId(Symbol::from("Class")),
+                                args: vec![Ty::Class { id: owner, args: vec![].into() }].into(),
+                            };
+                        }
+                        return Ty::Class { id: concrete, args: vec![].into() };
                     }
                 }
             }

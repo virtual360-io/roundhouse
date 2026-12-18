@@ -417,20 +417,17 @@ pub const GEM_CATALOG: &[GemClass] = &[
     GemClass {
         name: "RailsPulse",
         class_methods: &[
-            ("configure", GemTy::Yields("RailsPulse::Config")),
-            ("configuration", GemTy::Instance("RailsPulse::Config")),
-            ("enabled?", GemTy::Bool),
-            ("flush!", GemTy::Int),
+            ("configure", GemTy::Yields("RailsPulse::Configuration")),
+            ("configuration", GemTy::Instance("RailsPulse::Configuration")),
         ],
         instance_methods: &[],
     },
     GemClass {
-        name: "RailsPulse::Config",
+        name: "RailsPulse::Configuration",
         class_methods: &[],
         instance_methods: &[
             ("enabled", GemTy::Bool),
             ("enabled=", GemTy::Untyped),
-            ("enabled?", GemTy::Bool),
             ("mount_dashboard", GemTy::Bool),
             ("mount_dashboard=", GemTy::Untyped),
             ("track_jobs", GemTy::Bool),

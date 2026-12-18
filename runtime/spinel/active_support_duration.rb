@@ -35,6 +35,31 @@ module ActiveSupport
       value.is_a?(Duration) ? value.seconds : value
     end
 
+    def self.add(receiver, duration)
+      receiver.is_a?(Time) ? receiver + duration.value : receiver + duration
+    end
+
+    def self.sub(receiver, duration)
+      if receiver.is_a?(Time)
+        receiver - duration.value
+      elsif receiver.is_a?(Integer) || receiver.is_a?(Float)
+        receiver - duration.value
+      elsif receiver.is_a?(ActiveSupport::Duration)
+        # Keep to_i/to_f on the poly receiver for Spinel compatibility;
+        # compare `i.to_f == f` (not `f == i`) so Integers above 2**53 keep
+        # exact integer subtraction while fractional Floats still take `f`.
+        f = receiver.to_f
+        i = receiver.to_i
+        if i.to_f == f
+          new(i - duration.value)
+        else
+          new(f - duration.value)
+        end
+      else
+        raise TypeError, "cannot subtract ActiveSupport::Duration from #{receiver.class}"
+      end
+    end
+
     def self.seconds(n)
       new(n)
     end

@@ -30,6 +30,7 @@
 # `Content-Transfer-Encoding`, and RFC 2231 encoded filenames. Rack
 # reads none of the first two for a browser form either.
 require "securerandom"
+require "stringio"
 
 module ActionDispatch
   module Http
@@ -140,15 +141,17 @@ module ActionDispatch
       # Spinel's built-in `IO.copy_stream` only accepts `String`, `IO`, and
       # `StringIO`, raising `NoMethodError` on `ActionDispatch::Http::UploadedFile`.
       def self.copy_stream(src, dst)
-        if src.is_a?(ActionDispatch::Http::UploadedFile) || src.is_a?(ActionDispatch::Http::UploadedTempfile)
+        if src.is_a?(ActionDispatch::Http::UploadedFile)
           data = src.read.to_s
           if dst.is_a?(String)
             File.binwrite(dst.to_s, data)
+          elsif !dst.respond_to?(:write) && dst.respond_to?(:to_path)
+            File.binwrite(dst.to_path.to_s, data)
           else
-            dst.write(data)
+            ::IO.copy_stream(::StringIO.new(data), dst)
           end
         else
-          IO.copy_stream(src, dst)
+          ::IO.copy_stream(src, dst)
         end
       end
 

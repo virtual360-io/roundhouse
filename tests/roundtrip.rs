@@ -178,6 +178,7 @@ fn tiny_blog_round_trips() {
         relation_params: Default::default(),
         models: vec![post_model],
         library_classes: vec![],
+        cable_solid: None,
         native_library_keywords: false,
         partial_rows: false,
         native_data_super_keywords: false,

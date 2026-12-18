@@ -658,6 +658,7 @@ module ActionDispatch
 
     def set_header(name, value)
       @env[name] = value
+      value
     end
 
     def delete_header(name)

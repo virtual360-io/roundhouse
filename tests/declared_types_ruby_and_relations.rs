@@ -103,7 +103,7 @@ end
     assert_eq!(send_types_in(&app, "Probe", "strip"), vec![Some(Ty::Str)]);
     assert_eq!(
         send_types_in(&app, "Probe", "headers"),
-        vec![Some(Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }) })]
+        vec![Some(Ty::Array { elem: std::sync::Arc::new(Ty::Union { variants: vec![Ty::Untyped, Ty::Nil].into() }) })]
     );
 }
 
@@ -316,4 +316,158 @@ end
     assert_eq!(send_types_in(&app, "Factory", "upcase"), vec![Some(Ty::Str)]);
     assert_eq!(send_types_in(&app, "Probe", "custom_marker"), vec![Some(Ty::Int)]);
     assert_eq!(send_types_in(&app, "Markered", "badge"), vec![Some(Ty::Str)]);
+}
+
+#[test]
+fn nested_model_private_relation_precedence_and_csv_row_symbol_headers() {
+    let app = analyze_tree(&[
+        (
+            "app/models/billing/widget.rb",
+            "module Billing\n  class Widget < ApplicationRecord\n    self.table_name = \"billing_statuses\"\n  end\nend\n",
+        ),
+        (
+            "app/lib/widget/private_relation.rb",
+            "class Widget\n  class PrivateRelation\n    def custom_marker\n      42\n    end\n  end\nend\n",
+        ),
+        (
+            "app/lib/billing/status/private_relation.rb",
+            "module Billing\n  class Status\n    class PrivateRelation\n      def status_marker\n        99\n      end\n    end\n  end\nend\n",
+        ),
+        (
+            "app/lib/billing/reader.rb",
+            r#"module Billing
+  class Reader
+    #: (Widget::PrivateRelation) -> String?
+    def nested_code(rel)
+      rel.first&.code
+    end
+
+    #: (Status::PrivateRelation) -> Integer
+    def real_nested_marker(rel)
+      rel.status_marker
+    end
+
+    #: (CSV::Row) -> Hash[Symbol, untyped]
+    def symbol_hash(row)
+      _hs = row.headers #: Array[Symbol]
+      row.to_h
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/lib/top_reader.rb",
+            r#"class TopReader
+  #: (Widget::PrivateRelation) -> Integer
+  def top_level_marker(rel)
+    rel.custom_marker
+  end
+end
+"#,
+        ),
+    ]);
+    let errors = error_messages(&app);
+    assert!(errors.is_empty(), "unexpected errors:\n{}", errors.join("\n"));
+    assert_eq!(
+        send_types_in(&app, "Billing::Reader", "code"),
+        vec![Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() })]
+    );
+    assert_eq!(send_types_in(&app, "Billing::Reader", "status_marker"), vec![Some(Ty::Int)]);
+    assert_eq!(send_types_in(&app, "TopReader", "custom_marker"), vec![Some(Ty::Int)]);
+    let untyped_or_nil = Ty::Union { variants: vec![Ty::Untyped, Ty::Nil].into() };
+    assert_eq!(
+        send_types_in(&app, "Billing::Reader", "to_h"),
+        vec![Some(Ty::Hash {
+            key: std::sync::Arc::new(untyped_or_nil.clone()),
+            value: std::sync::Arc::new(untyped_or_nil),
+        })]
+    );
+}
+
+#[test]
+fn object_truthiness_and_nested_concern_class_methods_owner_precedence() {
+    let app = analyze_tree(&[
+        (
+            "app/models/concerns/billing/taggable.rb",
+            r#"module Billing
+  module Taggable
+    extend ActiveSupport::Concern
+
+    class_methods do
+      #: -> String
+      def billing_tag
+        "billing"
+      end
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/lib/taggable/class_methods.rb",
+            r#"module Taggable
+  class ClassMethods
+    def unrelated_top_marker
+      42
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/lib/billing/consumer.rb",
+            r#"module Billing
+  class Consumer
+    #: (Taggable::ClassMethods) -> String
+    def read_tag(klass)
+      klass.billing_tag
+    end
+
+    def object_and
+      value = false #: Object
+      value && 7
+    end
+
+    def basic_object_and
+      value = false #: BasicObject
+      value && 7
+    end
+
+    def object_or
+      value = false #: Object
+      value || 7
+    end
+  end
+end
+"#,
+        ),
+    ]);
+    let errors = error_messages(&app);
+    assert!(errors.is_empty(), "unexpected errors:\n{}", errors.join("\n"));
+    assert_eq!(send_types_in(&app, "Billing::Consumer", "billing_tag"), vec![Some(Ty::Str)]);
+
+    let consumer = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Billing::Consumer")
+        .expect("Billing::Consumer");
+    let method_ret = |name: &str| {
+        consumer
+            .methods
+            .iter()
+            .find(|m| m.name.as_str() == name)
+            .and_then(|m| m.body.ty.clone())
+    };
+    let object_ty = Ty::Class {
+        id: roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("Object")),
+        args: vec![].into(),
+    };
+    let basic_ty = Ty::Class {
+        id: roundhouse::ident::ClassId(roundhouse::ident::Symbol::from("BasicObject")),
+        args: vec![].into(),
+    };
+    assert_eq!(method_ret("object_and"), Some(Ty::Union { variants: vec![Ty::Int, object_ty.clone()].into() }));
+    assert_eq!(method_ret("basic_object_and"), Some(Ty::Union { variants: vec![Ty::Int, basic_ty].into() }));
+    assert_eq!(method_ret("object_or"), Some(Ty::Union { variants: vec![Ty::Int, object_ty].into() }));
 }

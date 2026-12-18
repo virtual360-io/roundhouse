@@ -5425,9 +5425,10 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
     let (_, values, value_ty) = enum_arrays(model, col)?;
     let text_for_nil = text.clone();
     // `validate: true`: an unknown value is kept for the enum's inclusion
-    // validation to reject (ingest refuses it on an Integer mapping).
+    // validation to reject: the String itself, or nil on an Integer mapping.
     let kept = model.enum_validated.contains(&col.name);
     let method = match (&value_ty, nullable) {
+        (Ty::Int, _) if kept => "enum_int_kept",
         (Ty::Int, false) => "enum_int",
         (Ty::Int, true) => "enum_int_or_nil",
         (_, false) if kept => "enum_str_kept",
@@ -5449,7 +5450,7 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
         args.push(texts);
     }
     args.push(attr);
-    let ret = if nullable { Ty::Union { variants: vec![value_ty, Ty::Nil].into() } } else { value_ty };
+    let ret = if nullable || (kept && value_ty == Ty::Int) { Ty::Union { variants: vec![value_ty, Ty::Nil].into() } } else { value_ty };
     let call = with_ty(
         Expr::new(
             Span::synthetic(),

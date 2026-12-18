@@ -129,33 +129,63 @@ pub fn parse_solid(text: &str) -> (Option<CableSolidConfig>, Vec<String>) {
             }
         }
     };
-    let mut duration = |key: &str, default: f64| -> f64 {
+    let mut duration = |key: &str, default: f64, require_positive: bool| -> f64 {
         match production.get(key) {
             None | Some(Value::Null) => default,
             Some(Value::String(raw)) if raw.is_empty() => default,
-            Some(Value::String(raw)) => parse_duration(raw).unwrap_or_else(|| {
-                warnings.push(format!(
-                    "config/cable.yml's production `{key}:` (`{}`) is not read as `<amount>.<unit>`; the default {default} s is used",
-                    unmark(raw, &tags)
-                ));
-                default
-            }),
+            Some(Value::String(raw)) => match parse_duration(raw) {
+                Some(v) if v.is_finite() && (if require_positive { v > 0.0 } else { v >= 0.0 }) => v,
+                Some(_) => {
+                    warnings.push(format!(
+                        "config/cable.yml's production `{key}:` (`{}`) must be a positive finite duration; the default {default} s is used",
+                        unmark(raw, &tags)
+                    ));
+                    default
+                }
+                None => {
+                    warnings.push(format!(
+                        "config/cable.yml's production `{key}:` (`{}`) is not read as `<amount>.<unit>`; the default {default} s is used",
+                        unmark(raw, &tags)
+                    ));
+                    default
+                }
+            },
             Some(other) => {
                 warnings.push(format!("config/cable.yml's production `{key}:` ({other:?}) is not a String like `0.1.seconds`; the default {default} s is used"));
                 default
             }
         }
     };
-    let polling_interval = duration("polling_interval", 0.1);
-    let message_retention = duration("message_retention", 86_400.0);
+    let polling_interval = duration("polling_interval", 0.1, true);
+    let message_retention = duration("message_retention", 86_400.0, true);
     // `options.trim_batch_size.to_i`, 100 below 2.
     let trim_batch_size = match production.get("trim_batch_size") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => ruby_str_to_i(s),
         _ => 0,
     };
     let trim_batch_size = if trim_batch_size < 2 { 100 } else { trim_batch_size };
-    let autotrim = !matches!(production.get("autotrim"), Some(Value::Bool(false)));
+    let autotrim = match production.get("autotrim") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) if erb_index(s).is_some() => {
+            let idx = erb_index(s).unwrap();
+            let tag = tags.get(idx).map(|t| t.trim()).unwrap_or("");
+            if s == &marker(idx) && matches!(tag, "true" | "false") {
+                tag == "true"
+            } else {
+                warnings.push(format!(
+                    "config/cable.yml's production `autotrim:` (`{}`) is not a literal boolean: {stays}",
+                    unmark(s, &tags)
+                ));
+                return (None, warnings);
+            }
+        }
+        Some(_) => true,
+    };
     let channel_prefix = match production.get("channel_prefix") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(p)) if erb_index(p).is_none() => p.clone(),
@@ -174,6 +204,37 @@ pub fn parse_solid(text: &str) -> (Option<CableSolidConfig>, Vec<String>) {
         channel_prefix,
     };
     (Some(config), warnings)
+}
+
+/// Ruby's `String#to_i`: leading ASCII whitespace, optional sign, and leading
+/// base-10 digits (ignoring single `_` separators between digits).
+fn ruby_str_to_i(s: &str) -> i64 {
+    let bytes = s.trim_start().as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let (neg, rest) = match bytes[0] {
+        b'+' => (false, &bytes[1..]),
+        b'-' => (true, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    let mut digits = String::new();
+    let mut prev_underscore = false;
+    for &b in rest {
+        if b.is_ascii_digit() {
+            digits.push(b as char);
+            prev_underscore = false;
+        } else if b == b'_' && !digits.is_empty() && !prev_underscore {
+            prev_underscore = true;
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return 0;
+    }
+    let signed = if neg { format!("-{digits}") } else { digits };
+    signed.parse().unwrap_or(0)
 }
 
 /// `SolidCable::Configuration#parse_duration`: `"0.1.seconds"` is the
@@ -309,8 +370,21 @@ mod tests {
         assert_eq!((config.polling_interval, config.message_retention, config.trim_batch_size), (120.0, 10_800.0, 500));
         assert!(!config.autotrim);
         assert_eq!(config.channel_prefix, "app");
-        // `trim_batch_size` below 2 is solid_cable's 100.
+        // `trim_batch_size` below 2 is solid_cable's 100; float & float-string coerce via `.to_i`.
         assert_eq!(parse_solid("production:\n  adapter: solid_cable\n  trim_batch_size: 1\n").0.unwrap().trim_batch_size, 100);
+        assert_eq!(parse_solid("production:\n  adapter: solid_cable\n  trim_batch_size: 500.0\n").0.unwrap().trim_batch_size, 500);
+        assert_eq!(parse_solid("production:\n  adapter: solid_cable\n  trim_batch_size: \"500.0\"\n").0.unwrap().trim_batch_size, 500);
+        assert_eq!(parse_solid("production:\n  adapter: solid_cable\n  trim_batch_size: 1.9\n").0.unwrap().trim_batch_size, 100);
+        // ERB literal boolean for autotrim works; unsupported ERB warns & declines.
+        let (cfg, w) = parse_solid("production:\n  adapter: solid_cable\n  autotrim: <%= false %>\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!cfg.unwrap().autotrim);
+        let (cfg, w) = parse_solid("production:\n  adapter: solid_cable\n  autotrim: <%= true %>\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(cfg.unwrap().autotrim);
+        let (cfg, w) = parse_solid("production:\n  adapter: solid_cable\n  autotrim: <%= ENV['AUTOTRIM'] %>\n");
+        assert!(cfg.is_none());
+        assert!(w[0].contains("autotrim"), "{w:?}");
     }
 
     #[test]
@@ -318,6 +392,15 @@ mod tests {
         let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: <%= ENV['POLL'] %>\n");
         assert_eq!(config.unwrap().polling_interval, 0.1);
         assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: -1.seconds\n");
+        assert_eq!(config.unwrap().polling_interval, 0.1);
+        assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  polling_interval: 0.seconds\n");
+        assert_eq!(config.unwrap().polling_interval, 0.1);
+        assert!(warnings[0].contains("polling_interval"), "{warnings:?}");
+        let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  message_retention: 0.seconds\n");
+        assert_eq!(config.unwrap().message_retention, 86_400.0);
+        assert!(warnings[0].contains("message_retention"), "{warnings:?}");
         let (config, warnings) = parse_solid("production:\n  adapter: solid_cable\n  encrypt: true\n");
         assert!(config.is_none());
         assert!(warnings[0].contains("encrypt"), "{warnings:?}");

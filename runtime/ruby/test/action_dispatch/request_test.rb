@@ -256,7 +256,6 @@ class ActionDispatchRequestTest < Minitest::Test
     assert_equal filter, req.delete_header("action_dispatch.parameter_filter")
     assert_nil req.get_header("action_dispatch.parameter_filter")
   end
-
   def test_remote_ip_resolves_x_forwarded_for_behind_trusted_proxies
     assert_equal "198.51.100.7", ActionDispatch::Request.for({
       "REMOTE_ADDR" => "172.18.0.1",

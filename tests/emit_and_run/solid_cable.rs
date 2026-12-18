@@ -44,7 +44,7 @@ got_w.close
 raise "the subscriber did not start" unless ready_r.gets == "ready\n"
 
 Broadcasts.set_transport(CableSolid::Transport.new)
-ActionCable.server.broadcast("room_1", { "body" => "<b>hi</b>" })
+ActionCable.server.broadcast(:room_1, { "body" => "<b>hi</b>" })
 Broadcasts::TRANSPORTS[0].broadcast("articles", "<turbo-stream action=\"append\"></turbo-stream>")
 
 lines = []
@@ -101,4 +101,50 @@ fn an_unnamed_cable_database_keeps_broadcasts_in_process() {
         .emit(BuildTarget::Ruby);
     let solid = std::fs::read_to_string(tree.join("runtime/solid_cable.rb")).unwrap();
     assert!(solid.contains("  def self.configured?\n    false\n  end\n"), "{solid}");
+}
+
+#[test]
+fn solid_cable_closes_db_on_setup_error_and_ignores_post_commit_trim_error() {
+    let script = r##"
+require "sqlite3"
+raise "solid_cable is not configured" unless CableSolid.enabled?
+
+# #1: If setup fails inside CableSolid.open, the opened connection is closed before re-raising.
+opened_db = nil
+orig_new = SQLite3::Database.method(:new)
+SQLite3::Database.define_singleton_method(:new) do |*args, **kwargs|
+  db = orig_new.call(*args, **kwargs)
+  opened_db = db
+  db.define_singleton_method(:execute) { |*_a| raise SQLite3::BusyException, "simulated setup failure" }
+  db
+end
+raised = nil
+begin
+  CableSolid.open
+rescue SQLite3::BusyException => e
+  raised = e
+ensure
+  SQLite3::Database.define_singleton_method(:new, orig_new)
+end
+raise "expected original setup error" unless raised && raised.message == "simulated setup failure"
+raise "opened connection leaked after setup error" unless opened_db && opened_db.closed?
+
+# #2: If trim raises after INSERT commits, publish succeeds without raising and preserves the row.
+orig_trim = CableSolid.method(:trim)
+CableSolid.define_singleton_method(:trim) { |*_a| raise SQLite3::BusyException, "simulated trim failure" }
+begin
+  CableSolid.publish("articles", '{"ok":true}')
+ensure
+  CableSolid.define_singleton_method(:trim, orig_trim)
+end
+cable = SQLite3::Database.new(CableSolid.database_file)
+rows = cable.execute("SELECT channel, payload FROM solid_cable_messages")
+raise "committed row missing after trim failure: #{rows.inspect}" unless rows.length == 1 && rows[0][0].to_s == "articles"
+cable.close
+
+puts "CLEANUP_OK"
+"##;
+    let run = emit_and_run::real_blog().run_ruby_env(script, &[("RAILS_ENV", "production"), ("BLOG_DB", "")]);
+    run.assert_passes();
+    assert!(run.stdout.contains("CLEANUP_OK"), "{}", run.stdout);
 }

@@ -55,6 +55,19 @@ raise "options_for_select did not escape untrusted string: #{lines[2]}" unless l
 raise "select_tag did not escape untrusted string: #{lines[3]}" unless lines[3] == '<select name="raw_input" id="raw_input">&lt;/select&gt;&lt;script&gt;alert(1)&lt;/script&gt;</select>'
 raise "options_for_select did not preserve raw SafeString: #{lines[4]}" unless lines[4] == '<option value="ok">OK</option>'
 raise "select_tag double-escaped options_for_select string: #{lines[5]}" unless lines[5] == '<select name="nested_str" id="nested_str">&lt;b&gt;</select>'
+
+# CRuby overlay SafeString returned by options_for_select is frozen against unescaped << mutation.
+opts = ActionView::ViewHelpers.options_for_select([["A", "a"]])
+mutated = false
+begin
+  opts << "</select><script>alert(1)</script>"
+  mutated = true
+rescue FrozenError
+end
+raise "options_for_select overlay result must be frozen against <<" if mutated
+raise "frozen overlay options must still render unescaped" unless ActionView::ViewHelpers.select_tag("x", opts) == '<select name="x" id="x"><option value="a">A</option></select>'
+raise "last multiple: false override must not append [] to name" unless ActionView::ViewHelpers.select_tag("tags", nil, { :multiple => true, "multiple" => false }) == '<select name="tags" id="tags"></select>'
+raise "two-arg last multiple: false override must not append [] to name" unless ActionView::ViewHelpers.select_tag("tags", { :multiple => true, "multiple" => false }) == '<select name="tags" id="tags"></select>'
 puts "select_tag ok"
 "#,
         );

@@ -83,6 +83,21 @@ pub(super) fn push_validate_method(
                     matches!(a, Association::HasMany { name, .. } if name == &v.attribute)
                 });
                 for rule in &v.rules {
+                    // The enum's own `validate: true` check lists the stored values, which is what the slot holds. A reader the
+                    // model writes answers the label, as Rails' enum reader does, and Rails validates through it.
+                    let labels;
+                    let rule = match (rule, model.enums.get(&v.attribute)) {
+                        (ValidationRule::Inclusion { range: None, .. }, Some(mapping))
+                            if own_reader && span.is_synthetic() && model.enum_validated.contains(&v.attribute) =>
+                        {
+                            labels = ValidationRule::Inclusion {
+                                values: mapping.iter().map(|(label, _)| Literal::Str { value: label.clone() }).collect(),
+                                range: None,
+                            };
+                            &labels
+                        }
+                        _ => rule,
+                    };
                     let mut produced = if is_assoc && matches!(rule, ValidationRule::Presence) {
                         let reader = Expr::new(
                             Span::synthetic(),

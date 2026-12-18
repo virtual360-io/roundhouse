@@ -440,6 +440,22 @@ module ActionView
       pairs.join("&")
     end
 
+    # Attribute-context escape for `button_to ..., params:` hidden inputs:
+    # `html_escape` passes `SafeString` (`raw(...)`) through unchanged on CRuby,
+    # so always escape double quotes afterwards to prevent attribute breakout.
+    def self.button_to_attr_escape(s)
+      html_escape(s).gsub("\"", "&quot;")
+    end
+
+    def self.button_to_params_opt(opts)
+      raw_params = opts.fetch(:params, nil)
+      if raw_params.is_a?(Hash)
+        button_to_params(raw_params)
+      else
+        ""
+      end
+    end
+
     # The SECOND url encoding. `URL_ESCAPES` above is `CGI.escape` —
     # FORM encoding, what `Hash#to_query` runs, where a space is `+`. A
     # `mailto:` URI is a URI COMPONENT, which Rails encodes with
@@ -1019,6 +1035,7 @@ module ActionView
       inner_opts = opts.to_h.dup
       inner_opts.delete(:method)
       inner_opts.delete(:form_class)
+      inner_opts.delete(:params)
       # Rails' `button_to` defaults the form class to `button_to` when
       # the caller doesn't pass one, and writes `class`, `method`,
       # `action` in that order (its `form_options`). Written as text, as
@@ -1039,7 +1056,8 @@ module ActionView
       # Through the one choke point, so the broadcast-render omission
       # above covers button_to forms too.
       auth_token_input = form_method == "get" ? "" : csrf_token_hidden_input_for(href.to_s, method_text)
-      %(<form class="#{html_escape(form_class_text)}" method="#{form_method}" action="#{html_escape(href)}">#{method_override_input(method_text)}<button#{button_attrs}>#{text}</button>#{auth_token_input}</form>)
+      params_inputs = button_to_params_opt(opts)
+      %(<form class="#{html_escape(form_class_text)}" method="#{form_method}" action="#{html_escape(href)}">#{method_override_input(method_text)}<button#{button_attrs}>#{text}</button>#{auth_token_input}#{params_inputs}</form>)
     end
 
     # ── Asset / meta tag helpers (stubs for now) ─────────────────────
@@ -1397,10 +1415,12 @@ module ActionView
       attrs = opts.to_h.dup
       attrs.delete(:method)
       attrs.delete(:form_class)
+      attrs.delete(:params)
       # Rails' GET form carries neither a method override nor the token.
       form_method = method == "get" ? "get" : "post"
       token = method == "get" ? "" : csrf_token_hidden_input_for(url.to_s, method)
-      "<form class=\"#{html_escape(form_class)}\" method=\"#{form_method}\" action=\"#{html_escape(url.to_s)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}</form>"
+      params_inputs = button_to_params_opt(opts)
+      "<form class=\"#{html_escape(form_class)}\" method=\"#{form_method}\" action=\"#{html_escape(url.to_s)}\">#{method_override_input(method)}<button type=\"submit\"#{render_attrs(attrs)}>#{html}</button>#{token}#{params_inputs}</form>"
     end
 
     # Rails' `ensure_valid_html5_tag_name` (`/\A[a-zA-Z][^\s\/>]*\z/`):
@@ -1590,12 +1610,15 @@ module ActionView
       entries.sort.map { |entry| entry.split("\u0000", 3).last.to_s }.join
     end
 
+    # Shared scalar rendering for strict targets (TypeScript, Go, Rust, …) that
+    # do not include the ruby-family ActiveSupport extensions; `runtime/spinel/hash_to_query.rb`
+    # reopens this on CRuby/JRuby/Spinel to dispatch `to_param`.
     def self.button_to_param_entry(name, position, value)
-      value_attr = value.nil? ? "" : %( value="#{html_escape(value.to_s)}")
+      value_attr = value.nil? ? "" : %( value="#{button_to_attr_escape(value.to_s)}")
       # A NUL in the name would split the sort prefix early; the prefix
       # drops it (the attribute keeps it, escaped). `split`/`join`, not
       # `delete`, which not every target maps.
-      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{html_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
+      "#{name.split("\u0000").join}\u0000#{position.to_s.rjust(9, "0")}\u0000<input type=\"hidden\" name=\"#{button_to_attr_escape(name)}\"#{value_attr}#{hidden_autocomplete_attr}>"
     end
 
     def self.csrf_token_hidden_input_for(action, method)

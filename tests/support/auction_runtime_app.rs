@@ -7,6 +7,7 @@
 //!   value wins, a loaded row keeps what it holds.
 //! - `enum :visibility, {...}, validate: true` (Rails 7.1): an unknown value
 //!   makes the record invalid instead of raising ArgumentError.
+//! - The same over an Integer mapping (`enum :stage, { draft: 0, listed: 1 }`).
 //! - `update_all(["credits = credits - ?", n])`, the Array form, with
 //!   positional and named (`:n` from a Hash) binds.
 //! - A model's own `update!(winner: w)` over a belongs_to, w nil or a record,
@@ -29,6 +30,8 @@ pub fn app() -> emit_and_run::Overlay {
   attribute :placed_at, :datetime, default: -> { Time.current }
   enum :visibility, { public: "public", private: "private" }, prefix: true, default: :public, validate: true
   enum :grade, { high: "H", low: "L" }, validate: true
+  enum :stage, { draft: 0, listed: 1 }, validate: true
+  enum :tier, { basic: 0, gold: 1 }, validate: true
 
   def close(user)
     update!(state: "closed", winner: user)
@@ -63,6 +66,21 @@ end
 
     check("enum stored value valid", Lot.new(grade: "high").valid? && Lot.new(grade: "high").grade == "high")
     check("enum unknown beside stored values", !Lot.new(grade: "medium").valid?)
+
+    check("integer enum known value valid", Lot.new(stage: "listed").valid? && Lot.new(stage: "listed").stage == "listed")
+    check("integer enum stored value valid", Lot.new(stage: 1).valid? && Lot.new(stage: 1).stage == "listed")
+    odd = Lot.new(stage: "bogus")
+    check("integer enum unknown label invalid", !odd.valid? && odd.errors[:stage].include?("is not included in the list"))
+    check("integer enum unknown value invalid", !Lot.new(stage: 9).valid?)
+    check("integer enum symbol valid", Lot.new(stage: :listed).valid? && Lot.new(stage: :listed).listed?)
+    check("integer enum blank invalid", !Lot.new(stage: "").valid?)
+    staged = Lot.create!(stage: :listed)
+    check("integer enum round trip", Lot.find(staged.id).stage == "listed" && Lot.find(staged.id).listed?)
+    check("integer enum update unknown refused", !staged.update(stage: "bogus") && Lot.find(staged.id).stage == "listed")
+    check("integer enum unknown predicate false", !Lot.new(stage: "bogus").listed?)
+    check("nullable integer enum known", Lot.new(tier: :gold).valid? && Lot.new(tier: 1).valid?)
+    check("nullable integer enum unknown", !Lot.new(tier: "bogus").valid? && !Lot.new(tier: "").valid?)
+    check("integer enum update known", staged.update(stage: :draft) && Lot.find(staged.id).draft?)
 
     alice = User.create!(credits: 50)
     User.where(id: alice.id).update_all(["credits = credits - ?", 20])
@@ -117,6 +135,8 @@ end
     t.string "state", default: "open", null: false
     t.string "visibility", default: "public", null: false
     t.string "grade", default: "H", null: false
+    t.integer "stage", default: 0, null: false
+    t.integer "tier", default: 0
     t.datetime "placed_at", null: false
   end
 end

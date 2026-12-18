@@ -35,6 +35,7 @@ module Main
   source = File.read(File.expand_path("../runtime/spinel/scaffold/main.rb", __dir__))
   module_eval(source[/^  def self\.dispatch\(req, res\).*?^  def self\.dispatch_app\(req, res\).*?^  end$/m])
   def self.static_asset?(_path) = false
+  def self.public_file(_verb, _path) = ""
   def self.restore_session(*) = nil
   def self.persist_session(*) = nil
 end

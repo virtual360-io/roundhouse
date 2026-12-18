@@ -50,11 +50,43 @@ module RailsPulse
     end
 
     def enabled?
-      !url.empty? && !token.empty?
+      !url.empty? && !token.empty? && valid_url?(url)
+    end
+
+    def valid_url?(value = url)
+      return false if value.empty?
+      uri = URI.parse(value)
+      scheme = uri.scheme.to_s.downcase
+      host = uri.host.to_s
+      return false if host.empty?
+      return true if scheme == "https"
+      return true if scheme == "http" && RemoteConfig.loopback_host?(host)
+      false
+    rescue StandardError
+      false
+    end
+
+    def self.loopback_host?(host)
+      h = host.to_s.strip.downcase
+      h = h[1, h.length - 2].to_s if h.start_with?("[") && h.end_with?("]")
+      return true if h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "127.0.0.1"
+      if h.start_with?("127.")
+        parts = h.split(".", -1)
+        if parts.length == 4
+          i = 0
+          while i < 4
+            p = parts[i]
+            return false if p.empty? || p.length > 3 || !p.match?(/\A[0-9]+\z/) || p.to_i > 255
+            i += 1
+          end
+          return true
+        end
+      end
+      false
     end
   end
 
-  class Config
+  class Configuration
     attr_accessor :mount_dashboard, :track_jobs, :track_exceptions, :async, :mount_path
     attr_reader :remote, :ignored_routes
 
@@ -94,7 +126,7 @@ module RailsPulse
     end
   end
 
-  CONFIG = Config.new
+  CONFIG = Configuration.new
 
   def self.configuration
     CONFIG
@@ -115,31 +147,71 @@ module RailsPulse
     HEX = "0123456789abcdef"
 
     def self.str(s)
+      raw = s.dup
+      raw.force_encoding("ASCII-8BIT")
       out = +"\""
+      out.force_encoding("UTF-8")
       i = 0
-      n = s.bytesize
+      n = raw.bytesize
       while i < n
-        b = s.getbyte(i)
+        b = raw.getbyte(i)
         if b == 0x22
           out << "\\\""
+          i += 1
         elsif b == 0x5C
           out << "\\\\"
+          i += 1
         elsif b == 0x0A
           out << "\\n"
+          i += 1
         elsif b == 0x0D
           out << "\\r"
+          i += 1
         elsif b == 0x09
           out << "\\t"
+          i += 1
         elsif b == 0x08
           out << "\\b"
+          i += 1
         elsif b == 0x0C
           out << "\\f"
+          i += 1
         elsif b < 0x20
           out << "\\u00" + HEX[b / 16] + HEX[b % 16]
+          i += 1
+        elsif b < 0x80
+          ch = raw.byteslice(i, 1)
+          ch.force_encoding("UTF-8")
+          out << ch
+          i += 1
+        elsif b >= 0xC2 && b <= 0xDF && i + 1 < n && (raw.getbyte(i + 1) & 0xC0) == 0x80
+          ch = raw.byteslice(i, 2)
+          ch.force_encoding("UTF-8")
+          out << ch
+          i += 2
+        elsif b >= 0xE0 && b <= 0xEF && i + 2 < n &&
+              (raw.getbyte(i + 2) & 0xC0) == 0x80 &&
+              ((b == 0xE0 && raw.getbyte(i + 1) >= 0xA0 && raw.getbyte(i + 1) <= 0xBF) ||
+               (b == 0xED && raw.getbyte(i + 1) >= 0x80 && raw.getbyte(i + 1) <= 0x9F) ||
+               (b != 0xE0 && b != 0xED && (raw.getbyte(i + 1) & 0xC0) == 0x80))
+          ch = raw.byteslice(i, 3)
+          ch.force_encoding("UTF-8")
+          out << ch
+          i += 3
+        elsif b >= 0xF0 && b <= 0xF4 && i + 3 < n &&
+              (raw.getbyte(i + 2) & 0xC0) == 0x80 &&
+              (raw.getbyte(i + 3) & 0xC0) == 0x80 &&
+              ((b == 0xF0 && raw.getbyte(i + 1) >= 0x90 && raw.getbyte(i + 1) <= 0xBF) ||
+               (b == 0xF4 && raw.getbyte(i + 1) >= 0x80 && raw.getbyte(i + 1) <= 0x8F) ||
+               (b >= 0xF1 && b <= 0xF3 && (raw.getbyte(i + 1) & 0xC0) == 0x80))
+          ch = raw.byteslice(i, 4)
+          ch.force_encoding("UTF-8")
+          out << ch
+          i += 4
         else
-          out << s.byteslice(i, 1)
+          out << "\uFFFD"
+          i += 1
         end
-        i += 1
       end
       out << "\""
       out
@@ -272,6 +344,389 @@ module RailsPulse
     end
   end
 
+  # Redacts literal values (quoted strings, hex/blob/dollar-quoted literals,
+  # numbers, and SQL comments) before remote export so inlined column values
+  # are never sent to central. Double-quoted tokens are preserved only when
+  # both shaped like a simple SQL identifier and placed in an unambiguous
+  # identifier position (dot-qualified, table/alias/column keyword context,
+  # INSERT column list, or LHS of a comparison/assignment), so SQLite's
+  # default double-quoted-string (DQS) fallback cannot leak values such as
+  # `WHERE email = "secret"` to central. Returns "" (serialized as
+  # `actual_sql: null`) if a literal or comment is unterminated and cannot
+  # be reliably separated.
+  module SqlRedactor
+    def self.ident_byte?(b)
+      (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 36
+    end
+
+    def self.ident_start_byte?(b)
+      (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    end
+
+    def self.ws_byte?(b)
+      b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+    end
+
+    def self.digit_byte?(b)
+      b >= 48 && b <= 57
+    end
+
+    def self.hex_byte?(b)
+      (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+    end
+
+    def self.simple_ident_bytes?(raw, start_i, end_i)
+      inner_start = start_i + 1
+      inner_len = end_i - start_i - 2
+      return false if inner_len < 1 || inner_len > 64
+      return false unless ident_start_byte?(raw.getbyte(inner_start))
+      k = inner_start + 1
+      limit = end_i - 1
+      while k < limit
+        return false unless ident_byte?(raw.getbyte(k))
+        k += 1
+      end
+      true
+    end
+
+    def self.prev_non_ws_byte(out)
+      k = out.bytesize - 1
+      k -= 1 while k >= 0 && ws_byte?(out.getbyte(k))
+      k >= 0 ? out.getbyte(k) : 0
+    end
+
+    def self.prev_word_upper(out)
+      k = out.bytesize - 1
+      k -= 1 while k >= 0 && ws_byte?(out.getbyte(k))
+      return "" if k < 0 || !ident_byte?(out.getbyte(k))
+      end_k = k + 1
+      k -= 1 while k >= 0 && ident_byte?(out.getbyte(k))
+      out.byteslice(k + 1, end_k - (k + 1)).to_s.upcase
+    end
+
+    def self.next_non_ws_byte(raw, pos, n)
+      k = pos
+      k += 1 while k < n && ws_byte?(raw.getbyte(k))
+      k < n ? raw.getbyte(k) : 0
+    end
+
+    def self.next_word_upper(raw, pos, n)
+      k = pos
+      k += 1 while k < n && ws_byte?(raw.getbyte(k))
+      return "" if k >= n || !ident_start_byte?(raw.getbyte(k))
+      start_k = k
+      k += 1 while k < n && ident_byte?(raw.getbyte(k))
+      raw.byteslice(start_k, k - start_k).to_s.upcase
+    end
+
+    def self.preserve_double_quoted_ident?(raw, start_i, end_i, n, out, in_insert_cols)
+      return false unless simple_ident_bytes?(raw, start_i, end_i)
+      pb = prev_non_ws_byte(out)
+      nb = next_non_ws_byte(raw, end_i, n)
+      # Dot-qualified (`"table"."col"`, `"schema"."table"`) is never a SQLite DQS literal.
+      return true if pb == 0x2E || nb == 0x2E
+      return true if in_insert_cols
+      pw = prev_word_upper(out)
+      if pw == "FROM" || pw == "JOIN" || pw == "INTO" || pw == "UPDATE" ||
+         pw == "TABLE" || pw == "INDEX" || pw == "VIEW" || pw == "TRIGGER" ||
+         pw == "AS" || pw == "BY" || pw == "SET" || pw == "PRAGMA" || pw == "DESCRIBE"
+        return true
+      end
+      # Value-operator or value-keyword immediately before means RHS value position: redact.
+      return false if pb == 0x3D || pb == 0x21 || pb == 0x3C || pb == 0x3E ||
+                      pb == 0x2B || pb == 0x2D || pb == 0x2A || pb == 0x2F || pb == 0x7C
+      return false if pw == "LIKE" || pw == "ILIKE" || pw == "GLOB" || pw == "MATCH" ||
+                      pw == "REGEXP" || pw == "IS" || pw == "IN" || pw == "VALUES" ||
+                      pw == "THEN" || pw == "ELSE" || pw == "DEFAULT" || pw == "BETWEEN"
+      # LHS of a comparison/assignment or ORDER BY direction (`WHERE "email" = ?`, `SET "a" = ?`).
+      return true if nb == 0x3D || nb == 0x21 || nb == 0x3C || nb == 0x3E
+      nw = next_word_upper(raw, end_i, n)
+      nw == "IS" || nw == "IN" || nw == "NOT" || nw == "LIKE" || nw == "ILIKE" ||
+        nw == "GLOB" || nw == "MATCH" || nw == "REGEXP" || nw == "BETWEEN" ||
+        nw == "ASC" || nw == "DESC"
+    end
+
+    def self.redact(sql)
+      return "" if sql.empty?
+      raw = sql.dup
+      raw.force_encoding("ASCII-8BIT")
+      out = +""
+      out.force_encoding("ASCII-8BIT")
+      i = 0
+      n = raw.bytesize
+      # Track `INSERT INTO <table_name> (<col1>, <col2>)` so double-quoted
+      # column names inside the target column list stay preserved while
+      # double-quoted values inside `VALUES (...)` are redacted.
+      after_into = 0
+      in_insert_cols = false
+      insert_cols_depth = 0
+      while i < n
+        b = raw.getbyte(i)
+        # Line comment: -- ... \n
+        if b == 0x2D && i + 1 < n && raw.getbyte(i + 1) == 0x2D
+          i += 2
+          i += 1 while i < n && raw.getbyte(i) != 0x0A
+          out << " "
+          next
+        end
+        # Block comment: /* ... */
+        if b == 0x2F && i + 1 < n && raw.getbyte(i + 1) == 0x2A
+          i += 2
+          closed = false
+          while i + 1 < n
+            if raw.getbyte(i) == 0x2A && raw.getbyte(i + 1) == 0x2F
+              i += 2
+              closed = true
+              break
+            end
+            i += 1
+          end
+          return "" unless closed
+          out << " "
+          next
+        end
+        # Prefixed literal: X'...', x'...', B'...', b'...', E'...', e'...'
+        if (b == 0x58 || b == 0x78 || b == 0x42 || b == 0x62 || b == 0x45 || b == 0x65) &&
+           i + 1 < n && raw.getbyte(i + 1) == 0x27 &&
+           (i == 0 || !ident_byte?(raw.getbyte(i - 1)))
+          backslash_escape = (b == 0x45 || b == 0x65)
+          i += 2
+          closed = false
+          while i < n
+            c = raw.getbyte(i)
+            if backslash_escape && c == 0x5C && i + 1 < n
+              i += 2
+              next
+            end
+            if c == 0x27
+              if i + 1 < n && raw.getbyte(i + 1) == 0x27
+                i += 2
+                next
+              end
+              i += 1
+              closed = true
+              break
+            end
+            i += 1
+          end
+          return "" unless closed
+          out << "?"
+          next
+        end
+        # Single-quoted string literal: '...' (with '' escape)
+        if b == 0x27
+          i += 1
+          closed = false
+          while i < n
+            if raw.getbyte(i) == 0x27
+              if i + 1 < n && raw.getbyte(i + 1) == 0x27
+                i += 2
+                next
+              end
+              i += 1
+              closed = true
+              break
+            end
+            i += 1
+          end
+          return "" unless closed
+          out << "?"
+          next
+        end
+        # PostgreSQL dollar-quoted literal: $$...$$ or $tag$...$tag$
+        if b == 0x24 && (i == 0 || !ident_byte?(raw.getbyte(i - 1)))
+          j = i + 1
+          valid_tag = false
+          if j < n && raw.getbyte(j) == 0x24
+            j += 1
+            valid_tag = true
+          elsif j < n && ((raw.getbyte(j) >= 65 && raw.getbyte(j) <= 90) || (raw.getbyte(j) >= 97 && raw.getbyte(j) <= 122) || raw.getbyte(j) == 95)
+            j += 1
+            while j < n && ((raw.getbyte(j) >= 65 && raw.getbyte(j) <= 90) || (raw.getbyte(j) >= 97 && raw.getbyte(j) <= 122) || (raw.getbyte(j) >= 48 && raw.getbyte(j) <= 57) || raw.getbyte(j) == 95)
+              j += 1
+            end
+            if j < n && raw.getbyte(j) == 0x24
+              j += 1
+              valid_tag = true
+            end
+          end
+          if valid_tag
+            tag_len = j - i
+            tag = raw.byteslice(i, tag_len)
+            k = j
+            close_pos = -1
+            while k + tag_len <= n
+              if raw.getbyte(k) == 0x24 && raw.byteslice(k, tag_len) == tag
+                close_pos = k
+                break
+              end
+              k += 1
+            end
+            return "" if close_pos < 0
+            i = close_pos + tag_len
+            out << "?"
+            next
+          end
+        end
+        # Double-quoted token: "..." — preserve only unambiguous simple
+        # SQL identifiers so SQLite's DQS fallback cannot leak string values.
+        if b == 0x22
+          start_i = i
+          i += 1
+          closed = false
+          while i < n
+            if raw.getbyte(i) == 0x22
+              if i + 1 < n && raw.getbyte(i + 1) == 0x22
+                i += 2
+                next
+              end
+              i += 1
+              closed = true
+              break
+            end
+            i += 1
+          end
+          return "" unless closed
+          if preserve_double_quoted_ident?(raw, start_i, i, n, out, in_insert_cols)
+            out << raw.byteslice(start_i, i - start_i)
+          else
+            out << "?"
+          end
+          if after_into == 1
+            after_into = next_non_ws_byte(raw, i, n) == 0x2E ? 1 : 2
+          elsif after_into == 2
+            after_into = 0
+          end
+          next
+        end
+        # Backtick-quoted identifier: `...` — preserve identifier name
+        if b == 0x60
+          start_i = i
+          i += 1
+          closed = false
+          while i < n
+            if raw.getbyte(i) == 0x60
+              if i + 1 < n && raw.getbyte(i + 1) == 0x60
+                i += 2
+                next
+              end
+              i += 1
+              closed = true
+              break
+            end
+            i += 1
+          end
+          return "" unless closed
+          out << raw.byteslice(start_i, i - start_i)
+          next
+        end
+        # Numeric literal (integer, float, scientific, 0x hex; allows SQLite `_`
+        # digit separators between digits) outside an identifier.
+        if (digit_byte?(b) || (b == 0x2E && i + 1 < n && digit_byte?(raw.getbyte(i + 1)))) &&
+           (i == 0 || !ident_byte?(raw.getbyte(i - 1)))
+          if b == 0x30 && i + 2 < n && (raw.getbyte(i + 1) == 0x78 || raw.getbyte(i + 1) == 0x58) && hex_byte?(raw.getbyte(i + 2))
+            i += 3
+            while i < n
+              cb = raw.getbyte(i)
+              if hex_byte?(cb)
+                i += 1
+              elsif cb == 0x5F && i + 1 < n && hex_byte?(raw.getbyte(i + 1))
+                i += 2
+              else
+                break
+              end
+            end
+          else
+            if digit_byte?(b)
+              i += 1
+              while i < n
+                cb = raw.getbyte(i)
+                if digit_byte?(cb)
+                  i += 1
+                elsif cb == 0x5F && i + 1 < n && digit_byte?(raw.getbyte(i + 1))
+                  i += 2
+                else
+                  break
+                end
+              end
+            end
+            if i < n && raw.getbyte(i) == 0x2E
+              i += 1
+              if i < n && digit_byte?(raw.getbyte(i))
+                i += 1
+                while i < n
+                  cb = raw.getbyte(i)
+                  if digit_byte?(cb)
+                    i += 1
+                  elsif cb == 0x5F && i + 1 < n && digit_byte?(raw.getbyte(i + 1))
+                    i += 2
+                  else
+                    break
+                  end
+                end
+              end
+            end
+            if i < n && (raw.getbyte(i) == 0x65 || raw.getbyte(i) == 0x45)
+              k = i + 1
+              k += 1 if k < n && (raw.getbyte(k) == 0x2B || raw.getbyte(k) == 0x2D)
+              if k < n && digit_byte?(raw.getbyte(k))
+                i = k + 1
+                while i < n
+                  cb = raw.getbyte(i)
+                  if digit_byte?(cb)
+                    i += 1
+                  elsif cb == 0x5F && i + 1 < n && digit_byte?(raw.getbyte(i + 1))
+                    i += 2
+                  else
+                    break
+                  end
+                end
+              end
+            end
+          end
+          out << "?"
+          next
+        end
+        if ident_start_byte?(b)
+          start_i = i
+          i += 1
+          i += 1 while i < n && ident_byte?(raw.getbyte(i))
+          word = raw.byteslice(start_i, i - start_i)
+          out << word
+          up = word.upcase
+          if up == "INTO"
+            after_into = 1
+          elsif after_into == 1
+            after_into = next_non_ws_byte(raw, i, n) == 0x2E ? 1 : 2
+          elsif after_into == 2
+            after_into = 0
+          end
+          next
+        end
+        if b == 0x28
+          if in_insert_cols
+            insert_cols_depth += 1
+          elsif after_into == 2
+            in_insert_cols = true
+            insert_cols_depth = 1
+            after_into = 0
+          end
+        elsif b == 0x29
+          if in_insert_cols
+            insert_cols_depth -= 1
+            in_insert_cols = false if insert_cols_depth <= 0
+          end
+        elsif !ws_byte?(b) && b != 0x2E && after_into == 2
+          after_into = 0
+        end
+        out << raw.byteslice(i, 1)
+        i += 1
+      end
+      out.force_encoding("UTF-8")
+      out
+    end
+  end
+
   class Operation
     attr_reader :operation_type, :label, :actual_sql, :duration, :start_time, :occurred_at, :cached
 
@@ -290,7 +745,7 @@ module RailsPulse
       out << Json.str(@operation_type)
       if @operation_type == "sql"
         out << ",\"label\":null,\"actual_sql\":"
-        out << Json.str(@actual_sql)
+        out << Json.nullable_str(@actual_sql)
         out << ",\"cache_hit\":true" if @cached
       else
         out << ",\"label\":"
@@ -345,6 +800,8 @@ module RailsPulse
 
     MAX_PENDING_BATCHES = 100
     MAX_PENDING_BYTES = 10 * 1024 * 1024
+    # Contract-v1 collector rejects inflated request bodies over 8 MiB (HTTP 413).
+    MAX_INFLATED_BATCH_BYTES = 8 * 1024 * 1024
     MAX_ATTEMPTS = 10
     MAX_SENDS_PER_CALL = 50
     BACKOFF_START = 5.0
@@ -423,15 +880,44 @@ module RailsPulse
     end
 
     class Client
+      def self.parse_retry_after(raw, now = Time.now)
+        return 0.0 if raw.nil?
+        s = raw.to_s.strip
+        return 0.0 if s.empty?
+        if s.match?(/\A[0-9]+(?:\.[0-9]+)?\z/)
+          v = s.to_f
+          return v > 0.0 ? v : 0.0
+        end
+        parsed = begin
+          Time.httpdate(s)
+        rescue StandardError
+          begin
+            Time.rfc2822(s)
+          rescue StandardError
+            nil
+          end
+        end
+        return 0.0 if parsed.nil?
+        delta = parsed.to_f - now.to_f
+        delta > 0.0 ? delta : 0.0
+      end
+
       def post(body)
         base_url = RailsPulse.configuration.remote.url
         token = RailsPulse.configuration.remote.token
         return PostResult.new(0, "", 0.0, "remote url or token missing") if base_url.empty? || token.empty?
 
         uri = URI.parse(base_url)
+        scheme = uri.scheme.to_s.downcase
         host = uri.host.to_s
         return PostResult.new(0, "", 0.0, "invalid remote url") if host.empty?
-        use_ssl = uri.scheme == "https"
+        if scheme == "https"
+          use_ssl = true
+        elsif scheme == "http" && RemoteConfig.loopback_host?(host)
+          use_ssl = false
+        else
+          return PostResult.new(0, "", 0.0, "remote url must use https (http allowed only for loopback)")
+        end
         port = uri.port.nil? ? (use_ssl ? 443 : 80) : uri.port
         prefix = uri.path.to_s
         prefix = prefix[0, prefix.length - 1].to_s while prefix.end_with?("/")
@@ -445,13 +931,17 @@ module RailsPulse
         req["User-Agent"] = Remote.user_agent
         req.body = body
 
-        http = Net::HTTP.new(host, port)
+        connect_host = host
+        if connect_host.start_with?("[") && connect_host.end_with?("]")
+          connect_host = connect_host[1, connect_host.length - 2].to_s
+        end
+
+        http = Net::HTTP.new(connect_host, port)
         http.use_ssl = use_ssl
         http.open_timeout = OPEN_TIMEOUT
         http.read_timeout = READ_TIMEOUT
         res = http.start { |h| h.request(req) }
-        ra_raw = res["retry-after"]
-        retry_after = ra_raw.nil? ? 0.0 : ra_raw.to_f
+        retry_after = Client.parse_retry_after(res["retry-after"])
         PostResult.new(res.code.to_i, res.body.to_s, retry_after, "")
       rescue StandardError => e
         PostResult.new(0, "", 0.0, e.class.to_s + ": " + e.message.to_s)
@@ -459,8 +949,9 @@ module RailsPulse
     end
 
     class Sender
-      def initialize
+      def initialize(max_inflated_bytes = MAX_INFLATED_BATCH_BYTES)
         @client = Client.new
+        @max_inflated_bytes = max_inflated_bytes
         @lock = Mutex.new
         @pid = Process.pid
         @pending = [PendingBatch.new("", "", 0)]
@@ -478,12 +969,8 @@ module RailsPulse
       def deliver(items_json)
         @lock.synchronize do
           reset_if_forked
-          unless items_json.empty?
-            batch_id = SecureRandom.uuid
-            raw = Remote.build_envelope(batch_id, items_json)
-            gz = Zlib.gzip(raw)
-            hold(PendingBatch.new(batch_id, gz, items_json.length))
-          end
+          enqueue_batches(items_json) unless items_json.empty?
+          return 0 unless RailsPulse.enabled?
           send_due
         end
       rescue StandardError => e
@@ -491,19 +978,13 @@ module RailsPulse
         0
       end
 
-      def take_dropped
+      # Returns [drops since the previous call, current total], read under one lock.
+      def take_dropped_sample
         @lock.synchronize do
           reset_if_forked
           since = @dropped_total - @dropped_at_last_take
           @dropped_at_last_take = @dropped_total
-          since
-        end
-      end
-
-      def dropped_total
-        @lock.synchronize do
-          reset_if_forked
-          @dropped_total
+          [since, @dropped_total]
         end
       end
 
@@ -525,6 +1006,50 @@ module RailsPulse
         nil
       end
 
+      def enqueue_batches(items_json)
+        empty_items = [""]
+        empty_items.pop
+        overhead = Remote.build_envelope(SecureRandom.uuid, empty_items).bytesize
+        chunk = [""]
+        chunk.pop
+        chunk_bytes = overhead
+        items_json.each do |item|
+          item_bytes = item.bytesize
+          if overhead + item_bytes > @max_inflated_bytes
+            drop(1, "item exceeds collector body limit")
+            next
+          end
+          if !chunk.empty? && chunk_bytes + 1 + item_bytes > @max_inflated_bytes
+            enqueue_chunk(chunk)
+            chunk = [""]
+            chunk.pop
+            chunk_bytes = overhead
+          end
+          chunk.push(item)
+          chunk_bytes += (chunk.length == 1 ? item_bytes : 1 + item_bytes)
+        end
+        enqueue_chunk(chunk) unless chunk.empty?
+        nil
+      end
+
+      def enqueue_chunk(chunk)
+        batch_id = SecureRandom.uuid
+        raw = Remote.build_envelope(batch_id, chunk)
+        if raw.bytesize > @max_inflated_bytes
+          if chunk.length == 1
+            drop(1, "item exceeds collector body limit")
+            return nil
+          end
+          mid = chunk.length / 2
+          enqueue_chunk(chunk[0, mid])
+          enqueue_chunk(chunk[mid, chunk.length - mid])
+          return nil
+        end
+        gz = Zlib.gzip(raw)
+        hold(PendingBatch.new(batch_id, gz, chunk.length))
+        nil
+      end
+
       def hold(batch)
         @pending.push(batch)
         @pending_bytes += batch.body.bytesize
@@ -541,6 +1066,7 @@ module RailsPulse
         accepted = 0
         sent = 0
         while sent < MAX_SENDS_PER_CALL && !@pending.empty?
+          break unless RailsPulse.enabled?
           now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           break if @retry_at > 0.0 && now < @retry_at
           pending = @pending[0]
@@ -676,7 +1202,12 @@ module RailsPulse
           end
         end
         if start_thread
-          Thread.new { run_loop }
+          begin
+            Thread.new { run_loop }
+          rescue StandardError
+            @lock.synchronize { @running = false }
+            raise
+          end
         end
         accepted
       rescue StandardError
@@ -684,16 +1215,22 @@ module RailsPulse
       end
 
       def flush!
+        return 0 unless RailsPulse.enabled?
         batch = drain_batch(QUEUE_SIZE, true)
-        @sender.deliver(batch) unless batch.empty?
+        @sender.deliver(batch)
         batch.length
       end
 
       def run_loop
         while true
           begin
+            unless RailsPulse.enabled?
+              sleep(FLUSH_INTERVAL)
+              next
+            end
             batch = drain_batch(BATCH_SIZE, false)
             if batch.empty?
+              @sender.deliver(batch)
               sleep(FLUSH_INTERVAL)
             else
               @sender.deliver(batch)
@@ -747,8 +1284,9 @@ module RailsPulse
         end
 
         if include_hb
-          sender_dropped = @sender.take_dropped
-          sender_dropped_total = @sender.dropped_total
+          sample = @sender.take_dropped_sample
+          sender_dropped = sample[0]
+          sender_dropped_total = sample[1]
           batch.push(build_heartbeat(hb_queue_depth, hb_dropped + sender_dropped, hb_dropped_total + sender_dropped_total))
         end
         batch
@@ -796,61 +1334,79 @@ module RailsPulse
       return nil if @subscribed
       LOCK.synchronize do
         return nil if @subscribed
+        subs = []
+        begin
+          subs << ActiveSupport::Notifications.monotonic_subscribe("start_processing.action_controller") do |_name, _start, _finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ctrl = payload[:controller].to_s
+              act = payload[:action].to_s
+              ctx.controller_action = PathNormalizer.controller_action(ctrl, act)
+              rp = payload[:route_pattern]
+              ctx.route_pattern = rp.to_s unless rp.nil?
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("process_action.action_controller") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              label = PathNormalizer.controller_action(payload[:controller].to_s, payload[:action].to_s)
+              unless label.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("controller", label, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("sql.active_record") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              sql = payload[:sql].to_s
+              unless sql.empty? || sql.include?("rails_pulse_")
+                redacted = SqlRedactor.redact(sql)
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("sql", "", redacted, (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), payload[:cached] == true))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("render_template.action_view") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ident = payload[:identifier].to_s
+              unless ident.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("template", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("render_partial.action_view") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ident = payload[:identifier].to_s
+              unless ident.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("partial", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+          subs << ActiveSupport::Notifications.monotonic_subscribe("render_collection.action_view") do |_name, start, finish, _id, payload|
+            ctx = Thread.current[:rails_pulse_ctx]
+            unless ctx.nil?
+              ident = payload[:identifier].to_s
+              unless ident.empty?
+                epoch = ctx.wall_offset + start
+                epoch = 0.0 if epoch < 0.0
+                ctx.add_operation(Operation.new("collection", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
+              end
+            end
+          end
+        rescue StandardError
+          subs.each { |sub| ActiveSupport::Notifications.unsubscribe(sub) }
+          raise
+        end
         @subscribed = true
-        ActiveSupport::Notifications.monotonic_subscribe("start_processing.action_controller") do |_name, _start, _finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            ctrl = payload[:controller].to_s
-            act = payload[:action].to_s
-            ctx.controller_action = PathNormalizer.controller_action(ctrl, act)
-            rp = payload[:route_pattern]
-            ctx.route_pattern = rp.to_s unless rp.nil?
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("process_action.action_controller") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            label = PathNormalizer.controller_action(payload[:controller].to_s, payload[:action].to_s)
-            unless label.empty?
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("controller", label, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
-            end
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("sql.active_record") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            sql = payload[:sql].to_s
-            unless sql.empty? || sql.include?("rails_pulse_")
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("sql", "", sql, (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), payload[:cached] == true))
-            end
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("render_template.action_view") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            ident = payload[:identifier].to_s
-            unless ident.empty?
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("template", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
-            end
-          end
-        end
-        ActiveSupport::Notifications.monotonic_subscribe("render_partial.action_view") do |_name, start, finish, _id, payload|
-          ctx = Thread.current[:rails_pulse_ctx]
-          unless ctx.nil?
-            ident = payload[:identifier].to_s
-            unless ident.empty?
-              epoch = ctx.wall_offset + start
-              epoch = 0.0 if epoch < 0.0
-              ctx.add_operation(Operation.new("partial", ident, "", (finish - start) * 1000.0, epoch, Json.iso8601_utc(epoch), false))
-            end
-          end
-        end
       end
       nil
     end
@@ -859,6 +1415,7 @@ module RailsPulse
   class RequestHook < ::RequestHooks::Hook
     def request_begin(req, _res)
       Thread.current[:rails_pulse_ctx] = nil
+      Thread.current[:roundhouse_route_pattern] = ""
       return false unless RailsPulse.enabled?
       return false if Thread.current[:rails_pulse_skip] == true
       return false if ignored?(req)
@@ -877,6 +1434,8 @@ module RailsPulse
     def request_end(req, res)
       ctx = Thread.current[:rails_pulse_ctx]
       Thread.current[:rails_pulse_ctx] = nil
+      matched_pattern = Thread.current[:roundhouse_route_pattern]
+      Thread.current[:roundhouse_route_pattern] = ""
       return nil if ctx.nil?
       return nil if res.upgrading_ws
       # Static assets served directly from static/ or public/ bypass controllers
@@ -887,10 +1446,13 @@ module RailsPulse
       duration = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - ctx.start_mono) * 1000.0
       status = res.status.to_i
       status = 200 if status <= 0
-      req_id = res.headers.fetch("X-Request-Id", "")
-      req_id = ctx.request_uuid if req_id.empty?
+      req_id = ctx.request_uuid
       size = response_size(res)
-      path = PathNormalizer.normalize(req.path, ctx.route_pattern)
+      route_pattern = ctx.route_pattern
+      if route_pattern.empty? && !matched_pattern.nil?
+        route_pattern = matched_pattern.to_s
+      end
+      path = PathNormalizer.normalize(req.path, route_pattern)
 
       item = build_request_json(req.verb, path, duration, status, ctx.controller_action, ctx.occurred_at, req_id, size, ctx.operations)
       Remote.writer.enqueue(item)

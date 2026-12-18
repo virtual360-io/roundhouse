@@ -6435,9 +6435,36 @@ fn ruby_family_runtime_files(
     // with no jars).
     // A demand-gated require (`gems::DEMAND_REQUIRES`) whose constant no
     // app body names stays out of the list.
+    fn expr_names_const(e: &crate::expr::Expr, konst: &str) -> bool {
+        if let crate::expr::ExprNode::Const { path } = &*e.node {
+            let root = match path.as_slice() {
+                [first, second, ..] if first.as_str().is_empty() => Some(second.as_str()),
+                [first, ..] => Some(first.as_str()),
+                [] => None,
+            };
+            if root == Some(konst) {
+                return true;
+            }
+        }
+        let mut hit = false;
+        e.node.for_each_child(&mut |child| {
+            if !hit && expr_names_const(child, konst) {
+                hit = true;
+            }
+        });
+        hit
+    }
     let undemanded: Vec<&str> = DEMAND_REQUIRES
         .iter()
-        .filter(|(_, konst)| !files.iter().any(|(p, c)| p.starts_with("app/") && p.ends_with(".rb") && names_constant(c, konst)))
+        .filter(|(_, konst)| {
+            let in_files = files.iter().any(|(p, c)| {
+                (p.starts_with("app/") || p == "config/initializers.rb")
+                    && p.ends_with(".rb")
+                    && names_constant(c, konst)
+            });
+            let in_boot = app.boot_program.iter().any(|stmt| expr_names_const(stmt, konst));
+            !in_files && !in_boot
+        })
         .map(|(require, _)| *require)
         .collect();
     let gem_facades = match flavor {
@@ -7518,11 +7545,17 @@ fn apply_postgresql_tree(files: &mut Vec<(String, String)>, app: &App, target: R
     }
 
     // The gem, and a fresh lock: the committed one is SQLite's.
+    // Keep `sqlite3` alongside `pg` when CRuby uses Solid Cable over a separate SQLite database.
     let gemfile = files.iter_mut().find(|(p, _)| p == "Gemfile").ok_or("PostgreSQL tree: Gemfile not found")?;
     if !gemfile.1.contains("gem \"sqlite3\"") {
         return Err("PostgreSQL tree: expected `gem \"sqlite3\"` in the scaffold Gemfile".to_string());
     }
-    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", "gem \"pg\"");
+    let pg_gems = if app.cable_solid.is_some() && matches!(target, RequireTarget::RubyFamily) {
+        "gem \"pg\"\ngem \"sqlite3\""
+    } else {
+        "gem \"pg\""
+    };
+    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", pg_gems);
 
     const SERVER_POSTGRESQL: &str = "    # PostgreSQL: the server DATABASE_URL names, else libpq's PG*\n    # variables (apply_postgresql_tree).\n    path = ENV.fetch(\"DATABASE_URL\", \"\")\n";
     // `SqliteAdapter.configure` creates a SQLite file's directory first, as Rails' SQLite3Adapter does; for a URL it

@@ -31,6 +31,9 @@ raise "key #{t.priority_label(2).inspect}" unless t.priority_label(2) == "low"
 raise "scope #{Ticket.medium.count}" unless Ticket.medium.count == 1
 t.high!
 raise "bang #{t.priority.inspect}" unless Ticket.find(t.id).priority == "high"
+raise "unknown label" if Ticket.new(priority: "bogus").valid?
+raise "unknown value" if Ticket.new(priority: 9).valid?
+raise "known value" unless Ticket.new(priority: 1).valid?
 puts "enum kept"
 "#,
         )

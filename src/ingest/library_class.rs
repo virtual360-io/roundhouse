@@ -610,7 +610,9 @@ pub(super) fn ingest_marker_concerns(source: &[u8], file: &str) -> IngestResult<
         if !is_marker_concern_module(&scope, &module) {
             continue;
         }
-        out.push(library_class_from_module_node_with_scope(&module, &scope, file)?);
+        let mut lc = library_class_from_module_node_with_scope(&module, &scope, file)?;
+        lc.parent_span = super::util::node_span(&module.constant_path(), file);
+        out.push(lc);
     }
     Ok(out)
 }
@@ -3287,7 +3289,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         name: owner,
         is_module: true,
         parent: None,
-        parent_span: super::util::node_span(&module.constant_path(), file),
+        parent_span: Span::synthetic(),
         includes,
         include_spans, include_statements,
         methods,

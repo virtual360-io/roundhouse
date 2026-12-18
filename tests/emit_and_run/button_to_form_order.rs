@@ -86,6 +86,7 @@ const COMPUTED_VIEW: &str = r##"<% a = "x" %><%= button_to("Go" + a, "/b?n=" + a
 <% lt = "<" %><%= button_to(h(lt) + "&", "/e?x=" + lt.length.to_s, form_class: "f") %>
 <%= button_to("Go" + a, articles_path + "?n=1") %>
 <%= button_to("Go" + a, "/c" + a, form_class: truncate("<&bcdef", length: 5)) %>
+<%= button_to(h(truncate("<&bcdef", length: 5)), "/h" + a) %>
 <%= button_to("Go" + a, "/t" + a, title: truncate("a&<bcdef", length: 6), name: h("<&"), data: { x: truncate("<&bcdef", length: 5) }) %>
 "##;
 
@@ -96,6 +97,7 @@ const COMPUTED_WRITES: &[&str] = &[
     r#"<form class="f" method="post" action="/e?x=1"><button type="submit">&lt;&amp;</button></form>"#,
     r#"<form class="button_to" method="post" action="/articles?n=1"><button type="submit">Gox</button></form>"#,
     r#"<form class="&lt;&amp;..." method="post" action="/cx"><button type="submit">Gox</button></form>"#,
+    r#"<form class="button_to" method="post" action="/hx"><button type="submit">&lt;&amp;...</button></form>"#,
     // The button's own attributes by their parts: Rails writes them before `type` (S15 is that order).
     r#"title="a&amp;&lt;...""#,
     r#"name="&lt;&amp;""#,

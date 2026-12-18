@@ -203,6 +203,12 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
     let sti_names = super::sti_is_a::subclass_type_names(app);
     let contracts = super::controller_class_render::call_contracts(app);
     let none = HashSet::default();
+    let ruby_family = matches!(
+        target,
+        crate::build_target::BuildTarget::Ruby
+            | crate::build_target::BuildTarget::Spinel
+            | crate::build_target::BuildTarget::Jruby
+    );
 
     for model in &mut app.models {
         for item in &mut model.body {
@@ -262,12 +268,18 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
             super::attribute_aliases::rewrite_node(e, &models, false);
             super::sti_is_a::rewrite_node(e, &sti_names);
             super::controller_class_render::rewrite_node(e, &contracts, &none);
+            if ruby_family {
+                super::uploaded_copy_stream::rewrite_node(e);
+            }
         });
     });
     for view in &mut app.views {
         walk_postorder(&mut view.body, &mut |e| {
             super::attribute_aliases::rewrite_node(e, &models, false);
             super::sti_is_a::rewrite_node(e, &sti_names);
+            if ruby_family {
+                super::uploaded_copy_stream::rewrite_node(e);
+            }
         });
     }
     for tm in &mut app.test_modules {
@@ -279,6 +291,9 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                 super::job_test_only::rewrite_node(e);
                 super::test_cookie_jar::rewrite_node(e);
                 super::controller_class_render::rewrite_node(e, &contracts, &locals);
+                if ruby_family {
+                    super::uploaded_copy_stream::rewrite_node(e);
+                }
             });
         }
         for t in &mut tm.tests {
@@ -288,6 +303,9 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                 super::job_test_only::rewrite_node(e);
                 super::test_cookie_jar::rewrite_node(e);
                 super::controller_class_render::rewrite_node(e, &contracts, &locals);
+                if ruby_family {
+                    super::uploaded_copy_stream::rewrite_node(e);
+                }
             });
         }
         for h in &mut tm.helpers {
@@ -297,6 +315,9 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
                 super::job_test_only::rewrite_node(e);
                 super::test_cookie_jar::rewrite_node(e);
                 super::controller_class_render::rewrite_node(e, &contracts, &locals);
+                if ruby_family {
+                    super::uploaded_copy_stream::rewrite_node(e);
+                }
             });
         }
     }
