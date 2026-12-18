@@ -6532,10 +6532,10 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
-    // rails_pulse is a Rails Engine gem (its entry file requires ActiveSupport::Concern
-    // and Railties, which the standalone Ruby/JRuby tree does not load). Ship
-    // Roundhouse's pure-Ruby `runtime/gems/rails_pulse` package instead.
-    apply_ruby_rails_pulse_package(&mut files, app)?;
+    // rails_pulse (Rails Engine) and paper_trail (deep ActiveRecord monkeypatch)
+    // ship Roundhouse's pure-Ruby `runtime/gems/*` packages on Ruby/JRuby trees.
+    apply_ruby_gem_package(&mut files, app, "rails_pulse")?;
+    apply_ruby_gem_package(&mut files, app, "paper_trail")?;
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.
@@ -10550,6 +10550,7 @@ pub const RUBY_FAMILY_RUNTIME_CONSTANTS: &[&str] = &[
     "Arel::Nodes::Ascending",
     "Arel::Nodes::Descending",
     "Arel::Nodes::Predicate",
+    "Arel::Nodes::Grouping",
     "ActiveModel::UnknownAttributeError",
     // `runtime/ruby/active_record/connection_not_established.rb`,
     // `encryption_errors.rb` and `stale_object_error.rb`. A rescue of
@@ -10629,6 +10630,7 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
                 | "Arel::Nodes::Predicate"
+                | "Arel::Nodes::Grouping"
         ) {
             return Some("ruby_family_runtime_constant");
         }
@@ -11946,13 +11948,13 @@ fn apply_gem_packages(files: &mut Vec<(String, String)>, app: &App) -> Result<()
     Ok(())
 }
 
-/// Ship Roundhouse's pure-Ruby `rails_pulse` remote-mode package on Ruby/JRuby
-/// trees when the app loads `rails_pulse`: the upstream gem is a Rails Engine
-/// requiring `ActiveSupport::Concern` and `Rails::Engine` at require time.
-fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+/// Ship one of Roundhouse's pure-Ruby `runtime/gems/<pkg>` packages on Ruby/JRuby
+/// trees when the app locks `gem_name` (used for gems like `rails_pulse` and
+/// `paper_trail` whose upstream entry points depend on Rails Engine / AR internals).
+fn apply_ruby_gem_package(files: &mut Vec<(String, String)>, app: &App, gem_name: &str) -> Result<(), String> {
     const ANCHOR: &str = "require_relative \"runtime/gem_facades\"\n";
     let Some(lock) = app.gem_lock.as_ref() else { return Ok(()) };
-    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == "rails_pulse") else {
+    let Some(package) = crate::gems::GEM_PACKAGES.iter().find(|p| p.gem == gem_name) else {
         return Ok(());
     };
     if !package_loads(lock, package) {
@@ -11978,10 +11980,10 @@ fn apply_ruby_rails_pulse_package(files: &mut Vec<(String, String)>, app: &App) 
         .iter_mut()
         .rev()
         .find(|(p, _)| p == "boot.rb")
-        .ok_or("apply_ruby_rails_pulse_package: no boot.rb")?;
+        .ok_or_else(|| format!("apply_ruby_gem_package({gem_name}): no boot.rb"))?;
     let at = boot
         .find(ANCHOR)
-        .ok_or("apply_ruby_rails_pulse_package: boot.rb lost its runtime/gem_facades require")?
+        .ok_or_else(|| format!("apply_ruby_gem_package({gem_name}): boot.rb lost its runtime/gem_facades require"))?
         + ANCHOR.len();
     boot.insert_str(at, &boot_lines);
     Ok(())
