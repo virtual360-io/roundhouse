@@ -512,6 +512,7 @@ mod tests {
             mixin_sends: Default::default(),
             select_aliases: Default::default(),
             refused_class_macros: Vec::new(),
+            declined_encrypts: Vec::new(),
         }
     }
 

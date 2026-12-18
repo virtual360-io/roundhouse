@@ -6248,7 +6248,7 @@ fn is_html_safe_call(e: &Expr, index: &HashMap<Symbol, ClassId>) -> bool {
 fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "mail_to" | "image_tag" | "content_tag"
+            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"
                 | "javascript_include_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
                 // The rest of FormTagHelper — the BUILDER-LESS field
                 // tags, which return an element exactly the way

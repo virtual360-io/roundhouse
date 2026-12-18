@@ -808,8 +808,8 @@ fn untyped_subexpressions_baseline() {
     // `Db.thread_aborting?` (+1), and destroy and touch each read `Db._txn_depth > 0` into `owned` and test it
     // twice (+11), `Db` results that read as untyped on this RBS-less probe, as the others do (all in
     // active_record/connection.rb); the RBS-paired gate stays fully typed.
-    // MEASURED 1656 on v360-once-all-prs merged with origin/main (17704129a).
-    const CEILING: usize = 1656;
+    // MEASURED 1655 on v360-once-all-prs merged with origin/main (a3ebb7677).
+    const CEILING: usize = 1655;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

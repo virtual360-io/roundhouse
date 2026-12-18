@@ -2324,6 +2324,11 @@ module ActiveRecord
       all.sum(expr)
     end
 
+    # `Model.sum(:col)` on an integer column (the lowering picks it).
+    def self.sum_integer(expr)
+      all.sum_integer(expr)
+    end
+
     def self.touch_all(name = nil)
       all.touch_all(name)
     end

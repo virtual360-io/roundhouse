@@ -2,7 +2,9 @@
 //! class body that reaches into a model (`module Hooks … end` then
 //! `Article.prepend(Hooks)`, and `Article.after_create { … }`), threads on
 //! their own connections, a thread killed inside a transaction, and a
-//! `sql.active_record` subscriber that keeps its own thread's statements.
+//! `sql.active_record` subscriber that keeps its own thread's statements,
+//! and the SQL text Rails writes for an INSERT, a hash `where` with a hash
+//! `order`, and an integer `sum`.
 //! The test passes unchanged in the generated blog on Rails 8.1.
 
 use super::emit_and_run;
@@ -14,7 +16,7 @@ fn concurrency() -> emit_and_run::Overlay {
         .edit(
             "app/models/article.rb",
             "  validates :body, presence: true, length: { minimum: 10 }\n",
-            "  validates :body, presence: true, length: { minimum: 10 }\n  validate :title_not_reserved\n\n  def badge\n    Badges.label\n  end\n\n  private\n    def title_not_reserved\n      errors.add(:title, \"is reserved\") if title == \"Reserved\"\n    end\n",
+            "  validates :body, presence: true, length: { minimum: 10 }\n  validate :title_not_reserved\n\n  def badge\n    Badges.label\n  end\n\n  def comment_key_total\n    Comment.where(article_id: id).sum(:article_id)\n  end\n\n  private\n    def title_not_reserved\n      errors.add(:title, \"is reserved\") if title == \"Reserved\"\n    end\n",
         )
         // Six threads below each hold a connection at once; the generated
         // file's pool is `RAILS_MAX_THREADS` (5).
@@ -151,6 +153,24 @@ class ArticleConcurrencyTest < ActiveSupport::TestCase
     assert_equal 1, theirs.count { |sql| sql.start_with?("INSERT") }
     assert_includes mine, "BEGIN immediate TRANSACTION"
     assert_includes mine, "COMMIT TRANSACTION"
+  end
+
+  test "statements are written as Rails writes them" do
+    article = Article.create!(title: "Sql", body: body)
+    Comment.create!(article: article, commenter: "c", body: "b")
+    statements = []
+    callback = ->(*args) { statements << args.last[:sql] }
+    ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+      Article.create!(title: "Text", body: body)
+      Comment.where(article_id: article.id).order(id: :desc).to_a
+      total = article.comment_key_total
+      assert_equal article.id, total
+      assert_kind_of Integer, total
+    end
+
+    assert statements.any? { |sql| sql.start_with?('INSERT INTO "articles" ("title", "body"') }, statements.inspect
+    assert statements.any? { |sql| sql.include?('FROM "comments" WHERE "comments"."article_id" = ? ORDER BY "comments"."id" DESC') }, statements.inspect
+    assert statements.any? { |sql| sql.start_with?('SELECT SUM("comments"."article_id")') }, statements.inspect
   end
 
   test "threads can hold as many connections as database.yml allows" do

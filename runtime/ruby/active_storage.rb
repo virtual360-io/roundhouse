@@ -1405,7 +1405,10 @@ module ActiveStorage
     end
 
     # The attachment row and its blob, in one join. `attachment_id` 0
-    # means nothing is attached.
+    # means nothing is attached. The record id is marked, so `Db.prepare`
+    # binds it as Rails does and records share one statement. PostgreSQL
+    # still writes the id in, and so does every adapter for an id past 18
+    # digits (`Relation.bind_kind`). The reads below mark it too.
     def load_row
       return nil if @row_loaded
       @row_loaded = true
@@ -1413,7 +1416,7 @@ module ActiveStorage
             " FROM active_storage_attachments a " +
             "JOIN active_storage_blobs b ON b.id = a.blob_id WHERE a.record_type = " +
             ActiveRecord.adapter.escape_value(@record_type) +
-            " AND a.record_id = " + ActiveRecord.adapter.escape_value(@record_id) +
+            " AND a.record_id = " + ActiveRecord::Relation.marked_literal(@record_id) +
             " AND a.name = " + ActiveRecord.adapter.escape_value(@name) + " LIMIT 1"
       rows = ActiveRecord.adapter.select_rows(sql)
       if rows.length > 0
@@ -1663,7 +1666,7 @@ module ActiveStorage
             " FROM active_storage_attachments a " +
             "JOIN active_storage_blobs b ON b.id = a.blob_id WHERE a.record_type = " +
             ActiveRecord.adapter.escape_value(@record_type) +
-            " AND a.record_id = " + ActiveRecord.adapter.escape_value(@record_id) +
+            " AND a.record_id = " + ActiveRecord::Relation.marked_literal(@record_id) +
             " AND a.name = " + ActiveRecord.adapter.escape_value(@name)
       blobs = []
       ActiveRecord.adapter.select_rows(sql).each do |row|
@@ -1763,7 +1766,7 @@ module ActiveStorage
             " FROM active_storage_attachments a " +
             "JOIN active_storage_blobs b ON b.id = a.blob_id WHERE a.record_type = " +
             ActiveRecord.adapter.escape_value(@record_type) +
-            " AND a.record_id = " + ActiveRecord.adapter.escape_value(@record_id) +
+            " AND a.record_id = " + ActiveRecord::Relation.marked_literal(@record_id) +
             " AND a.name = " + ActiveRecord.adapter.escape_value(@name)
       out = []
       ActiveRecord.adapter.select_rows(sql + " ORDER BY a.id").each do |row|

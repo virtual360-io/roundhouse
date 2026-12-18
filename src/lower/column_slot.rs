@@ -112,7 +112,11 @@ impl<'a> ColumnSlot<'a> {
     /// accessors, so a `json`/`jsonb` type there is not this codec.
     pub fn classify(col: &'a Column, model: &Model) -> Self {
         let coded = super::serialize::coded_serialize_decls(model).into_iter().find(|d| d.column == col.name);
-        let encrypted = super::encrypts::encrypts_decls(model).into_iter().find(|d| d.column == col.name);
+        let encrypted = if super::encrypts::is_encryptable_column(col) {
+            super::encrypts::encrypts_decls(model).into_iter().find(|d| d.column == col.name)
+        } else {
+            None
+        };
         let codec = if coded.is_some() {
             Some(Codec::Json)
         } else {
@@ -142,16 +146,16 @@ impl<'a> ColumnSlot<'a> {
         matches!(self.codec, Some(Codec::Json))
     }
 
-    pub fn is_encrypted(&self) -> bool {
-        matches!(self.codec, Some(Codec::Encrypted(_)))
-    }
-
     pub fn is_store(&self) -> bool {
         self.store
     }
 
     pub fn is_serialized(&self) -> bool {
         self.serialized
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self.codec, Some(Codec::Encrypted(_)))
     }
 
     pub fn storage_name(&self) -> Symbol {
@@ -480,6 +484,32 @@ pub(crate) fn encrypt_column_call(
             lit_int(opts.compression_threshold),
         ],
         ty,
+    )
+}
+
+/// `ActiveRecord::Encryption.encrypt_query_values(value, downcase, compress, compression_threshold, support_unencrypted)`
+pub(crate) fn encrypt_query_values_call(
+    span: Span,
+    value: Expr,
+    opts: super::encrypts::EncryptedOpts,
+) -> Expr {
+    let lit_bool = |b| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Bool { value: b } }), Ty::Bool);
+    let lit_int = |n| with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Int { value: n } }), Ty::Int);
+    let support_unencrypted = match opts.support_unencrypted_data {
+        Some(b) => lit_bool(b),
+        None => with_ty(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }), Ty::Nil),
+    };
+    ar_encryption(
+        span,
+        "encrypt_query_values",
+        vec![
+            value,
+            lit_bool(opts.downcase),
+            lit_bool(opts.compress),
+            lit_int(opts.compression_threshold),
+            support_unencrypted,
+        ],
+        Ty::Array { elem: Ty::Str.into() },
     )
 }
 
