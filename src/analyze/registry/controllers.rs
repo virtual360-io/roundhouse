@@ -343,6 +343,7 @@ pub(in crate::analyze) fn register(
         Symbol::from("turbo_frame_request_id"),
         Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() },
     );
+    app_ctrl.class_methods.insert(Symbol::from("default_render"), Ty::Nil);
     // Route URL helpers (controller side — `redirect_to articles_url`).
     for name in route_helper_names {
         app_ctrl

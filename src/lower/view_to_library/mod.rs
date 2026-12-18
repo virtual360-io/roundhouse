@@ -5328,9 +5328,16 @@ fn view_ivar_locals(view: &View, closure: &[Symbol], apart: &[String]) -> IvarLo
     let mut names: Vec<&str> = closure.iter().map(|s| s.as_str()).collect();
     collect(&view.body, &mut names);
     let mut locals = ivar_local_names(names);
+    let mut apart_owned: Vec<String> = apart.to_vec();
+    // An ivar `@tag` must not become a local named `tag` in a template that
+    // invokes Rails' `tag` TagBuilder (`tag.meta(...)`, `tag.table(...)`,
+    // `tag("div")`), or the local variable shadows the `tag` helper.
+    if view_uses_tag_builder(&view.body) && !apart_owned.iter().any(|n| n == "tag") {
+        apart_owned.push("tag".to_string());
+    }
     let mut taken: crate::det::HashSet<String> =
-        locals.values().cloned().chain(apart.iter().map(|n| crate::naming::safe_local(n))).collect();
-    for name in apart {
+        locals.values().cloned().chain(apart_owned.iter().map(|n| crate::naming::safe_local(n))).collect();
+    for name in &apart_owned {
         let name = crate::naming::safe_local(name);
         if let Some(local) = locals.values_mut().find(|l| **l == name) {
             local.push('_');
@@ -5341,6 +5348,37 @@ fn view_ivar_locals(view: &View, closure: &[Symbol], apart: &[String]) -> IvarLo
         }
     }
     locals
+}
+
+fn view_uses_tag_builder(expr: &Expr) -> bool {
+    let mut found = false;
+    fn walk(e: &Expr, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*e.node {
+            ExprNode::Send { recv: Some(r), .. }
+                if matches!(
+                    &*r.node,
+                    ExprNode::Send { recv: None, method, args, block: None, .. }
+                        if method.as_str() == "tag" && args.is_empty()
+                ) =>
+            {
+                *found = true;
+                return;
+            }
+            ExprNode::Send { recv: None, method, args, .. }
+                if method.as_str() == "tag" && !args.is_empty() =>
+            {
+                *found = true;
+                return;
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, found));
+    }
+    walk(expr, &mut found);
+    found
 }
 
 /// The locals of `view` that their same-named ivars must not read as
@@ -5574,49 +5612,140 @@ fn rewrite_lvalue(lv: &LValue, locals: &IvarLocals) -> LValue {
 pub(crate) fn rewrite_local_assigns_to_locals(expr: &mut Expr, keywords: &[&str]) {
     expr.node
         .for_each_child_mut(&mut |c| rewrite_local_assigns_to_locals(c, keywords));
+    let param_var = |name: &str, span: Span| {
+        let local = if keywords.contains(&name) {
+            name.to_string()
+        } else {
+            crate::naming::safe_local(name)
+        };
+        Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from(local) })
+    };
+    if let Some(read) = classify_local_assigns_read(expr) {
+        let span = expr.span;
+        match read {
+            LocalAssignsRead::Index(name) => {
+                *expr = param_var(&name, span);
+                return;
+            }
+            LocalAssignsRead::Key(name) => {
+                let var = param_var(&name, span);
+                let is_nil = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(var),
+                        method: Symbol::from("nil?"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                *expr = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(is_nil),
+                        method: Symbol::from("!"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                return;
+            }
+            LocalAssignsRead::Fetch(name, default) => {
+                let var = param_var(&name, span);
+                let is_nil = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(var.clone()),
+                        method: Symbol::from("nil?"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                *expr = Expr::new(
+                    span,
+                    ExprNode::If {
+                        cond: is_nil,
+                        then_branch: default,
+                        else_branch: var,
+                    },
+                );
+                return;
+            }
+        }
+    }
     let reserved_read = match &*expr.node {
         ExprNode::Var { name, .. } if crate::naming::is_reserved_local(name.as_str()) => {
             Some(name.as_str().to_string())
         }
         _ => None,
     };
-    if let Some(name) = local_assigns_key(expr).or(reserved_read) {
-        let name = if keywords.contains(&name.as_str()) {
-            name
-        } else {
-            crate::naming::safe_local(&name)
-        };
-        *expr = Expr::new(expr.span, ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+    if let Some(name) = reserved_read {
+        *expr = param_var(&name, expr.span);
     }
 }
 
-/// The local a `local_assigns[:name]` / `local_assigns["name"]` read
-/// names. `None` for a computed key — there is no static parameter to
-/// resolve that to.
-pub(crate) fn local_assigns_key(expr: &Expr) -> Option<String> {
-    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
-    else {
-        return None;
-    };
-    if method.as_str() != "[]" || args.len() != 1 {
-        return None;
-    }
-    // Prism parses the bare name as an implicit-self Send in a template
-    // body; a `Var` shows up once scope analysis has bound it.
-    let is_local_assigns = match &*recv.node {
+enum LocalAssignsRead {
+    Index(String),
+    Key(String),
+    Fetch(String, Expr),
+}
+
+fn is_local_assigns_recv(recv: &Expr) -> bool {
+    match &*recv.node {
         ExprNode::Send { recv: None, method, args, block: None, .. } => {
             method.as_str() == "local_assigns" && args.is_empty()
         }
         ExprNode::Var { name, .. } => name.as_str() == "local_assigns",
         _ => false,
-    };
-    if !is_local_assigns {
-        return None;
     }
-    match &*args[0].node {
+}
+
+fn literal_local_key(arg: &Expr) -> Option<String> {
+    match &*arg.node {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
         _ => None,
+    }
+}
+
+fn classify_local_assigns_read(expr: &Expr) -> Option<LocalAssignsRead> {
+    let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
+        return None;
+    };
+    if !is_local_assigns_recv(recv) {
+        return None;
+    }
+    match (method.as_str(), args.as_slice(), block) {
+        ("[]", [key], None) => Some(LocalAssignsRead::Index(literal_local_key(key)?)),
+        ("key?" | "has_key?" | "include?", [key], None) => {
+            Some(LocalAssignsRead::Key(literal_local_key(key)?))
+        }
+        ("fetch", [key, default], None) => {
+            Some(LocalAssignsRead::Fetch(literal_local_key(key)?, default.clone()))
+        }
+        ("fetch", [key], Some(blk)) => {
+            let ExprNode::Lambda { params, extra_params, rest_param: None, block_param: None, body, .. } = &*blk.node else {
+                return None;
+            };
+            if !params.is_empty() || !extra_params.is_empty() {
+                return None;
+            }
+            Some(LocalAssignsRead::Fetch(literal_local_key(key)?, body.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The local a `local_assigns[:name]` / `local_assigns.fetch(:name, ...)` /
+/// `local_assigns.key?(:name)` read names. `None` for a computed key — there
+/// is no static parameter to resolve that to.
+pub(crate) fn local_assigns_key(expr: &Expr) -> Option<String> {
+    match classify_local_assigns_read(expr)? {
+        LocalAssignsRead::Index(name)
+        | LocalAssignsRead::Key(name)
+        | LocalAssignsRead::Fetch(name, _) => Some(name),
     }
 }
 

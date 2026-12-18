@@ -6781,11 +6781,13 @@ fn rewrite_helper_calls(
             // (Rails mixes the helpers beneath a template's locals):
             // `inbox/_steps`' `request:` is a decision, not the request.
             // Not `flash`, which a layout takes as the controller's own.
+            let needs_shadow_guard = matches!(m, "controller" | "controller_path" | "controller_name" | "action_name");
             if (m == "request" || m == "controller" || m == "cookies" || m == "session"
-                || m == "flash" || m == "params")
+                || m == "flash" || m == "params"
+                || m == "controller_path" || m == "controller_name" || m == "action_name")
                 && args.is_empty()
                 && (m == "flash" || !own_params.contains(method))
-                && (m != "controller" || !own_methods.contains(method))
+                && (!needs_shadow_guard || !own_methods.contains(method))
             {
                 let span = expr.span;
                 let current = Expr::new(

@@ -1580,13 +1580,16 @@ fn build_methods(
             ).0
         });
         // Template lowering can introduce a read of self.action_name.
+        let default_render_sym = Symbol::from("default_render");
+        let calls_default_render = !controller.actions().any(|a| a.name == default_render_sym)
+            && controller.actions().any(|a| body_calls_method(&a.body, &default_render_sym));
         let reads = reads_action_name(
             controller,
             all_controllers,
             &dispatcher_bodies(&preamble, &wraps, &rescues),
             view_ivars,
             partials,
-        );
+        ) || calls_default_render;
         dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
             &preamble,
@@ -1633,6 +1636,28 @@ fn build_methods(
             text_format_actions, view_ivars,
             partials, format_breadth, &shadows, route_id_segments, inferred_params,
             &no_deferred, &mut crate::det::HashMap::default(), responders_with_behavior,
+        ));
+    }
+    let default_render_sym = Symbol::from("default_render");
+    if !publics_inlined.is_empty()
+        && !controller.actions().any(|a| a.name == default_render_sym)
+        && controller.actions().any(|a| body_calls_method(&a.body, &default_render_sym))
+    {
+        methods.push(synthesize_default_render_method(
+            &publics_inlined,
+            controller,
+            all_controllers,
+            &privs,
+            &params_privs,
+            params_specs,
+            assocs,
+            json_actions,
+            text_format_actions,
+            view_ivars,
+            partials,
+            format_breadth,
+            &shadows,
+            route_id_segments,
         ));
     }
 
@@ -4003,6 +4028,119 @@ fn action_to_method(
     }
 }
 
+/// Synthesize Rails' `ActionController::ImplicitRender#default_render` on a
+/// controller whose bodies call `default_render` directly (e.g.
+/// `RequestTiming.span(:render) { default_render }`). Dispatches on
+/// `action_name` to each public action's lowered implicit render tail.
+#[allow(clippy::too_many_arguments)]
+fn synthesize_default_render_method(
+    publics: &[Action],
+    controller: &Controller,
+    all_controllers: &[Controller],
+    privs: &[Action],
+    params_privs: &[Action],
+    params_specs: &ParamsSpecs,
+    assocs: &crate::lower::scope_chain::AssocRegistry,
+    json_actions: &crate::det::HashSet<Symbol>,
+    text_format_actions: &TextFormatActions,
+    view_ivars: &ViewIvarMap,
+    partials: &PartialMap,
+    format_breadth: FormatBreadth,
+    shadows: &crate::det::HashSet<Symbol>,
+    route_id_segments: &crate::det::HashMap<String, Vec<bool>>,
+) -> MethodDef {
+    let inheritor_modules = inheritor_view_modules(controller, all_controllers);
+    let ancestor_modules = ancestor_view_modules(controller, all_controllers);
+    let overridden_below = descendant_method_names(controller, all_controllers);
+    let is_overlaid = overlaid(controller, all_controllers);
+    let nil_body = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil });
+    let mut arms: Vec<crate::expr::Arm> = Vec::new();
+    for a in publics {
+        let mut variants: Vec<&str> = Vec::new();
+        let text_formats = text_format_actions.get(&a.name).map(Vec::as_slice).unwrap_or(&[]);
+        if text_formats.contains(&"turbo_stream") {
+            variants.push("turbo_stream");
+        }
+        if json_actions.contains(&a.name) {
+            variants.push("json");
+        }
+        if text_formats.contains(&"js") {
+            variants.push("js");
+        }
+        if text_formats.contains(&"md") {
+            variants.push("md");
+        }
+        let formats_template = formats_only_render_template(controller, &a.name, true);
+        let (_, deferred_tail) = lower_action_body(
+            &nil_body,
+            controller,
+            a.name.as_str(),
+            privs,
+            params_privs,
+            /*is_public=*/ true,
+            params_specs,
+            assocs,
+            &variants,
+            view_ivars,
+            partials,
+            format_breadth,
+            shadows,
+            route_id_segments,
+            /*defer_implicit_render=*/ true,
+            /*can_respond_via_helper=*/ false,
+            None,
+            formats_template.as_ref(),
+            &inheritor_modules,
+            /*preserve_named_layout=*/ false,
+            is_overlaid,
+            &overridden_below,
+            &ancestor_modules,
+        );
+        if let Some(tail) = deferred_tail {
+            arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Lit {
+                    value: Literal::Str { value: a.name.as_str().to_string() },
+                },
+                guard: None,
+                body: tail,
+            });
+        }
+    }
+    let body = if arms.is_empty() {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+    } else {
+        let scrutinee = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("action_name"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        Expr::new(Span::synthetic(), ExprNode::Case { scrutinee, arms })
+    };
+    let signature = crate::lower::typing::fn_sig(vec![], Ty::Nil);
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Private,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: Symbol::from("default_render"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(signature),
+        effects: crate::effect::EffectSet::default(),
+        enclosing_class: Some(controller.name.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
 /// The type a literal default gives its parameter; `None` for anything
 /// that is not a plain literal (the slot then stays gradual).
 fn default_literal_ty(d: &Expr) -> Option<Ty> {
@@ -4181,10 +4319,15 @@ fn lower_action_body(
     // check. Gated on actually calling such a helper rather than applied
     // everywhere, so a body with no terminal anywhere keeps the bare tail
     // it has always emitted.
+    let default_render_sym = Symbol::from("default_render");
     let responds_via_helper = can_respond_via_helper
+        || body_calls_method(body, &default_render_sym)
         || privs
             .iter()
-            .any(|p| has_toplevel_terminal(&p.body) && body_calls_method(body, &p.name));
+            .any(|p| {
+                (has_toplevel_terminal(&p.body) || body_calls_method(&p.body, &default_render_sym))
+                    && body_calls_method(body, &p.name)
+            });
     // Does ANY template exist for this action, in any format?
     //
     // Rails' `default_render` splits three ways and only the last is a

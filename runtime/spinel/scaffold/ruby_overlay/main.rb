@@ -345,8 +345,10 @@ module Main
     # no controller context (see ActionController::Current).
     ActionController::Current.request = controller.request
     # Park the controller too: the CSRF token generator (overlay
-    # form_authenticity_token) reads the live session through it.
+    # form_authenticity_token) and helper context readers (`action_name`,
+    # `controller_path`, `cookies`) read the live controller through it.
     ActionController::Current.controller = controller
+    controller.assign_action_name(matched.action)
 
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
