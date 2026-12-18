@@ -352,7 +352,7 @@ class QcEntry
         @texts.push("")
       elsif t == SQL::INTEGER_TYPE
         @kinds.push(1)
-        @ints.push(SQL.sqlite3_column_int(stmt, i))
+        @ints.push(SQL.sqlite3_column_int64(stmt, i))
         @floats.push(0.0)
         @texts.push("")
       elsif t == SQL::FLOAT_TYPE
@@ -2988,7 +2988,7 @@ module Db
       return current_conn.qc_int(stmt, i) if p.nil?
       stmt = p
     end
-    SQL.sqlite3_column_int(stmt, i)
+    SQL.sqlite3_column_int64(stmt, i)
   end
 
   def self.column_float(stmt, i)
@@ -3039,11 +3039,11 @@ module Db
   # `pluck(:thread_id)` handed back `"19948"` where the model attribute
   # held `19948` and every Hash lookup between them missed.
   #
-  # Integers read through `sqlite3_column_int` (32-bit), matching
-  # `column_int` and the `from_stmt` hydration path; a corpus with keys
-  # past 2^31 would need `sqlite3_column_int64` wired for all of them
-  # together, not just here. BLOB falls to the text read — no corpus
-  # caller stores one, and text is a more useful stand-in than raising.
+  # Integers read through `sqlite3_column_int64` (64-bit), matching
+  # `column_int`, `column_int_opt`, and `QueryCacheEntry#record_row` so
+  # bigint columns and sums past 2^31 keep their full value. BLOB falls
+  # to the text read — no corpus caller stores one, and text is a more
+  # useful stand-in than raising.
   def self.column_value(stmt, i)
     if stmt.is_a?(Integer)
       p = Db.replay_ptr(stmt)
@@ -3061,7 +3061,7 @@ module Db
     if t == SQL::NULL_TYPE
       nil
     elsif t == SQL::INTEGER_TYPE
-      SQL.sqlite3_column_int(stmt, i)
+      SQL.sqlite3_column_int64(stmt, i)
     elsif t == SQL::FLOAT_TYPE
       SQL.sqlite3_column_double(stmt, i)
     else
@@ -3091,7 +3091,7 @@ module Db
     if SQL.sqlite3_column_type(stmt, i) == SQL::NULL_TYPE
       nil
     else
-      SQL.sqlite3_column_int(stmt, i)
+      SQL.sqlite3_column_int64(stmt, i)
     end
   end
 
@@ -3138,7 +3138,7 @@ module Db
     if SQL.sqlite3_column_type(stmt, i) == SQL::NULL_TYPE
       nil
     else
-      SQL.sqlite3_column_int(stmt, i) != 0
+      SQL.sqlite3_column_int64(stmt, i) != 0
     end
   end
 

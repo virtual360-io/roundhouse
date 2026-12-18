@@ -426,10 +426,10 @@ impl<'a> BodyTyper<'a> {
     }
 
     /// Schema-indexed type for `Model.sum(:column)` / `relation.sum(:column)`.
-    /// Integer and bigint columns return `Integer` (never nil: SQL `COALESCE`
-    /// sums empty sets to 0); float/decimal columns and SQL string expressions
-    /// return `Float`. Grouped chains stay `None` because `Relation#sum` does
-    /// not implement `GROUP BY` yet.
+    /// Integer and bigint columns return `Integer` (never nil: `sum_integer`
+    /// casts empty SQL SUM to 0); float/decimal columns and SQL string
+    /// expressions return `Float`. Grouped chains stay `None` because
+    /// `Relation#sum` does not implement `GROUP BY` yet.
     pub(super) fn relation_sum_ty(
         &self,
         recv: Option<&Expr>,
@@ -470,7 +470,10 @@ impl<'a> BodyTyper<'a> {
         let (column, is_str) = match &*column_arg.node {
             ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (Some(value.clone()), false),
             ExprNode::Lit { value: crate::expr::Literal::Str { value } } => (
-                Self::normalize_sum_column(value, cls.table.as_ref().map(|t| t.0.as_str())),
+                crate::lower::sum_symbol::normalize_sum_column(
+                    value,
+                    cls.table.as_ref().map(|t| t.0.as_str()),
+                ),
                 true,
             ),
             _ => return None,
@@ -484,36 +487,6 @@ impl<'a> BodyTyper<'a> {
             return Some(Ty::Float);
         }
         None
-    }
-
-    /// Mirrors `ActiveRecord::Relation#schema_group_column`: strips an optional
-    /// table prefix (bare or double-quoted) and optional double quotes around
-    /// the column name, keeping only plain SQL identifiers so arbitrary SQL
-    /// expressions stay `Float`.
-    fn normalize_sum_column(raw: &str, table: Option<&str>) -> Option<Symbol> {
-        let expr = raw.trim();
-        let stripped = if let Some(table) = table {
-            let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
-            expr.strip_prefix(&format!("{table}."))
-                .or_else(|| expr.strip_prefix(&format!("{quoted_table}.")))
-                .unwrap_or(expr)
-        } else {
-            expr
-        };
-        let unquoted = if stripped.len() >= 2 && stripped.starts_with('"') && stripped.ends_with('"') {
-            stripped[1..stripped.len() - 1].replace("\"\"", "\"")
-        } else {
-            stripped.to_string()
-        };
-        let mut chars = unquoted.chars();
-        let first = chars.next()?;
-        if !(first.is_ascii_alphabetic() || first == '_') {
-            return None;
-        }
-        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        Some(Symbol::from(unquoted.as_str()))
     }
 
     fn numeric_sum_ty(field_ty: &Ty) -> Option<Ty> {

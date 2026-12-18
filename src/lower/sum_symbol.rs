@@ -1,7 +1,8 @@
-//! Rails `sum(:column)`. On a relation it is SQL, `SELECT SUM(...)`, as
-//! in Rails (auction-rails reads a bidder's commitments inside its bid's
-//! transaction): the call stays, and on an integer column it becomes
-//! `sum_integer(:column)`, which answers an Integer as Rails does where
+//! Rails `sum(:column)` / `sum("column")`. On a relation it is SQL,
+//! `SELECT SUM(...)`, as in Rails (auction-rails reads a bidder's commitments
+//! inside its bid's transaction): the call stays, and on an integer/bigint
+//! column (symbol or column-name string literal) it becomes
+//! `sum_integer(...)`, which answers an Integer as Rails does where
 //! `Relation#sum` answers a Float.
 //!
 //! A bare collection association read is the exception:
@@ -11,8 +12,8 @@
 //! core `Array#sum(:sym)` reads the symbol as an INIT value
 //! (`:sym + record` → NoMethodError). The block form is uniform: `to_a` is
 //! identity on Array and materializes a Relation. A String arg
-//! (`sum("comments.score + 1")`) stays verbatim — that's the
-//! SQL-expression form only the Relation path can serve.
+//! (`sum("comments.score + 1")`) stays on the Relation SQL path — lowered to
+//! `sum_integer` only when it names one of the model's integer/bigint columns.
 
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
@@ -20,19 +21,28 @@ use crate::ident::{ClassId, Symbol};
 /// Relation methods that answer a relation of the same records.
 const RELATION_CHAIN: &[&str] = &[
     "where", "not", "rewhere", "unscope", "order", "reorder", "joins", "left_joins", "left_outer_joins",
-    "includes", "preload", "eager_load", "references", "limit", "offset", "distinct", "group", "having",
+    "includes", "preload", "eager_load", "references", "limit", "offset", "distinct", "having",
     "merge", "or", "and", "readonly", "all", "none", "extending", "preloaded", "_inversed_from",
 ];
 
-/// What `rewrite_node` reads of the app: each model's collection
-/// associations (`has_many`, HABTM) and integer columns.
+struct ModelSumInfo {
+    name: ClassId,
+    table: Symbol,
+    has_class_sum: bool,
+    collections: Vec<Symbol>,
+    integers: Vec<Symbol>,
+}
+
+/// What `rewrite_node` reads of the app: each model's table, collection
+/// associations (`has_many`, HABTM), integer/bigint columns, and whether the
+/// model defines its own `self.sum`.
 pub(crate) struct SumContext {
-    models: Vec<(ClassId, Vec<Symbol>, Vec<Symbol>)>,
+    models: Vec<ModelSumInfo>,
 }
 
 impl SumContext {
     pub(crate) fn of(app: &crate::App) -> Self {
-        use crate::dialect::Association;
+        use crate::dialect::{Association, MethodReceiver};
         let models = app
             .models
             .iter()
@@ -56,27 +66,40 @@ impl SumContext {
                             .collect()
                     })
                     .unwrap_or_default();
-                (m.name.clone(), collections, integers)
+                let has_class_sum = m.methods().any(|md| {
+                    md.receiver == MethodReceiver::Class && md.name.as_str() == "sum"
+                });
+                ModelSumInfo {
+                    name: m.name.clone(),
+                    table: m.table.0.clone(),
+                    has_class_sum,
+                    collections,
+                    integers,
+                }
             })
             .collect();
         SumContext { models }
     }
 
-    fn model(&self, id: &ClassId) -> Option<&(ClassId, Vec<Symbol>, Vec<Symbol>)> {
-        self.models.iter().find(|(m, _, _)| m == id)
+    fn model(&self, id: &ClassId) -> Option<&ModelSumInfo> {
+        self.models.iter().find(|m| &m.name == id)
     }
 
-    /// The model a receiver's records are: an `Array[Model]` (a relation
-    /// or association, as the analyzer types both) or the model class.
+    /// The model a receiver's records are: a `Relation[Model]`, an
+    /// `Array[Model]` (a relation or association, as the analyzer types both),
+    /// or the model class.
     fn records_of(&self, recv: &Expr) -> Option<ClassId> {
         if let ExprNode::Const { path } = &*recv.node {
             let id = ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")));
-            return self.model(&id).map(|(m, _, _)| m.clone());
+            return self.model(&id).map(|m| m.name.clone());
+        }
+        if let Some(crate::ty::Ty::Relation { of }) = recv.ty.as_ref() {
+            return self.model(of).map(|m| m.name.clone());
         }
         if let Some(crate::ty::Ty::Array { elem }) = recv.ty.as_ref()
             && let crate::ty::Ty::Class { id, .. } = &**elem
         {
-            return self.model(id).map(|(m, _, _)| m.clone());
+            return self.model(id).map(|m| m.name.clone());
         }
         // An association read is already lowered to a relation built on its
         // target (`ActiveRecord::Relation.new(Tree).where(orchard_id: …)…`),
@@ -101,42 +124,113 @@ impl SumContext {
         if !args.is_empty() || !owner.as_ref().is_none_or(|o| matches!(&*o.node, ExprNode::SelfRef)) {
             return false;
         }
-        record.is_some_and(|m| self.model(m).is_some_and(|(_, collections, _)| collections.contains(method)))
+        record.is_some_and(|m| self.model(m).is_some_and(|info| info.collections.contains(method)))
     }
+}
+
+/// Strips an optional table prefix (bare or double-quoted) and optional
+/// double quotes around a SQL column identifier, keeping only valid SQL
+/// identifiers so arbitrary SQL expressions (like `a+b` or `fruit * 2`)
+/// stay `None` (`Float`). Uses Ruby `String#strip` ASCII whitespace rules so
+/// non-ASCII spaces like U+00A0 stay part of the identifier key.
+pub(crate) fn normalize_sum_column(raw: &str, table: Option<&str>) -> Option<Symbol> {
+    let expr = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C' | '\0'));
+    let stripped = if let Some(table) = table {
+        let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
+        expr.strip_prefix(&format!("{table}."))
+            .or_else(|| expr.strip_prefix(&format!("{quoted_table}.")))
+            .unwrap_or(expr)
+    } else {
+        expr
+    };
+    let unquoted = if stripped.len() >= 2 && stripped.starts_with('"') && stripped.ends_with('"') {
+        let inner = &stripped[1..stripped.len() - 1];
+        if inner.replace("\"\"", "").contains('"') {
+            return None;
+        }
+        inner.replace("\"\"", "\"")
+    } else {
+        if !is_unquoted_sql_identifier(stripped) {
+            return None;
+        }
+        stripped.to_string()
+    };
+    if unquoted.is_empty() {
+        return None;
+    }
+    Some(Symbol::from(unquoted.as_str()))
+}
+
+fn is_unquoted_sql_identifier(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| {
+        b.is_ascii_alphabetic()
+            || b == b'_'
+            || b >= 0x80
+            || (i > 0 && (b.is_ascii_digit() || b == b'$'))
+    })
+}
+
+fn chain_has_group(mut expr: &Expr) -> bool {
+    while let ExprNode::Send { recv: Some(inner), method, .. } = &*expr.node {
+        if method.as_str() == "group" {
+            return true;
+        }
+        expr = inner;
+    }
+    false
+}
+
+enum SumArg {
+    Sym(Symbol),
+    Str(String),
 }
 
 /// `record`: the model `self` is a record of in the body walked, if any.
 pub(crate) fn rewrite_node(expr: &mut Expr, ctx: &SumContext, record: Option<&ClassId>) {
     let span = expr.span;
-    let sym = match &*expr.node {
-        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-            if method.as_str() == "sum"
-                && args.len() == 1
-                && !matches!(&*recv.node, ExprNode::Const { .. } | ExprNode::SelfRef) =>
+    let arg = match &*expr.node {
+        ExprNode::Send { recv: Some(_), method, args, block: None, .. }
+            if method.as_str() == "sum" && args.len() == 1 =>
         {
             match &*args[0].node {
-                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(SumArg::Sym(value.clone())),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(SumArg::Str(value.clone())),
                 _ => None,
             }
         }
         _ => None,
     };
-    let Some(col) = sym else { return };
+    let Some(arg) = arg else { return };
     let ExprNode::Send { recv, method, .. } = &mut *expr.node else { return };
-    let staged = recv.as_ref().is_some_and(|r| ctx.staged(r, record));
+    let staged = matches!(arg, SumArg::Sym(_)) && recv.as_ref().is_some_and(|r| ctx.staged(r, record));
     if !staged {
-        // A relation: SQL, Integer on an integer column of its model.
+        // A relation: SQL, Integer on an integer/bigint column of its model.
         let integer = recv
             .as_ref()
-            .and_then(|r| ctx.records_of(r))
-            .and_then(|m| ctx.model(&m))
-            .is_some_and(|(_, _, integers)| integers.contains(&col));
+            .filter(|r| !chain_has_group(r))
+            .and_then(|r| {
+                let info = ctx.model(&ctx.records_of(r)?)?;
+                if matches!(&*r.node, ExprNode::Const { .. }) && info.has_class_sum {
+                    return None;
+                }
+                let col = match &arg {
+                    SumArg::Sym(s) => Some(s.clone()),
+                    SumArg::Str(raw) => normalize_sum_column(raw, Some(info.table.as_str())),
+                }?;
+                Some(info.integers.contains(&col))
+            })
+            .unwrap_or(false);
         if integer {
             *method = Symbol::from("sum_integer");
             expr.ty = Some(crate::ty::Ty::Int);
         }
         return;
     }
+    let SumArg::Sym(col) = arg else { return };
     let receiver = recv.take().unwrap();
     // The new sends are built after analysis. A typed receiver with an
     // unstamped send is `no known method`, so `check` would reject the
@@ -182,12 +276,23 @@ pub(crate) fn rewrite_node(expr: &mut Expr, ctx: &SumContext, record: Option<&Cl
             block_style: crate::expr::BlockStyle::Brace,
         },
     );
+    // A Float-typed sum (float or decimal column) must return 0.0 on an empty
+    // collection rather than Ruby's default integer 0, matching the inferred
+    // Float return type and Relation#sum.
+    let init_args = if matches!(expr.ty, Some(crate::ty::Ty::Float)) {
+        let mut zero = Expr::new(span, ExprNode::Lit { value: Literal::Float { value: 0.0 } });
+        zero.ty = Some(crate::ty::Ty::Float);
+        vec![zero]
+    } else {
+        vec![]
+    };
+    let parenthesized = !init_args.is_empty();
     *expr.node = ExprNode::Send {
         recv: Some(to_a),
         method: Symbol::from("sum"),
-        args: vec![],
+        args: init_args,
         block: Some(lambda),
-        parenthesized: false,
+        parenthesized,
     };
     expr.ty = Some(crate::ty::Ty::Untyped);
 }
