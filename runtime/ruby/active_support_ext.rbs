@@ -242,6 +242,7 @@ module ActiveSupport
     def to_s: () -> String
     def now: () -> Time
     def local: (Integer year, ?Integer month, ?Integer day, ?Integer hour, ?Integer min, ?Integer sec) -> Time
+    def at: (Integer | Float secs) -> Time
     def iso8601: (String str) -> Time
     def tzinfo: () -> TimeZoneInfo
   end

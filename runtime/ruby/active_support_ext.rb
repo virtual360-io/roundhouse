@@ -2471,6 +2471,11 @@ module ActiveSupport
       ActiveSupport.local_time_in(@data, year, month, day, hour, min, sec, 0)
     end
 
+    # Rails' `TimeZone#at(secs)`: the epoch instant presented in this zone.
+    def at(secs)
+      ActiveSupport.present_in_zone(Time.at(secs), @data)
+    end
+
     # Rails' `TimeZone#iso8601(str)`: an ISO 8601 date and time read in
     # THIS zone (auction-rails' `Time.find_zone("UTC").iso8601(local)`),
     # or at the offset the string gives; a date alone is its midnight.
