@@ -697,7 +697,7 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels) -> Vec<
 /// `""`). Optional segments keep their `nil` default. A format variant
 /// (`article_comments_json_path`) takes its base route's guard. The
 /// strict targets' helpers take typed segments, so a nil can't reach them.
-pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App) {
+pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: bool) {
     let mut targets: crate::det::HashMap<String, (String, String)> = Default::default();
     for route in flatten_routes_for_helpers(app).iter().filter(|r| r.named) {
         let controller = route.controller.0.as_str();
@@ -820,7 +820,49 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App) {
         );
         let ty = f.body.ty.clone();
         let body = std::mem::replace(&mut f.body, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
-        f.body = Expr { ty, ..Expr::new(span, ExprNode::Seq { exprs: vec![guard, body] }) };
+        let mut stmts = Vec::new();
+        if cruby {
+            // On CRuby/JRuby, untyped values (such as a `Data.define` struct
+            // member holding an ActiveRecord record) may reach a generated
+            // `RouteHelpers.*_path(record)` without call-site `.id`/`.to_param`
+            // projection. Coerce any `ActiveRecord::Base` segment via
+            // `to_param` before the emptiness guard and interpolation, matching
+            // Rails' `ActionDispatch::Routing::RouteSet`.
+            let ar_base = Expr::new(
+                span,
+                ExprNode::Const {
+                    path: vec![Symbol::from("ActiveRecord"), Symbol::from("Base")],
+                },
+            );
+            for (name, pty) in &required {
+                let is_record = send(read(name, pty), "is_a?", vec![ar_base.clone()], Ty::Bool);
+                let to_param = send(read(name, pty), "to_param", vec![], Ty::Untyped);
+                let assign = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var {
+                            id: VarId(0),
+                            name: name.clone(),
+                        },
+                        value: to_param,
+                    },
+                );
+                stmts.push(with_ty(
+                    Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: is_record,
+                            then_branch: assign,
+                            else_branch: with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Nil }), Ty::Nil),
+                        },
+                    ),
+                    Ty::Nil,
+                ));
+            }
+        }
+        stmts.push(guard);
+        stmts.push(body);
+        f.body = Expr { ty, ..Expr::new(span, ExprNode::Seq { exprs: stmts }) };
     }
 }
 

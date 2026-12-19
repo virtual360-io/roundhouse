@@ -2263,6 +2263,17 @@ module ActionText
     def self.sanitize_action_text_content(html)
       sanitizer.sanitize(html, tags: allowed_tags, attributes: allowed_attributes)
     end
+
+    # Rails' `ActionText::ContentHelper#sanitizer_allowed_tags` /
+    # `#sanitizer_allowed_attributes` instance methods (used when a class or
+    # scrubber does `Class.new { include ActionText::ContentHelper }.new`).
+    def sanitizer_allowed_tags
+      ActionText::ContentHelper.allowed_tags
+    end
+
+    def sanitizer_allowed_attributes
+      ActionText::ContentHelper.allowed_attributes
+    end
   end
 
   # What `ContentHelper.sanitizer` answers, and what `.class.new` on it

@@ -2361,6 +2361,21 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                 }
                 if let Some(mut call) = emit_view_helper_call(&kind, ctx) {
                     call.inherit_span(e.span);
+                    // Inline `link_to` / `link_to_if` / `button_to` / `content_tag`
+                    // inside an expression (e.g. `<%= cond ? link_to(...) : content_tag(...) %>`)
+                    // emit HTML markup strings; wrap in `ViewHelpers.raw(...)`
+                    // so an enclosing `<%= ... %>` html_escape does not escape them.
+                    if matches!(
+                        kind,
+                        ViewHelperKind::LinkTo { .. }
+                            | ViewHelperKind::LinkToIf { .. }
+                            | ViewHelperKind::ButtonTo { .. }
+                            | ViewHelperKind::ContentTag { .. }
+                    ) {
+                        let mut safe = view_helpers_call("raw", vec![call]);
+                        safe.inherit_span(e.span);
+                        return safe;
+                    }
                     return call;
                 }
             }
