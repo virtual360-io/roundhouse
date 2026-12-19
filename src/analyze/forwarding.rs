@@ -1204,6 +1204,19 @@ impl<'a> SourceContractIndex<'a> {
                 super::model_includes(model).into_iter(),
             );
             if !class_owners.contains(&model.name) {
+                if app.native_library_keywords {
+                    for method in model.methods() {
+                        if !method.name_span.is_synthetic()
+                            && method.params.iter().any(|param| param.keyword)
+                            && !method.params.iter().any(|param| {
+                                param.forwarding || param.from_keyword || param.from_kwrest
+                            })
+                        {
+                            index.native_keyword_methods.insert(method.name_span);
+                            index.native_keyword_selectors.insert(method.name.clone());
+                        }
+                    }
+                }
                 index.add_methods(&model.name, model.methods(), true);
             }
             index.virtual_owners.push(&model.name);
