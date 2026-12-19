@@ -1888,7 +1888,7 @@ fn build_methods_with_finder_inputs(
     // runtime. After the user methods, so a model's own
     // `generate_token_for` wins.
     crate::lower::generates_token_for::push_token_for_methods(&mut methods, model);
-    push_callback_methods(&mut methods, model, partial_stems);
+    push_callback_methods(&mut methods, model, partial_stems, runtime_relation);
 
     // File-grain catch-all (mirrors view_to_library's
     // build_library_class): whatever the synthesizers left span-less —

@@ -702,12 +702,30 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             e
         })
         .collect();
+    let counter_caches: Vec<Expr> = model
+        .associations()
+        .map(|a| {
+            let col = match a {
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Default), .. } => {
+                    format!("{}_count", model.table.0.as_str())
+                }
+                Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Column(c)), .. } => {
+                    c.as_str().to_string()
+                }
+                _ => String::new(),
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: col } });
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
     for (name, elements, elem) in [
         ("_association_names", names, Ty::Sym),
         ("_association_macros", macros, Ty::Sym),
         ("_association_foreign_keys", foreign_keys, Ty::Str),
         ("_association_polymorphic", polymorphic, Ty::Bool),
         ("_association_class_names", class_names, Ty::Str),
+        ("_association_counter_caches", counter_caches, Ty::Str),
     ] {
         let name = Symbol::from(name);
         if defines(methods, &name) {

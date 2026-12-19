@@ -1975,6 +1975,169 @@ fn push_belongs_to_touches(methods: &mut Vec<MethodDef>, model: &Model) {
     }
 }
 
+/// `belongs_to :board, counter_cache: true` (or `:custom_count`) → updates the
+/// parent table's counter column on `after_create`, `after_destroy`, and
+/// `after_update` (when the foreign key changed) via `Target.update_counters`.
+fn push_belongs_to_counter_caches(
+    methods: &mut Vec<MethodDef>,
+    model: &Model,
+    runtime_relation: super::RuntimeRelation,
+) {
+    if runtime_relation != super::RuntimeRelation::Present {
+        return;
+    }
+    for (idx, assoc) in model.associations().enumerate() {
+        let crate::dialect::Association::BelongsTo {
+            target,
+            foreign_key,
+            polymorphic: false,
+            counter_cache: Some(cc),
+            ..
+        } = assoc
+        else {
+            continue;
+        };
+        let span = Span::synthetic();
+        let counter_col = match cc {
+            crate::dialect::CounterCache::Default => {
+                Symbol::from(format!("{}_count", model.table.0.as_str()))
+            }
+            crate::dialect::CounterCache::Column(col) => col.clone(),
+        };
+        let target_const = || {
+            let path: Vec<Symbol> = target
+                .0
+                .as_str()
+                .trim_start_matches("::")
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from)
+                .collect();
+            Expr::new(span, ExprNode::Const { path })
+        };
+        let delta_call = |id_expr: Expr, delta: i64, tag: &str| {
+            let tmp = Symbol::from(format!("__cc_id_{idx}_{tag}"));
+            let tmp_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() });
+            let bind = Expr::new(
+                span,
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: tmp.clone() },
+                    value: id_expr,
+                },
+            );
+            let not_nil = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(tmp_var()),
+                            method: Symbol::from("nil?"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )),
+                    method: Symbol::from("!"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let not_zero = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(tmp_var()),
+                    method: Symbol::from("!="),
+                    args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } })],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let cond = Expr::new(
+                span,
+                ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::And,
+                    surface: crate::expr::BoolOpSurface::Symbol,
+                    left: not_nil,
+                    right: not_zero,
+                },
+            );
+            let counters_hash = Expr::new(
+                span,
+                ExprNode::Hash {
+                    entries: vec![(
+                        Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: counter_col.clone() } }),
+                        Expr::new(span, ExprNode::Lit { value: Literal::Int { value: delta } }),
+                    )],
+                    kwargs: false,
+                },
+            );
+            let call = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(target_const()),
+                    method: Symbol::from("update_counters"),
+                    args: vec![tmp_var(), counters_hash],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            seq(vec![
+                bind,
+                Expr::new(
+                    span,
+                    ExprNode::If {
+                        cond,
+                        then_branch: call,
+                        else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                    },
+                ),
+            ])
+        };
+        let fk_ivar = || Expr::new(span, ExprNode::Ivar { name: foreign_key.clone() });
+
+        fold_into_or_push(methods, model, "after_create", delta_call(fk_ivar(), 1, "c"));
+        fold_into_or_push(methods, model, "after_destroy", delta_call(fk_ivar(), -1, "d"));
+
+        let changed = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("saved_change_to_attribute?"),
+                args: vec![Expr::new(
+                    span,
+                    ExprNode::Lit { value: Literal::Str { value: foreign_key.as_str().to_string() } },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let prev_fk = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("attribute_previously_was"),
+                args: vec![Expr::new(
+                    span,
+                    ExprNode::Lit { value: Literal::Str { value: foreign_key.as_str().to_string() } },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let update_body = Expr::new(
+            span,
+            ExprNode::If {
+                cond: changed,
+                then_branch: seq(vec![delta_call(prev_fk, -1, "u_old"), delta_call(fk_ivar(), 1, "u_new")]),
+                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            },
+        );
+        fold_into_or_push(methods, model, "after_update", update_body);
+    }
+}
+
 /// Lifecycle hook names that appear as block-form Unknown items. Names
 /// not in this set fall through to plain Unknown (they're future
 /// lowerer or emit work). Includes the `_commit` variants Rails sugar
@@ -2014,6 +2177,7 @@ pub(super) fn push_callback_methods(
     methods: &mut Vec<MethodDef>,
     model: &Model,
     stems: &crate::lower::view_to_library::PartialStems,
+    runtime_relation: super::RuntimeRelation,
 ) {
     // AHEAD of the declared callbacks: Rails registers the
     // `belongs_to … default:` callback when the association is
@@ -2022,6 +2186,7 @@ pub(super) fn push_callback_methods(
     // the default already applied, which is the order that matters.
     push_belongs_to_defaults(methods, model);
     push_belongs_to_touches(methods, model);
+    push_belongs_to_counter_caches(methods, model, runtime_relation);
     for item in &model.body {
         match item {
             ModelBodyItem::Callback { callback, .. } => {
@@ -2206,7 +2371,7 @@ pub(crate) fn model_chain_defines_hook(models: &[Model], class: &crate::ident::C
         let mut methods: Vec<MethodDef> = Vec::new();
         super::push_broadcasts_methods(&mut methods, model, &Default::default());
         crate::lower::secure_token::push_secure_token_methods(&mut methods, model);
-        push_callback_methods(&mut methods, model, &Default::default());
+        push_callback_methods(&mut methods, model, &Default::default(), super::RuntimeRelation::Present);
         if methods.iter().chain(model.methods()).any(|m| m.name.as_str() == hook) {
             return true;
         }

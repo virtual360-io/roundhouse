@@ -5534,6 +5534,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
     let mut autosave: Option<bool> = None;
     let mut validate: Option<bool> = None;
     let mut touch: Option<Touch> = None;
+    let mut counter_cache: Option<crate::dialect::CounterCache> = None;
     let lit_str_or_sym = |e: &Expr| match &*e.node {
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
@@ -5590,6 +5591,15 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
                         Some(Touch::Column(Symbol::from(lit_str_or_sym(v)?.as_str())))
                     };
                 }
+                "counter_cache" if method.as_str() == "belongs_to" => {
+                    counter_cache = if lit_bool(v) == Some(true) {
+                        Some(crate::dialect::CounterCache::Default)
+                    } else if lit_bool(v) == Some(false) {
+                        None
+                    } else {
+                        Some(crate::dialect::CounterCache::Column(Symbol::from(lit_str_or_sym(v)?.as_str())))
+                    };
+                }
                 _ => return None,
             }
         }
@@ -5612,6 +5622,7 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
             polymorphic_targets: Vec::new(),
             default: None,
             touch,
+            counter_cache,
             foreign_type: None,
             primary_key: primary_key.as_deref().map(Symbol::from),
             scope: None,
@@ -5910,6 +5921,7 @@ fn parse_association(
     let mut as_interface: Option<String> = None;
     let mut belongs_to_default: Option<crate::expr::Expr> = None;
     let mut touch: Option<crate::dialect::Touch> = None;
+    let mut counter_cache: Option<crate::dialect::CounterCache> = None;
     let mut autosave: Option<bool> = None;
     let mut validate: Option<bool> = None;
     let mut inverse_of: Option<String> = None;
@@ -6019,6 +6031,14 @@ fn parse_association(
                         None => symbol_value(&value)
                             .map(|s| crate::dialect::Touch::Column(Symbol::from(s.as_str()))),
                     }
+                }
+                "counter_cache" if method == "belongs_to" && (bool_value(&value).is_some() || symbol_value(&value).is_some()) => {
+                    counter_cache = match bool_value(&value) {
+                        Some(true) => Some(crate::dialect::CounterCache::Default),
+                        Some(false) => None,
+                        None => symbol_value(&value)
+                            .map(|s| crate::dialect::CounterCache::Column(Symbol::from(s.as_str()))),
+                    };
                 }
                 "join_table" => join_table = string_value(&value),
                 "polymorphic" => polymorphic = bool_value(&value),
@@ -6199,6 +6219,7 @@ fn parse_association(
             polymorphic_targets: Vec::new(),
             default: belongs_to_default,
             touch,
+            counter_cache,
             foreign_type: None,
             primary_key: primary_key.as_deref().map(Symbol::from),
             scope,

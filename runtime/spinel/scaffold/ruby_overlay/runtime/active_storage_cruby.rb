@@ -371,6 +371,70 @@ module ActiveStorage
       Blob.service.upload(@key, data)
       self
     end
+
+    # Rails' `has_many :attachments` on `ActiveStorage::Blob`: returns a
+    # queryable collection over `active_storage_attachments WHERE blob_id = id`
+    # so cleanup helpers (`blob.attachments.exists?`, `.count`, `.to_a`) work.
+    def attachments
+      BlobAttachmentsRelation.new(self)
+    end
+  end
+
+  class BlobAttachmentsRelation
+    include Enumerable
+
+    def initialize(blob)
+      @blob = blob
+    end
+
+    def exists?
+      return false if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT 1 AS one FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " LIMIT 1"
+      )
+      !rows.empty?
+    end
+
+    def count(*args, &block)
+      return to_a.count(*args, &block) if block_given? || !args.empty?
+      return 0 if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT COUNT(*) AS c FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id)
+      )
+      rows.empty? ? 0 : rows[0]["c"].to_i
+    end
+    alias size count
+    alias length count
+
+    def any?(*args, &block)
+      return to_a.any?(*args, &block) if block_given? || !args.empty?
+      exists?
+    end
+
+    def empty?
+      !exists?
+    end
+
+    def none?(*args, &block)
+      return to_a.none?(*args, &block) if block_given? || !args.empty?
+      !exists?
+    end
+
+    def to_a
+      return [] if @blob.id.nil? || @blob.id == 0
+      rows = ActiveRecord.adapter.select_rows(
+        "SELECT id FROM active_storage_attachments WHERE blob_id = " +
+        ActiveRecord.adapter.escape_value(@blob.id) + " ORDER BY id"
+      )
+      rows.map { |row| ManyAttachment.new(row["id"].to_i, @blob) }
+    end
+
+    def each(&block)
+      return to_a.each unless block_given?
+      to_a.each(&block)
+    end
   end
 
   class BlobMetadata

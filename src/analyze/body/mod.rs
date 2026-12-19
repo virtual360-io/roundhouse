@@ -4652,12 +4652,16 @@ impl<'a> BodyTyper<'a> {
                         // Do not stamp ActiveSupport's `Object#as_json` gap on an
                         // untyped receiver when the app itself defines an explicit
                         // `def as_json` (e.g. `Data.define(...) { def as_json(*); ...; end }`
-                        // mapped via `items.map(&:as_json)`). Known classes lacking
-                        // `as_json` and apps without any custom `def as_json` still
-                        // report `Object extension`.
+                        // mapped via `items.map(&:as_json)`), or on a union whose
+                        // members include classes/models defining their own `def as_json`.
                         _ if method.as_str() == "as_json"
-                            && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped))
-                            && self.app_defines_as_json =>
+                            && ((matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped))
+                                && self.app_defines_as_json)
+                                || matches!(
+                                    recv_ty.as_ref(),
+                                    Some(Ty::Union { variants })
+                                        if variants.iter().any(|v| self.owns_operator(Some(v), method, false))
+                                )) =>
                         {
                             None
                         }

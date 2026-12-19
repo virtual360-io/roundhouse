@@ -574,43 +574,46 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
-  # Rails' `assert_difference` / `assert_no_difference` supporting Hash
-  # (`{ -> { A.count } => 1, -> { B.count } => -1 }`), Array (`[-> { ... }]`),
-  # and single-callable forms.
-  def assert_difference(expression, *rest, &block)
+  def self.inherited(subclass)
+    super
+    subclass.prepend(RoundhouseAfterTeardown)
+  end
+
+  # Rails' ActiveSupport::Testing::Assertions#assert_difference and
+  # #assert_no_difference: on CRuby, support String expressions (evaluated in
+  # the block's binding), Arrays of expressions, and Hashes of
+  # expression => delta alongside callables, and return the block's value.
+  def assert_difference(expression, *args, &block)
     if expression.is_a?(Hash)
-      message = rest.first
-      pairs = expression.map { |expr, diff| [expr, diff] }
-    elsif expression.is_a?(Array)
-      diff = rest.empty? ? 1 : rest[0]
-      message = rest[1]
-      pairs = expression.map { |expr| [expr, diff] }
+      message = args[0]
+      expectations = expression.to_a
     else
-      diff = rest.empty? ? 1 : rest[0]
-      message = rest[1]
-      pairs = [[expression, diff]]
+      difference = args.empty? ? 1 : args[0]
+      message = args[1]
+      exprs = expression.is_a?(Array) ? expression : [expression]
+      expectations = exprs.map { |expr| [expr, difference] }
     end
-    befores = pairs.map { |expr, _| expr.call }
-    result = block.call
-    pairs.each_with_index do |(expr, expected), idx|
-      actual = expr.call - befores[idx]
+
+    evaluate = ->(expr) {
+      expr.respond_to?(:call) ? expr.call : eval(expr.to_s, block.binding)
+    }
+
+    before = expectations.map { |expr, _| evaluate.call(expr) }
+    retval = block.call
+    expectations.each_with_index do |(expr, expected), idx|
+      actual = evaluate.call(expr) - before[idx]
       next if actual == expected
-      raise(message || "assert_difference failed: expected #{expected}, got #{actual}")
+      label = expr.respond_to?(:call) ? "expression" : expr.inspect
+      raise(message || "assert_difference failed for #{label}: expected #{expected}, got #{actual}")
     end
-    result
+    retval
   end
 
   def assert_no_difference(expression, message = nil, &block)
     if expression.is_a?(Hash)
-      pairs = expression.transform_values { 0 }
-      assert_difference(pairs, message, &block)
+      assert_difference(expression.transform_values { 0 }, message, &block)
     else
       assert_difference(expression, 0, message, &block)
     end
-  end
-
-  def self.inherited(subclass)
-    super
-    subclass.prepend(RoundhouseAfterTeardown)
   end
 end

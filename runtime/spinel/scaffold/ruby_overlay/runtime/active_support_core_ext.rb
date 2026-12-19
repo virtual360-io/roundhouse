@@ -1567,3 +1567,70 @@ module ActionController
     end
   end
 end
+
+# On CRuby, JSON request bodies and multipart uploads carry native booleans,
+# numbers, and ActionDispatch::Http::UploadedFile objects alongside Strings.
+# Keep those permitted scalars intact through `provided`, `str`, `scalar`,
+# `permitted`, and `scalar_list` (converting non-file scalars to String where
+# typed *Params factories expect Strings, and preserving UploadedFile objects
+# without `.to_s`-ing them), while keeping multiparameter parts strictly String
+# so unsupported non-String parts stay rejected.
+module Params
+  class << self
+    if method_defined?(:multiparameter_cast)
+      alias_method :__rh_multiparameter_cast, :multiparameter_cast
+
+      def multiparameter_cast(sub, key)
+        names = Params.multiparameter_names(sub, key)
+        return "" if names.any? { |name| !sub.fetch(name, nil).is_a?(String) }
+        __rh_multiparameter_cast(sub, key)
+      end
+    end
+
+    def provided(sub, key)
+      return false unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      !value.nil? && !value.is_a?(Hash) && !value.is_a?(Array)
+    end
+
+    def str(sub, key, fallback)
+      return fallback unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      return fallback if value.nil? || value.is_a?(Hash) || value.is_a?(Array)
+      value.is_a?(String) ? value + "" : value.to_s
+    end
+
+    def scalar(sub, key)
+      cast = Params.multiparameter_cast(sub, key)
+      return cast if cast != ""
+      return "" unless sub.key?(key)
+      value = sub.fetch(key, nil)
+      return "" if value.nil? || value.is_a?(Hash) || value.is_a?(Array)
+      return value if value.respond_to?(:original_filename)
+      value.is_a?(String) ? value + "" : value.to_s
+    end
+
+    def permitted(acc, params, key, name)
+      acc[name] = Params.scalar(params, key) if Params.provided(params, key)
+      acc
+    end
+
+    def scalar_list(sub, key)
+      out = []
+      return out unless Params.scalar_list_provided(sub, key)
+      value = sub.fetch(key, nil)
+      if value.is_a?(Array)
+        value.each do |item|
+          if item.nil?
+            out.push("")
+          elsif item.respond_to?(:original_filename)
+            out.push(item)
+          else
+            out.push(item.to_s)
+          end
+        end
+      end
+      out
+    end
+  end
+end

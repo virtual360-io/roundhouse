@@ -482,6 +482,15 @@ impl ModelBodyItem {
     }
 }
 
+/// What `belongs_to :x, counter_cache: …` updates on the parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CounterCache {
+    /// `counter_cache: true` — updates `<table_name>_count` on the parent.
+    Default,
+    /// `counter_cache: :custom_count` — updates the named counter column.
+    Column(Symbol),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Association {
@@ -524,6 +533,11 @@ pub enum Association {
         /// ([[feedback_self_describing_ir]]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         touch: Option<Touch>,
+        /// `belongs_to :board, counter_cache: true` / `:custom_count` — Rails
+        /// increments the parent's counter column on create, decrements on
+        /// destroy, and moves the count on foreign-key update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counter_cache: Option<CounterCache>,
         /// `belongs_to`/`delegated_type` `foreign_type:` — column that
         /// stores the associated class name. `None` means `<name>_type`.
         #[serde(default, skip_serializing_if = "Option::is_none")]

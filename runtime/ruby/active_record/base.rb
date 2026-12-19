@@ -544,10 +544,12 @@ module ActiveRecord
       []
     end
 
+    def self._association_counter_caches
+      []
+    end
+
     # Rails' `Model.reflect_on_association(:name)`. Looks the name up in
-    # `_association_names`; `counter_cache:` is unmodeled so every hit
-    # answers `counter_cache_column == nil` (honest for campfire's
-    # trigger-backed `messages_count`, which is not an AR counter cache).
+    # `_association_names`.
     # Index recursion — not `each`+`return` — so rust/kotlin/swift do
     # not lower the match into a for_each closure that cannot return
     # the outer Option (issue #832).
@@ -562,8 +564,11 @@ module ActiveRecord
       end
       assoc = names[i]
       if assoc.to_s == needle
+        cc_list = _association_counter_caches
+        cc_raw = i < cc_list.length ? cc_list[i].to_s : ""
+        cc_col = cc_raw == "" ? nil : cc_raw
         return ActiveRecord::Reflection::AssociationReflection.new(
-          assoc, nil, _association_macros[i], _association_foreign_keys[i].to_s, _association_polymorphic[i] == true
+          assoc, cc_col, _association_macros[i], _association_foreign_keys[i].to_s, _association_polymorphic[i] == true
         )
       end
       reflect_on_association_at(needle, i + 1)
