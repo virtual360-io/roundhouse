@@ -5309,6 +5309,22 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     let view_helper_methods = runtime_view_helper_methods();
     // A helper whose `super` would carry a caller's block: the grounded call can't take it, so such a helper is left out.
     let called_with_block = helpers_called_with_block(lcs, app);
+    // Helper module methods declared `private` keep `private_class_method`
+    // visibility after promotion so `Helper.respond_to?(:priv)` stays false and
+    // `public_send` refuses them; cross-module/view calls rewritten via
+    // `helper_method_index` invoke them through `.send(:name, ...)` to match
+    // Rails mixing every helper module into the same `ActionView::Base` instance.
+    let private_helper_methods: crate::det::HashSet<(ClassId, Symbol)> = app
+        .library_classes
+        .iter()
+        .filter(|lc| helper_modules.contains(&lc.name) && !controller_names.contains(&lc.name))
+        .flat_map(|lc| {
+            lc.methods
+                .iter()
+                .filter(|m| m.visibility == crate::dialect::MethodVisibility::Private)
+                .map(|m| (lc.name.clone(), m.name.clone()))
+        })
+        .collect();
     for lc in lcs.iter_mut() {
         // CONTROLLERS in the index provide `helper_method`s to views:
         // only the call-site rewrite applies to them — their methods
@@ -5436,11 +5452,6 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             // functions with no instance to receive them.
             if is_helper_module && m.receiver == MethodReceiver::Instance {
                 m.receiver = MethodReceiver::Class;
-                // Rails mixes every helper module into the same ActionView::Base
-                // instance, so private helper methods are callable from templates
-                // and sibling helpers; promoting them to module functions must
-                // expose them publicly on the module.
-                m.visibility = crate::dialect::MethodVisibility::Public;
             }
             // Ground `…url_helpers.<x>_url(record?, host:)` → absolute-URL
             // interpolation BEFORE `rewrite_helper_calls` collapses the
@@ -5500,6 +5511,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
                 rewrite_helper_calls(
                     default,
                     &app.helper_method_index,
+                    &private_helper_methods,
                     &route_helpers,
                     &url_helper_classes,
                     rewrite_request,
@@ -5516,6 +5528,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
             rewrite_helper_calls(
                 &mut m.body,
                 &app.helper_method_index,
+                &private_helper_methods,
                 &route_helpers,
                 &url_helper_classes,
                 rewrite_request,
@@ -6899,6 +6912,7 @@ fn pluralize_receiver_may_be_string(ty: &crate::ty::Ty) -> bool {
 fn rewrite_helper_calls(
     expr: &mut Expr,
     index: &HashMap<Symbol, ClassId>,
+    private_helpers: &crate::det::HashSet<(ClassId, Symbol)>,
     route_helpers: &crate::det::HashSet<Symbol>,
     url_helper_classes: &crate::det::HashSet<Symbol>,
     rewrite_request: bool,
@@ -6928,6 +6942,7 @@ fn rewrite_helper_calls(
         rewrite_helper_calls(
             c,
             index,
+            private_helpers,
             route_helpers,
             url_helper_classes,
             rewrite_request,
@@ -7342,13 +7357,32 @@ fn rewrite_helper_calls(
         } else {
             method
         };
-        *expr.node = ExprNode::Send {
-            recv: Some(Expr::new(span, ExprNode::Const { path })),
-            method,
-            args,
-            block,
-            parenthesized: true,
-        };
+        let is_private_helper = index
+            .get(&method)
+            .is_some_and(|module| private_helpers.contains(&(module.clone(), method.clone())));
+        if is_private_helper {
+            let mut send_args = Vec::with_capacity(args.len() + 1);
+            send_args.push(Expr::new(
+                span,
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value: method } },
+            ));
+            send_args.extend(args);
+            *expr.node = ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const { path })),
+                method: Symbol::from("send"),
+                args: send_args,
+                block,
+                parenthesized: true,
+            };
+        } else {
+            *expr.node = ExprNode::Send {
+                recv: Some(Expr::new(span, ExprNode::Const { path })),
+                method,
+                args,
+                block,
+                parenthesized: true,
+            };
+        }
     }
 
     // `RouteHelpers.<x>_path(…, params: h)` → `RouteHelpers.<x>_path(…) +
