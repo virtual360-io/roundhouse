@@ -330,7 +330,22 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         // same predicate rewriting a condition does (`<% x =
         // list.any? %>`). Was silently swallowed by the catch-all
         // TODO append, leaving every read a NameError.
+        //
+        // When the RHS is `turbo_frame_tag(...) [do ... end]` (e.g.
+        // `<% filter_fields = turbo_frame_tag(...) do %>...<% end %>`),
+        // capture its `<turbo-frame>...</turbo-frame>` markup into a
+        // fresh buffer and assign `ActionView::ViewHelpers.raw(buf)`.
         ExprNode::Assign { target: LValue::Var { name, id }, value } => {
+            if let Some((mut preamble, rhs)) = emit_turbo_frame_tag_value(value, ctx) {
+                preamble.push(Expr::new(
+                    stmt.span,
+                    ExprNode::Assign {
+                        target: LValue::Var { name: name.clone(), id: *id },
+                        value: rhs,
+                    },
+                ));
+                return preamble;
+            }
             vec![Expr::new(
                 stmt.span,
                 ExprNode::Assign {
@@ -1928,6 +1943,71 @@ fn emit_turbo_frame_tag(args: &[Expr], block: Option<&Expr>, ctx: &ViewCtx) -> O
     Some(out)
 }
 
+/// Value-position lowering of `turbo_frame_tag(...) [do ... end]` returning
+/// `(preamble_statements, raw_markup_expr)` so assignment statements can emit
+/// flat capture statements before assigning the local, and nested expression
+/// sites can wrap them in a `Seq`.
+fn emit_turbo_frame_tag_value(e: &Expr, ctx: &ViewCtx) -> Option<(Vec<Expr>, Expr)> {
+    let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node else {
+        return None;
+    };
+    if method.as_str() != "turbo_frame_tag" || ctx.is_local("turbo_frame_tag") {
+        return None;
+    }
+    let rewritten_args: Vec<Expr> = args
+        .iter()
+        .map(|a| match &*a.node {
+            ExprNode::Hash { entries, kwargs } => Expr {
+                node: Box::new(ExprNode::Hash {
+                    entries: entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(v, ctx)))
+                        .collect(),
+                    kwargs: *kwargs,
+                }),
+                ..a.clone()
+            },
+            _ => rewrite_helpers_in_expr(a, ctx),
+        })
+        .collect();
+    let is_record = |arg: &Expr| super::turbo_frames::names_a_record(arg, &ctx.model_singulars);
+    let parts = super::turbo_frames::frame_open_parts(&rewritten_args, &is_record)?;
+    if let Some(ExprNode::Lambda { params, extra_params, body, .. }) = block.as_ref().map(|b| &*b.node) {
+        let cap = format!("__rh_frame_{}", e.span.start);
+        let cap_ctx = ViewCtx {
+            accumulator: cap.clone(),
+            ..ctx.with_locals(
+                params
+                    .iter()
+                    .chain(extra_params.iter().map(|p| &p.name))
+                    .map(|p| p.as_str().to_string()),
+            )
+        };
+        let mut stmts = vec![
+            super::assign_accumulator_string_new(&cap),
+            accumulator_append_call(super::attr_parts::string_interp(parts), &cap_ctx),
+        ];
+        stmts.extend(walk_body(body, &cap_ctx));
+        stmts.push(accumulator_append_call(
+            super::lit_str(super::turbo_frames::FRAME_CLOSE.to_string()),
+            &cap_ctx,
+        ));
+        let mut rhs = view_helpers_call("raw", vec![var_ref(crate::ident::Symbol::from(cap))]);
+        rhs.inherit_span(e.span);
+        Some((stmts, rhs))
+    } else if block.is_none() {
+        let mut full = parts;
+        full.push(crate::expr::InterpPart::Text {
+            value: super::turbo_frames::FRAME_CLOSE.to_string(),
+        });
+        let mut rhs = view_helpers_call("raw", vec![super::attr_parts::string_interp(full)]);
+        rhs.inherit_span(e.span);
+        Some((Vec::new(), rhs))
+    } else {
+        None
+    }
+}
+
 /// The value behind an html-safe interpolation, or `None` when the
 /// expression has to be escaped. `<e>.html_safe` yields `<e>` (the mark
 /// is answered here rather than left for a runtime that has no
@@ -2129,6 +2209,20 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             call.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
             return call;
         }
+    }
+    // `turbo_frame_tag(...) [do ... end]` in expression / assignment RHS
+    // position (e.g. `<% filter_fields = turbo_frame_tag(...) do %>...<% end %>`).
+    // Captures any ERB block body into a fresh string buffer and marks the
+    // resulting `<turbo-frame>...</turbo-frame>` markup html-safe via `raw(...)`
+    // so downstream `<%= filter_fields %>` does not double-escape it.
+    if let Some((mut stmts, rhs)) = emit_turbo_frame_tag_value(e, ctx) {
+        if stmts.is_empty() {
+            return rhs;
+        }
+        stmts.push(rhs);
+        let mut built = seq(stmts);
+        built.inherit_span(e.span);
+        return built;
     }
     let new_node = match &*e.node {
         ExprNode::Send {

@@ -4687,7 +4687,9 @@ fn render_partial_key(
         RenderPartial::Association { method, .. } => {
             stems.key(&camelize_path(&snake_case(method)), &singularize(method))
         }
-        RenderPartial::Named { partial, .. } | RenderPartial::CollectionNamed { partial, .. } => {
+        RenderPartial::Named { partial, .. }
+        | RenderPartial::NamedSplat { partial, .. }
+        | RenderPartial::CollectionNamed { partial, .. } => {
             partial_name_to_key(partial, dir, stems)
         }
         RenderPartial::TypedCollection { partial, .. } => partial_name_to_key(partial, dir, stems),

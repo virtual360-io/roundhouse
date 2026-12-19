@@ -446,6 +446,28 @@ fn is_html_element(name: &str) -> bool {
                 | "ul"
                 | "var"
                 | "video"
+                // SVG elements (e.g. `tag.svg`, `tag.circle`, `tag.path`, `tag.text`)
+                | "circle"
+                | "clipPath"
+                | "defs"
+                | "desc"
+                | "ellipse"
+                | "foreignObject"
+                | "g"
+                | "line"
+                | "linearGradient"
+                | "mask"
+                | "path"
+                | "polygon"
+                | "polyline"
+                | "radialGradient"
+                | "rect"
+                | "stop"
+                | "svg"
+                | "symbol"
+                | "text"
+                | "tspan"
+                | "use"
         )
 }
 

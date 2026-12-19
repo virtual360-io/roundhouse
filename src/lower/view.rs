@@ -250,6 +250,12 @@ pub enum RenderPartial<'a> {
         /// `as:` name whatever `locals:` holds.
         object: Option<&'a Expr>,
     },
+    /// `render "lists/more", **more` (or `render "lists/more", a: 1, **more`) —
+    /// a named partial whose locals arrive as a runtime Hash / keyword splat.
+    NamedSplat {
+        partial: &'a str,
+        hash: &'a Expr,
+    },
     /// `render partial: "stories/listdetail", collection: stories, as:
     /// :story` — the explicit-kwarg collection form: iterate `collection`,
     /// calling the explicitly-named partial per element with the element
@@ -450,27 +456,46 @@ pub fn classify_render_partial<'a>(
             _ => None,
         },
         [a, b] => {
+            if let ExprNode::Lit { value: Literal::Str { value: partial } } = &*a.node {
+                match &*b.node {
+                    ExprNode::Hash { entries, .. } => {
+                        // Shorthand locals (`render "comments/comment", :comment =>
+                        // c, :show_story => true`): Rails treats the whole hash as
+                        // locals, so it rides in `locals` for by-name binding —
+                        // record via the singular-of-dir convention, the rest at
+                        // their trailing extra-param positions. Dropping the
+                        // non-first entries lost /comments' show_story and /s's
+                        // show_tree_lines. `arg` stays for emitters that only
+                        // consume the first-entry convention.
+                        let arg = entries.first().map(|(_k, v)| v);
+                        return Some(RenderPartial::Named {
+                            partial: partial.as_str(),
+                            arg,
+                            locals: Some(entries),
+                            object: None,
+                        });
+                    }
+                    ExprNode::KeywordSplat { value } => {
+                        return Some(RenderPartial::NamedSplat {
+                            partial: partial.as_str(),
+                            hash: value,
+                        });
+                    }
+                    _ if (b.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                        || matches!(&*b.node, ExprNode::Send { method, .. } if method.as_str() == "merge") =>
+                    {
+                        return Some(RenderPartial::NamedSplat {
+                            partial: partial.as_str(),
+                            hash: b,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
             let ExprNode::Hash { entries, .. } = &*b.node else {
                 return None;
             };
-            let ExprNode::Lit { value: Literal::Str { value: partial } } = &*a.node else {
-                return classify_object_render_locals(a, entries, is_local, is_options_ivar);
-            };
-            // Shorthand locals (`render "comments/comment", :comment =>
-            // c, :show_story => true`): Rails treats the whole hash as
-            // locals, so it rides in `locals` for by-name binding —
-            // record via the singular-of-dir convention, the rest at
-            // their trailing extra-param positions. Dropping the
-            // non-first entries lost /comments' show_story and /s's
-            // show_tree_lines. `arg` stays for emitters that only
-            // consume the first-entry convention.
-            let arg = entries.first().map(|(_k, v)| v);
-            Some(RenderPartial::Named {
-                partial: partial.as_str(),
-                arg,
-                locals: Some(entries),
-                object: None,
-            })
+            classify_object_render_locals(a, entries, is_local, is_options_ivar)
         }
         _ => None,
     }

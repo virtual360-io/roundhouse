@@ -774,7 +774,26 @@ fn view_stream_name(streamables: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
                     // Rails' `to_param` of a Symbol or String is its text.
                     parts.push(Streamable::Text { value: arg.clone() });
                 } else {
-                    return None;
+                    // Arbitrary streamable expression (e.g. `row.container, :heartbeat`
+                    // where `container` is an association whose model class has a
+                    // different name): pack all non-option streamables into an Array so
+                    // runtime `Turbo::Streams::StreamName.stream_name_from` resolves
+                    // each element (`to_gid_param` for records, `to_s` otherwise).
+                    let elems: Vec<Expr> = streamables
+                        .iter()
+                        .filter(|a| !matches!(&*a.node, ExprNode::Hash { .. }))
+                        .map(|a| rewrite_helpers_in_expr(a, ctx))
+                        .collect();
+                    if elems.is_empty() {
+                        return None;
+                    }
+                    return Some(Expr::new(
+                        elems[0].span,
+                        ExprNode::Array {
+                            elements: elems,
+                            style: crate::expr::ArrayStyle::Brackets,
+                        },
+                    ));
                 }
             }
         }
