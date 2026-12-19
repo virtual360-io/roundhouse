@@ -1,4 +1,6 @@
 # frozen_string_literal: true
+require "digest"
+require "securerandom"
 
 # Active Storage's per-load string work, on the CRuby/JRuby trees.
 #
@@ -38,10 +40,10 @@ module ActiveStorage
       return true if persisted?
       data = @pending_upload_data
       if !data.nil?
-        @key = Blob.generate_key(@filename, data.bytesize) if @key.nil? || @key.empty?
+        @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, data.bytesize) : SecureRandom.base36(28) if @key.nil? || @key.empty?
         Blob.service.upload(@key, data)
       elsif @key.nil? || @key.empty?
-        @key = Blob.generate_key(@filename, @byte_size.to_i)
+        @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, @byte_size.to_i) : SecureRandom.base36(28)
       end
       @id = ActiveRecord.adapter.insert("active_storage_blobs", {
         "key" => @key,
@@ -229,17 +231,23 @@ module ActiveStorage
         _ = identify
         _ = record
         fname = filename.to_s
-        ctype = content_type.nil? ? ActiveStorage.content_type_for_filename(fname) : content_type.to_s
+        ctype = if !content_type.nil?
+          content_type.to_s
+        elsif ActiveStorage.respond_to?(:content_type_for_filename)
+          ActiveStorage.content_type_for_filename(fname)
+        else
+          "application/octet-stream"
+        end
         data = if io.is_a?(String)
           io
         else
           io.rewind if io.respond_to?(:rewind)
           io.read.to_s
         end
-        key = generate_key(fname, data.bytesize)
-        dims = ImageAnalyzer.dimensions(data, ctype)
+        key = respond_to?(:generate_key) ? generate_key(fname, data.bytesize) : SecureRandom.base36(28)
+        dims = defined?(ImageAnalyzer) && ImageAnalyzer.respond_to?(:dimensions) ? ImageAnalyzer.dimensions(data, ctype) : [0, 0]
         meta = metadata.is_a?(BlobMetadata) ? metadata : BlobMetadata.new(dims[0], dims[1])
-        checksum = compute_checksum(data)
+        checksum = Digest::MD5.base64digest(data)
         blob = Blob.new(0, key, fname, ctype, data.bytesize, meta, checksum)
         blob.instance_variable_set(:@pending_upload_data, data)
         blob

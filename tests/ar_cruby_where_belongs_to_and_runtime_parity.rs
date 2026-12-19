@@ -93,11 +93,15 @@ raise "dynamic where(user: u1)" unless Card.dynamic_filter({ user: u1 }).pluck(:
 raise "dynamic where(user: [u1, u2])" unless Card.dynamic_filter({ user: [u1, u2] }).order(:id).pluck(:id) == [c1.id, c2.id]
 raise "dynamic where(user: nil)" unless Card.dynamic_filter({ user: nil }).pluck(:id) == [c3.id]
 raise "where.not(user: u1)" unless Card.where.not({ user: u1 }).pluck(:id) == [c2.id]
+raise "find_by(user: u1)" unless Card.find_by({ user: u1 })&.id == c1.id
+raise "find_or_initialize_by(user: u1)" unless Card.find_or_initialize_by({ user: u1 }).id == c1.id
+raise "exists?(user: u1)" unless Card.exists?({ user: u1 })
 
 n1 = Notice.create!(subject_type: "Card", subject_id: c1.id, body: "for card")
 n2 = Notice.create!(subject_type: "User", subject_id: u1.id, body: "for user")
 raise "polymorphic where(subject: c1)" unless Notice.where({ subject: c1 }).pluck(:id) == [n1.id]
 raise "polymorphic where(subject: u1)" unless Notice.where({ subject: u1 }).pluck(:id) == [n2.id]
+raise "polymorphic find_by(subject: c1)" unless Notice.find_by({ subject: c1 })&.id == n1.id
 
 # 2. Instance #transaction, .polymorphic_name, .suppressing_turbo_broadcasts
 res = u1.transaction { Card.polymorphic_name }

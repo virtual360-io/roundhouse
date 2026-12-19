@@ -169,6 +169,21 @@ module ActiveRecord
       rh_shared_not(resolve_belongs_to_conditions(condition), *args)
     end
 
+    # `find_by`, `find_by!`, `find_or_initialize_by`, `find_or_create_by`, and
+    # `exists?` borrow a predicate through `add_condition` / `hash_conditions`,
+    # bypassing `where_args!`. Resolving here too covers every finder entry point.
+    alias_method :rh_shared_add_condition, :add_condition
+
+    def add_condition(condition, args, negate)
+      rh_shared_add_condition(resolve_belongs_to_conditions(condition), args, negate)
+    end
+
+    alias_method :rh_shared_hash_conditions, :hash_conditions
+
+    def hash_conditions(hash)
+      rh_shared_hash_conditions(resolve_belongs_to_conditions(hash))
+    end
+
     # Multi-statement grouped relations (`rel = Model.group(:a); rel.count(:b)`)
     # still lower to `count_of(:b)`; on CRuby, dispatch to `group_count_of`
     # instead of raising `NotImplementedError`.
