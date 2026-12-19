@@ -99,7 +99,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && let Some(Ty::Class { id, .. }) = &r.ty
             && id.0.as_str() != "ActionView::Helpers::FormBuilder"
             && descends_from_form_builder(app, id)
-            && method.as_str() != "object"
+            && !matches!(method.as_str(), "object" | "object_name")
             && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden(id, method.as_str()))
         {
             out.push(Diagnostic::unsupported(
@@ -1112,7 +1112,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
 
 /// Builder methods the view lowering serves outside
 /// `classify_form_builder_method`.
-const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object"];
+const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "object_name"];
 
 /// A `delegated_type` ingest did not expand (`ingest::delegated_type`
 /// fails closed on an option it does not model, or a `types:` list it

@@ -81,7 +81,7 @@ pub(in crate::analyze) fn register(
         // Rails 7.1 renamed the Action Text builder method (the guide
         // uses the new spelling) and `check_box`; both spellings live.
         "rich_textarea", "checkbox",
-        "id", "to_s",
+        "id", "object_name", "to_s",
     ] {
         form_builder.instance_methods.insert(Symbol::from(m), Ty::Str);
     }

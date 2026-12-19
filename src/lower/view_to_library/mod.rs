@@ -1060,10 +1060,17 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
+        let model_name = binding
+            .model_class
+            .as_ref()
+            .and_then(|class| ctx.model_param_keys.get(class))
+            .cloned()
+            .unwrap_or_else(|| binding.model_name.clone());
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
             &binding.form_local,
             &record_var,
+            &model_name,
         );
         rewritten = fold_defined_form_local(&rewritten, &binding.form_local);
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
@@ -1072,8 +1079,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         })).flatten();
         ctx.form_records.push(FormBuilderBinding {
             form_param: binding.form_local.clone(),
-            model_name: binding.model_class.as_ref().and_then(|class| ctx.model_param_keys.get(class)).cloned()
-                .unwrap_or_else(|| binding.model_name.clone()),
+            model_name,
             model_class: ctx.record_classes.get(&binding.record_local).cloned()
                 .or_else(|| ctx.i18n.model_class(&binding.model_name).map(str::to_owned)),
             record_var: record_var.clone(),
@@ -5388,6 +5394,15 @@ fn view_ivar_locals(view: &View, closure: &[Symbol], apart: &[String]) -> IvarLo
     if view_uses_tag_builder(&view.body) && !apart_owned.iter().any(|n| n == "tag") {
         apart_owned.push("tag".to_string());
     }
+    // An ivar `@account` must not share the local name of a local variable
+    // assigned (`account = @account.agent`) or bound as a block parameter
+    // (`|account|`) inside the template body, or the local clobbers `@account`
+    // for all subsequent `@account` reads in the same view.
+    for local_name in view_assigned_or_bound_locals(&view.body) {
+        if !apart_owned.iter().any(|n| n == &local_name) {
+            apart_owned.push(local_name);
+        }
+    }
     let mut taken: crate::det::HashSet<String> =
         locals.values().cloned().chain(apart_owned.iter().map(|n| crate::naming::safe_local(n))).collect();
     for name in &apart_owned {
@@ -5432,6 +5447,51 @@ fn view_uses_tag_builder(expr: &Expr) -> bool {
     }
     walk(expr, &mut found);
     found
+}
+
+fn view_assigned_or_bound_locals(expr: &Expr) -> Vec<String> {
+    fn walk(e: &Expr, out: &mut Vec<String>) {
+        let mut push = |name: &str| {
+            if !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+        };
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                push(name.as_str());
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        push(name.as_str());
+                    }
+                }
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+                for p in params {
+                    push(p.as_str());
+                }
+                if let Some(p) = rest_param {
+                    push(p.as_str());
+                }
+                for p in extra_params {
+                    push(p.name.as_str());
+                }
+                if let Some(p) = block_param {
+                    push(p.as_str());
+                }
+                for p in block_locals {
+                    push(p.as_str());
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    walk(expr, &mut out);
+    out
 }
 
 /// The locals of `view` that their same-named ivars must not read as
