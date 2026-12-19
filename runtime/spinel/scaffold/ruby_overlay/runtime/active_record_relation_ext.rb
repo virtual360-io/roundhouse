@@ -153,6 +153,22 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
 
+    # Rails' `FinderMethods#first(limit = nil)` and `#last(limit = nil)`:
+    # the shared runtime splits counted forms into `first_n` / `last_n` for
+    # strict targets, while dynamic call sites and tests invoke `first(n)` /
+    # `last(n)` directly on CRuby.
+    alias_method :rh_shared_first, :first
+
+    def first(limit = nil)
+      limit.nil? ? rh_shared_first : first_n(limit)
+    end
+
+    alias_method :rh_shared_last, :last
+
+    def last(limit = nil)
+      limit.nil? ? rh_shared_last : last_n(limit)
+    end
+
     # Rails resolves `belongs_to` association names passed to `where` / `find_by` /
     # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
     # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites

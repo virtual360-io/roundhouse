@@ -529,6 +529,16 @@ module ActiveRecord
       !selected.nil? && selected.key?(name.to_s)
     end
 
+    # Rails' `ActiveModel::Dirty` per-attribute change readers (`<col>_change_to_be_saved`
+    # and `<col>_previous_change`).
+    def attribute_change_to_be_saved(attr_name)
+      attribute_change(attr_name)
+    end
+
+    def attribute_previous_change(attr_name)
+      saved_change_to_attribute(attr_name)
+    end
+
     # Dynamic ActiveModel::Dirty column methods on CRuby for call sites (e.g.
     # views or helpers) that reach `<col>_in_database`, `<col>_was`, etc. on a
     # column whose dirty helper was not synthesized statically on the model.
@@ -537,6 +547,8 @@ module ActiveRecord
       ["_before_last_save", :attribute_before_last_save],
       ["_previously_changed?", :attribute_previously_changed?],
       ["_previously_was", :attribute_previously_was],
+      ["_change_to_be_saved", :attribute_change_to_be_saved],
+      ["_previous_change", :attribute_previous_change],
       ["_will_change!", :attribute_will_change!],
       ["_changed?", :attribute_changed?],
       ["_change", :attribute_change],

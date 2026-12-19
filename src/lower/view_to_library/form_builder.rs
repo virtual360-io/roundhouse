@@ -2771,11 +2771,16 @@ fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_nam
         lit_str(model_name.to_string()),
         Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: record_var.clone() }),
         template,
-        // Rails' `fields_for` hands the nested builder the form's `namespace:`.
+        // Rails' `fields_for` hands the nested builder the form's `namespace:`,
+        // and forms built by `form_with` default `allow_method_names_outside_object: true`.
         Expr::new(Span::synthetic(), ExprNode::Hash {
             entries: (!binding.id_prefix.is_empty())
                 .then(|| (lit_sym(Symbol::from("namespace")), lit_str(binding.id_prefix.clone())))
                 .into_iter()
+                .chain(std::iter::once((
+                    lit_sym(Symbol::from("allow_method_names_outside_object")),
+                    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+                )))
                 .collect(),
             kwargs: false,
         }),
