@@ -25,6 +25,8 @@ pub(super) const DIRTY_AFFIXES: &[(&str, &str)] = &[
     ("restore_", "!"),
     ("", "_will_change!"),
     ("", "_change"),
+    ("", "_change_to_be_saved"),
+    ("", "_previous_change"),
     ("", "_in_database"),
     ("saved_change_to_", ""),
     ("", "_before_last_save"),

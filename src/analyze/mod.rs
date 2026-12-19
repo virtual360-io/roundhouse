@@ -647,7 +647,13 @@ impl Analyzer {
                     t => Ty::Union { variants: vec![t.clone(), Ty::Nil].into() },
                 };
                 let read_ty = cls.instance_methods.get(name).cloned().unwrap_or_else(|| ty.clone());
-                for (affix, read) in [("_change", Ty::Untyped), ("_in_database", read_ty.clone()), ("_before_last_save", nilable(&read_ty))] {
+                for (affix, read) in [
+                    ("_change", Ty::Untyped),
+                    ("_change_to_be_saved", Ty::Untyped),
+                    ("_previous_change", Ty::Untyped),
+                    ("_in_database", read_ty.clone()),
+                    ("_before_last_save", nilable(&read_ty)),
+                ] {
                     cls.instance_methods.entry(Symbol::from(format!("{n}{affix}"))).or_insert(read);
                 }
                 cls.instance_methods

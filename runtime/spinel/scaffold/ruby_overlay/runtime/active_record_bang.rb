@@ -555,8 +555,9 @@ module ActiveRecord
       !selected.nil? && selected.key?(name.to_s)
     end
 
-    # Rails' `ActiveModel::Dirty` per-attribute change readers (`<col>_change_to_be_saved`
-    # and `<col>_previous_change`).
+    # Rails' `ActiveModel::Dirty` per-attribute change readers (`attribute_change_to_be_saved`
+    # and `attribute_previous_change`). Per-column `<col>_change_to_be_saved` and
+    # `<col>_previous_change` methods are synthesized directly by `model_to_library::schema`.
     def attribute_change_to_be_saved(attr_name)
       attribute_change(attr_name)
     end
@@ -573,8 +574,6 @@ module ActiveRecord
       ["_before_last_save", :attribute_before_last_save],
       ["_previously_changed?", :attribute_previously_changed?],
       ["_previously_was", :attribute_previously_was],
-      ["_change_to_be_saved", :attribute_change_to_be_saved],
-      ["_previous_change", :attribute_previous_change],
       ["_will_change!", :attribute_will_change!],
       ["_changed?", :attribute_changed?],
       ["_change", :attribute_change],
@@ -627,7 +626,6 @@ module ActiveRecord
       selected = @__selected_aliases
       (!selected.nil? && selected.key?(name.to_s)) || !_dirty_column_dispatch(name).nil? || super
     end
-
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
     # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
     # for serialized / rich-text columns like `ActionText::RichText#body`, or

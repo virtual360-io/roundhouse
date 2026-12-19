@@ -2960,6 +2960,8 @@ pub(crate) fn is_pending_change_spelling(name: &str) -> bool {
         || (name.starts_with("restore_") && name.ends_with('!'))
         || name.ends_with("_will_change!")
         || name.ends_with("_change")
+        || name.ends_with("_change_to_be_saved")
+        || name.ends_with("_previous_change")
         || name.ends_with("_in_database")
         || name.starts_with("saved_change_to_")
         || name.ends_with("_before_last_save")
@@ -2982,6 +2984,8 @@ fn pending_change_methods(col: &Column) -> Vec<(Symbol, &'static str, Ty)> {
         // `<col>_change`, `<col>_in_database`, `saved_change_to_<col>` and `<col>_before_last_save`: the pair pending,
         // the stored value, the last save's pair and the value before it.
         (Symbol::from(format!("{n}_change")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_change_to_be_saved")), "attribute_change", Ty::Untyped),
+        (Symbol::from(format!("{n}_previous_change")), "saved_change_to_attribute", Ty::Untyped),
         (Symbol::from(format!("{n}_in_database")), "attribute_in_database", Ty::Untyped),
         (Symbol::from(format!("saved_change_to_{n}")), "saved_change_to_attribute", Ty::Untyped),
         (Symbol::from(format!("{n}_before_last_save")), "attribute_before_last_save", Ty::Untyped),

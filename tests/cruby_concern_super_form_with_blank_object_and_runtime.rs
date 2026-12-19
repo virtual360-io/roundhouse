@@ -192,6 +192,14 @@ permitted = p_obj.permit(:x)
 raise "expected permitted" unless permitted.permitted?
 raise "expected to_h" unless permitted.to_h == { "x" => "1" }
 raise "expected as_json" unless p_obj.as_json == { "x" => "1", "nested" => { "y" => "2" } }
+merged = ActionController::Parameters.new(name: "Ada").permit(:name).merge(active: true)
+raise "expected merge to keep permitted" unless merged.permitted? && merged.to_h == { "name" => "Ada", "active" => true }
+nested_arr = ActionController::Parameters.new(items: [{ name: "A", admin: true }]).permit(items: [:name]).to_h
+raise "expected nested array permit, got #{nested_arr.inspect}" unless nested_arr == { "items" => [{ "name" => "A" }] }
+ts = Time.utc(2026, 5, 6)
+dt = Date.new(2026, 5, 6)
+scalar_dates = ActionController::Parameters.new(at: ts, on: dt).permit(:at, :on).to_h
+raise "expected Time/Date permitted scalars, got #{scalar_dates.inspect}" unless scalar_dates == { "at" => ts, "on" => dt }
 
 puts "cruby_wave8_ok"
 "##;
@@ -208,6 +216,11 @@ fn cruby_concern_super_form_with_blank_object_and_runtime_parity() {
         .write("app/controllers/super_probes_controller.rb", SUPER_CONTROLLER)
         .write("app/controllers/sub_super_probes_controller.rb", SUB_SUPER_CONTROLLER)
         .write("app/models/sentinel_probe.rb", SENTINEL_MODEL)
+        .edit(
+            "app/models/article.rb",
+            "  has_many :comments, dependent: :destroy\n",
+            "  has_many :comments, dependent: :destroy\n  def dirty_pairs\n    [title_change_to_be_saved, title_previous_change]\n  end\n",
+        )
         .write("app/helpers/outside_field_builder.rb", CUSTOM_BUILDER)
         .write("app/controllers/outside_forms_controller.rb", FORM_CONTROLLER)
         .write("app/views/outside_forms/show.html.erb", FORM_VIEW)

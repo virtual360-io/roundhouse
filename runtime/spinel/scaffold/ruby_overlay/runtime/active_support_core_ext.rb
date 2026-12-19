@@ -1486,7 +1486,9 @@ module ActionController
 
       def merge(other)
         other_h = other.is_a?(Parameters) ? other.to_unsafe_h : other.to_h
-        self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
+        sub = self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
+        sub.permit! if @permitted
+        sub
       end
 
       def require(key)
@@ -1508,8 +1510,16 @@ module ActionController
               val = @parameters[ks]
               if v.is_a?(Array) && v.empty? && val.is_a?(Array)
                 out[ks] = val.select { |item| scalar?(item) }
+              elsif v.is_a?(Array) && val.is_a?(Array)
+                out[ks] = val.filter_map { |item| item.is_a?(Parameters) ? item.permit(*v) : nil }
               elsif v.is_a?(Array) && val.is_a?(Parameters)
                 out[ks] = val.permit(*v)
+              elsif v.is_a?(Hash) && v.empty? && val.is_a?(Parameters)
+                sub = self.class.new(val.to_unsafe_h)
+                sub.permit!
+                out[ks] = sub
+              elsif v.is_a?(Hash) && val.is_a?(Array)
+                out[ks] = val.filter_map { |item| item.is_a?(Parameters) ? item.permit(v) : nil }
               elsif v.is_a?(Hash) && val.is_a?(Parameters)
                 out[ks] = val.permit(v)
               end
@@ -1554,7 +1564,13 @@ module ActionController
       private
 
       def scalar?(v)
-        v.nil? || v.is_a?(String) || v.is_a?(Symbol) || v.is_a?(Numeric) || v == true || v == false
+        return true if v.nil? || v.is_a?(String) || v.is_a?(Symbol) || v.is_a?(Numeric) || v == true || v == false
+        return true if v.is_a?(Time) || v.is_a?(IO)
+        return true if defined?(Date) && v.is_a?(Date)
+        return true if defined?(StringIO) && v.is_a?(StringIO)
+        return true if defined?(ActionDispatch::Http::UploadedFile) && v.is_a?(ActionDispatch::Http::UploadedFile)
+        return true if defined?(Rack::Test::UploadedFile) && v.is_a?(Rack::Test::UploadedFile)
+        false
       end
 
       def convert_value(v)
