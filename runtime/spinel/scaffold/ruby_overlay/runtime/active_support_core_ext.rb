@@ -242,6 +242,18 @@ class String
     end
   end
 
+  # AS `upcase_first` / `downcase_first` for receivers inference could not
+  # prove a String; typed String calls lower directly to `ActiveSupport.upcase_first`.
+  def upcase_first
+    return +"" if empty?
+    self[0].upcase + self[1..].to_s
+  end
+
+  def downcase_first
+    return +"" if empty?
+    self[0].downcase + self[1..].to_s
+  end
+
   # AS `parameterize`: downcase, squash non-alphanumerics to the
   # separator, collapse runs, trim edges. (No transliteration pass —
   # the corpus titles are ASCII; non-ASCII chars drop like Rails'

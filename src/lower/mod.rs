@@ -1329,6 +1329,11 @@ pub(crate) fn for_each_test_body(
             f(&mut t.body);
         }
         for h in &mut tm.helpers {
+            for p in &mut h.params {
+                if let Some(default) = &mut p.default {
+                    f(default);
+                }
+            }
             f(&mut h.body);
         }
     }
