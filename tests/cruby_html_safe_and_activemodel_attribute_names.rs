@@ -49,6 +49,35 @@ end
   attribute :title, :string
   attribute :interval_minutes, :integer
   attribute :active, :boolean
+
+  def interval_minutes=(v)
+    @interval_minutes = v.to_i
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/custom_names_base.rb",
+            r#"class CustomNamesBase
+  include ActiveModel::Model
+  include ActiveModel::Attributes
+
+  attribute :a, :string
+
+  def self.attribute_names
+    [ "custom_class" ]
+  end
+
+  def attribute_names
+    [ "custom_instance" ]
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/custom_names_child.rb",
+            r#"class CustomNamesChild < CustomNamesBase
+  attribute :b, :string
 end
 "#,
         )
@@ -86,6 +115,12 @@ end
   def unsafe_body(article)
     wrap_if_safe(article.title.to_s)
   end
+
+  def mutated_buffer_body(article)
+    s = "".html_safe
+    s << article.title.to_s
+    s
+  end
 end
 "##,
         )
@@ -102,6 +137,7 @@ end
             "app/views/articles/show.html.erb",
             r#"<section class="rich"><%= Timing.span { rich_body(@article) } %></section>
 <section class="unsafe"><%= Timing.span { unsafe_body(@article) } %></section>
+<section class="mutated"><%= Timing.span { mutated_buffer_body(@article) } %></section>
 "#,
         )
         .write(
@@ -115,11 +151,18 @@ class ArticlesControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, '<section class="rich"><div class="wrapped"><p>hello</p></div></section>'
     assert_includes response.body, '<section class="unsafe">&lt;b&gt;unsafe&lt;/b&gt;</section>'
+    assert_includes response.body, '<section class="mutated">&lt;b&gt;unsafe&lt;/b&gt;</section>'
 
     refute nil.html_safe?
     refute "plain".html_safe?
     assert "<b>ok</b>".html_safe.html_safe?
     assert 42.html_safe?
+
+    buf = "<div>".html_safe
+    buf << "<b>x</b>"
+    buf.safe_concat("</div>")
+    assert_equal "<div>&lt;b&gt;x&lt;/b&gt;</div>", buf
+    assert buf.html_safe?
   end
 
   test "ActiveModel::Attributes classes expose class and instance attribute_names" do
@@ -128,6 +171,8 @@ class ArticlesControllerTest < ActionDispatch::IntegrationTest
     assert_equal [ "code", "count" ], PlainAttrs.attribute_names
     assert_equal [ "code", "count" ], PlainAttrs.new.attribute_names
     assert_equal [ "id", "title", "body", "preview_label" ], Article.attribute_names
+    assert_equal [ "custom_class" ], CustomNamesChild.attribute_names
+    assert_equal [ "custom_instance" ], CustomNamesChild.new.attribute_names
   end
 end
 "#,

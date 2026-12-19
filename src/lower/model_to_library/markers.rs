@@ -880,6 +880,7 @@ pub(super) fn source_defines_reader(model: &Model, name: &Symbol) -> bool {
 pub(super) fn push_attribute_api_methods(
     methods: &mut Vec<MethodDef>,
     model: &Model,
+    models: &[Model],
     runtime_relation: super::RuntimeRelation,
     table: Option<&crate::schema::Table>,
 ) {
@@ -1194,14 +1195,28 @@ pub(super) fn push_attribute_api_methods(
             });
         }
     }
-    if !decls.is_empty() && !is_abstract_class(model) {
+    let declared_names: Vec<Symbol> = model
+        .body
+        .iter()
+        .filter_map(|item| {
+            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                return None;
+            };
+            if method.as_str() != "attribute" {
+                return None;
+            }
+            attribute_api_decl(args).map(|d| d.name.clone())
+        })
+        .collect();
+    if !declared_names.is_empty() && !is_abstract_class(model) {
         let mut names: Vec<String> = Vec::new();
         if let Some(t) = table {
             for col in &t.columns {
                 names.push(col.name.as_str().to_string());
             }
         }
-        for (name, _) in &decls {
+        for name in &declared_names {
             let s = name.as_str();
             if !names.iter().any(|existing| existing == s) {
                 names.push(s.to_string());
@@ -1226,13 +1241,36 @@ pub(super) fn push_attribute_api_methods(
             )
         };
         let array_ty = || Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let ancestor_defines_attr_names = |recv: MethodReceiver| -> bool {
+            let mut visited = crate::det::HashSet::default();
+            let mut cur = model.parent.as_ref();
+            while let Some(parent_id) = cur {
+                if !visited.insert(parent_id.0.as_str()) {
+                    break;
+                }
+                let Some(parent_model) = models.iter().find(|m| {
+                    m.name.0.as_str().trim_start_matches("::") == parent_id.0.as_str().trim_start_matches("::")
+                }) else {
+                    break;
+                };
+                if parent_model.body.iter().any(|item| {
+                    matches!(item, ModelBodyItem::Method { method, .. }
+                        if method.receiver == recv && method.name.as_str() == "attribute_names")
+                }) {
+                    return true;
+                }
+                cur = parent_model.parent.as_ref();
+            }
+            false
+        };
         let defines_class_attr_names = methods
             .iter()
             .any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "attribute_names")
             || model.body.iter().any(|item| {
                 matches!(item, ModelBodyItem::Method { method, .. }
                     if method.receiver == MethodReceiver::Class && method.name.as_str() == "attribute_names")
-            });
+            })
+            || ancestor_defines_attr_names(MethodReceiver::Class);
         if !defines_class_attr_names {
             methods.push(MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,
@@ -1258,7 +1296,8 @@ pub(super) fn push_attribute_api_methods(
             || model.body.iter().any(|item| {
                 matches!(item, ModelBodyItem::Method { method, .. }
                     if method.receiver == MethodReceiver::Instance && method.name.as_str() == "attribute_names")
-            });
+            })
+            || ancestor_defines_attr_names(MethodReceiver::Instance);
         if table.is_none() && !defines_inst_attr_names {
             methods.push(MethodDef {
                 visibility: crate::dialect::MethodVisibility::Public,

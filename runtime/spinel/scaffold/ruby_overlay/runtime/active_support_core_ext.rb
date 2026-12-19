@@ -134,7 +134,40 @@ class SafeString < String
 
   # Rails' `SafeBuffer#safe_concat`: appended as it is, the buffer still safe.
   def safe_concat(value)
-    concat(value.to_s)
+    String.instance_method(:concat).bind_call(self, value.to_s)
+  end
+
+  # Rails' `SafeBuffer#<<` / `concat` / `replace` / `insert` / `prepend` / `[]=`:
+  # escape untrusted writes while the buffer is safe, matching `safe_string_spinel.rb`.
+  def <<(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def concat(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def replace(other)
+    return super unless html_safe?
+    super(ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def insert(index, other)
+    return super unless html_safe?
+    super(index, ActionView::ViewHelpers.html_escape(other))
+  end
+
+  def prepend(*others)
+    return super unless html_safe?
+    super(*others.map { |o| ActionView::ViewHelpers.html_escape(o) })
+  end
+
+  def []=(*args)
+    return super unless html_safe?
+    val = args.pop
+    super(*args, ActionView::ViewHelpers.html_escape(val))
   end
 
   # Rails' `SafeBuffer#+`: still safe, the other side escaped unless it is safe too (a builder's `label + text_field`).
