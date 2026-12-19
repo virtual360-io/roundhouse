@@ -303,128 +303,7 @@ fn ingest_test_class(
                 exprs: teardowns.into_iter().rev().collect(),
             },
         );
-        let syn = Span::synthetic();
-        let super_call = || {
-            Expr::new(
-                syn,
-                ExprNode::Super { args: Some(Vec::new()) },
-            )
-        };
-        let own = helpers.iter().position(|m| m.name.as_str() == "teardown");
-        let (name_span, body) = match own.map(|i| helpers.remove(i)) {
-            Some(m) => {
-                // def teardown
-                //   __teardown_super_ran = false
-                //   begin
-                //     own  # Super sites set the flag then call super
-                //   ensure
-                //     begin
-                //       blocks
-                //     ensure
-                //       super() unless __teardown_super_ran
-                //     end
-                //   end
-                // end
-                let flag = Symbol::from("__teardown_super_ran");
-                let flag_lit = |value: bool| {
-                    Expr::new(syn, ExprNode::Lit { value: Literal::Bool { value } })
-                };
-                let flag_var = || {
-                    Expr::new(
-                        syn,
-                        ExprNode::Var {
-                            id: VarId(0),
-                            name: flag.clone(),
-                        },
-                    )
-                };
-                let assign_flag = |value: bool| {
-                    Expr::new(
-                        syn,
-                        ExprNode::Assign {
-                            target: LValue::Var {
-                                id: VarId(0),
-                                name: flag.clone(),
-                            },
-                            value: flag_lit(value),
-                        },
-                    )
-                };
-                let mut own_body = m.body;
-                mark_teardown_super_ran(&mut own_body, &flag);
-                let fallback_super = Expr::new(
-                    syn,
-                    ExprNode::If {
-                        cond: flag_var(),
-                        then_branch: Expr::new(syn, ExprNode::Lit { value: Literal::Nil }),
-                        else_branch: super_call(),
-                    },
-                );
-                let blocks_then_super = Expr::new(
-                    syn,
-                    ExprNode::BeginRescue {
-                        body: blocks,
-                        rescues: Vec::new(),
-                        else_branch: None,
-                        ensure: Some(Box::new(fallback_super)),
-                        implicit: false,
-                    },
-                );
-                (
-                    m.name_span,
-                    Expr::new(
-                        syn,
-                        ExprNode::BeginRescue {
-                            body: Expr::new(
-                                syn,
-                                ExprNode::Seq {
-                                    exprs: vec![assign_flag(false), own_body],
-                                },
-                            ),
-                            rescues: Vec::new(),
-                            else_branch: None,
-                            ensure: Some(Box::new(blocks_then_super)),
-                            implicit: true,
-                        },
-                    ),
-                )
-            }
-            None => (
-                Span::synthetic(),
-                // def teardown
-                //   blocks
-                // ensure
-                //   super()
-                // end
-                Expr::new(
-                    Span::synthetic(),
-                    ExprNode::BeginRescue {
-                        body: blocks,
-                        rescues: Vec::new(),
-                        else_branch: None,
-                        ensure: Some(Box::new(super_call())),
-                        implicit: true,
-                    },
-                ),
-            ),
-        };
-        helpers.push(MethodDef {
-            name_span,
-            name: Symbol::from("teardown"),
-            receiver: crate::dialect::MethodReceiver::Instance,
-            visibility: crate::dialect::MethodVisibility::Public,
-            params: Vec::new(),
-            unsupported_formals: None,
-            has_anonymous_block: false,
-            body,
-            signature: None,
-            effects: crate::effect::EffectSet::default(),
-            enclosing_class: Some(name.0.clone()),
-            kind: crate::dialect::AccessorKind::Method,
-            is_async: false,
-            mutates_self: false,
-            block_param: None,
-        });
+        wrap_teardown_blocks(&mut helpers, &name, blocks);
     }
 
     // Top-level helper classes (e.g. `class Article < ActiveRecord::
@@ -946,6 +825,144 @@ pub fn ingest_test_case_setup(source: &[u8], file: &str) -> IngestResult<Option<
         return Ok(Some(Expr::new(Span::synthetic(), ExprNode::Seq { exprs })));
     }
     Ok(None)
+}
+
+/// App-wide `teardown do … end` blocks declared on `ActiveSupport::TestCase`
+/// inside `test/test_helper.rb`, in reverse (ActiveSupport LIFO) order.
+pub fn ingest_test_case_teardown(source: &[u8], file: &str) -> IngestResult<Option<Expr>> {
+    let result = super::prism::parse(source, file);
+    let root = result.node();
+    let mut classes: Vec<ScopedClass<'_>> = Vec::new();
+    collect_top_level_classes(&root, &[], &mut classes);
+    let mut teardowns: Vec<Expr> = Vec::new();
+    for (_, class) in classes {
+        let Some(path) = class_name_path(&class) else { continue };
+        if path.last().map(String::as_str) != Some("TestCase") {
+            continue;
+        }
+        let Some(body) = class.body() else { continue };
+        for stmt in flatten_statements(body) {
+            if let Some(found) = ingest_teardown_block(&stmt, file)? {
+                teardowns.push(found);
+            }
+        }
+    }
+    if teardowns.is_empty() {
+        return Ok(None);
+    }
+    teardowns.reverse();
+    Ok(Some(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: teardowns })))
+}
+
+/// Wrap `blocks` into `def teardown` on `helpers`, preserving any existing
+/// `def teardown` (running `own` before `blocks`, and `super()` once in an
+/// `ensure` clause — matching ActiveSupport/Minitest teardown semantics).
+pub(crate) fn wrap_teardown_blocks(helpers: &mut Vec<MethodDef>, class_name: &ClassId, blocks: Expr) {
+    let syn = Span::synthetic();
+    let super_call = || {
+        Expr::new(
+            syn,
+            ExprNode::Super { args: Some(Vec::new()) },
+        )
+    };
+    let own = helpers.iter().position(|m| m.name.as_str() == "teardown");
+    let (name_span, body) = match own.map(|i| helpers.remove(i)) {
+        Some(m) => {
+            let flag = Symbol::from("__teardown_super_ran");
+            let flag_lit = |value: bool| {
+                Expr::new(syn, ExprNode::Lit { value: Literal::Bool { value } })
+            };
+            let flag_var = || {
+                Expr::new(
+                    syn,
+                    ExprNode::Var {
+                        id: VarId(0),
+                        name: flag.clone(),
+                    },
+                )
+            };
+            let assign_flag = |value: bool| {
+                Expr::new(
+                    syn,
+                    ExprNode::Assign {
+                        target: LValue::Var {
+                            id: VarId(0),
+                            name: flag.clone(),
+                        },
+                        value: flag_lit(value),
+                    },
+                )
+            };
+            let mut own_body = m.body;
+            mark_teardown_super_ran(&mut own_body, &flag);
+            let fallback_super = Expr::new(
+                syn,
+                ExprNode::If {
+                    cond: flag_var(),
+                    then_branch: Expr::new(syn, ExprNode::Lit { value: Literal::Nil }),
+                    else_branch: super_call(),
+                },
+            );
+            let blocks_then_super = Expr::new(
+                syn,
+                ExprNode::BeginRescue {
+                    body: blocks,
+                    rescues: Vec::new(),
+                    else_branch: None,
+                    ensure: Some(Box::new(fallback_super)),
+                    implicit: false,
+                },
+            );
+            (
+                m.name_span,
+                Expr::new(
+                    syn,
+                    ExprNode::BeginRescue {
+                        body: Expr::new(
+                            syn,
+                            ExprNode::Seq {
+                                exprs: vec![assign_flag(false), own_body],
+                            },
+                        ),
+                        rescues: Vec::new(),
+                        else_branch: None,
+                        ensure: Some(Box::new(blocks_then_super)),
+                        implicit: true,
+                    },
+                ),
+            )
+        }
+        None => (
+            Span::synthetic(),
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::BeginRescue {
+                    body: blocks,
+                    rescues: Vec::new(),
+                    else_branch: None,
+                    ensure: Some(Box::new(super_call())),
+                    implicit: true,
+                },
+            ),
+        ),
+    };
+    helpers.push(MethodDef {
+        name_span,
+        name: Symbol::from("teardown"),
+        receiver: crate::dialect::MethodReceiver::Instance,
+        visibility: crate::dialect::MethodVisibility::Public,
+        params: Vec::new(),
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        body,
+        signature: None,
+        effects: crate::effect::EffectSet::default(),
+        enclosing_class: Some(class_name.0.clone()),
+        kind: crate::dialect::AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    });
 }
 
 /// Rewrite every `super` in a teardown body to set `__teardown_super_ran`

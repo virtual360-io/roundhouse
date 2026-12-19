@@ -1492,7 +1492,8 @@ class TestBase
   # re-enables; for now this works under CRuby.
   def assert_match(pattern, value, msg = nil)
     raise(msg || "assert_match: expected non-nil") if value.nil?
-    return if value =~ pattern
+    matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
+    return if value =~ matcher
     raise(msg || "assert_match failed: expected #{value.inspect} to match #{pattern.inspect}")
   end
 
@@ -1502,7 +1503,8 @@ class TestBase
   # asserts a link preview's off-host image is NOT on the page.
   def assert_no_match(pattern, value, msg = nil)
     raise(msg || "assert_no_match: expected non-nil") if value.nil?
-    return unless value =~ pattern
+    matcher = pattern.is_a?(String) ? Regexp.new(Regexp.escape(pattern)) : pattern
+    return unless value =~ matcher
     raise(msg || "assert_no_match failed: expected #{value.inspect} not to match #{pattern.inspect}")
   end
 
