@@ -796,16 +796,11 @@ thread_local! {
     static ALLOW_LEADING_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-fn with_guard_tail<T>(allow: bool, f: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ALLOW_LEADING_GUARD.with(|c| c.set(self.0));
-        }
-    }
+fn ingest_expr_tail(node: &Node<'_>, file: &str, allow: bool) -> IngestResult<Expr> {
     let prev = ALLOW_LEADING_GUARD.with(|c| c.replace(allow));
-    let _reset = Reset(prev);
-    f()
+    let result = ingest_expr(node, file);
+    ALLOW_LEADING_GUARD.with(|c| c.set(prev));
+    result
 }
 
 /// The statements `nodes` of one statement list, ingested in order.
@@ -832,7 +827,7 @@ fn ingest_statement_list(
                 exprs.push(binding);
             }
         }
-        let mut expr = with_guard_tail(tail && idx == last_idx, || ingest_expr(child, file))?;
+        let mut expr = ingest_expr_tail(child, file, tail && idx == last_idx)?;
         if let Some(pe) = prev_end {
             let from = pe - block_start;
             let to = child_start - block_start;
@@ -1159,34 +1154,46 @@ fn ingest_written_value(
 /// Call sites that claim a default or other recovered value use this so
 /// a survey recovery cannot be mistaken for a successful parse.
 pub(super) fn ingest_expr_strict(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
-    if !takes_trailing_ascription(node) {
-        return ingest_expr_node(node, file);
-    }
-    // `x || y #: T`: both `y` and the OrNode share the same end offset.
-    // Only the outermost eligible expression may consume the comment.
-    let end = node.location().end_offset();
-    let outermost = super::type_ascription::push_trailing_ascription_claim(end);
-    // Drop-guard: ingest paths can panic (`expect` in constant_id_str);
-    // a skipped pop would leave a stale end on the thread-local stack
-    // and silently drop later trailing `#:` ascriptions at that offset.
-    struct PopClaim;
-    impl Drop for PopClaim {
-        fn drop(&mut self) {
-            super::type_ascription::pop_trailing_ascription_claim();
+    // Reset to `false` by default so every non-tail sub-expression (blocks,
+    // loops, call args, assignments, etc.) preserves bare `return if` guards;
+    // only tail-propagating control-flow arms restore `tail` for their branches.
+    // Performed in this small wrapper rather than inside `ingest_expr_node` to
+    // avoid inflating the recursive stack frame in debug builds.
+    let tail = ALLOW_LEADING_GUARD.with(|c| c.replace(false));
+    let result = if !takes_trailing_ascription(node) {
+        ingest_expr_node(node, file, tail)
+    } else {
+        // `x || y #: T`: both `y` and the OrNode share the same end offset.
+        // Only the outermost eligible expression may consume the comment.
+        let end = node.location().end_offset();
+        let outermost = super::type_ascription::push_trailing_ascription_claim(end);
+        // Drop-guard: ingest paths can panic (`expect` in constant_id_str);
+        // a skipped pop would leave a stale end on the thread-local stack
+        // and silently drop later trailing `#:` ascriptions at that offset.
+        struct PopClaim;
+        impl Drop for PopClaim {
+            fn drop(&mut self) {
+                super::type_ascription::pop_trailing_ascription_claim();
+            }
         }
-    }
-    let expr = {
-        let _pop = PopClaim;
-        ingest_expr_node(node, file)
-    }?;
-    if !outermost {
-        return Ok(expr);
-    }
-    Ok(super::type_ascription::ascribe_trailing(
-        expr,
-        super::type_ascription::trailing_ascription(file, end),
-        &node.location(),
-    ))
+        let expr = {
+            let _pop = PopClaim;
+            ingest_expr_node(node, file, tail)
+        };
+        expr.map(|expr| {
+            if !outermost {
+                expr
+            } else {
+                super::type_ascription::ascribe_trailing(
+                    expr,
+                    super::type_ascription::trailing_ascription(file, end),
+                    &node.location(),
+                )
+            }
+        })
+    };
+    ALLOW_LEADING_GUARD.with(|c| c.set(tail));
+    result
 }
 
 /// A string literal naming this source file's own location (`__FILE__`,
@@ -1197,18 +1204,7 @@ fn source_file_path_lit(span: Span, path: String) -> Expr {
     lit
 }
 
-fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
-    struct GuardTailReset(bool);
-    impl Drop for GuardTailReset {
-        fn drop(&mut self) {
-            ALLOW_LEADING_GUARD.with(|c| c.set(self.0));
-        }
-    }
-    // Reset to `false` by default so every non-tail sub-expression (blocks,
-    // loops, call args, assignments, etc.) preserves bare `return if` guards;
-    // only tail-propagating control-flow arms restore `tail` for their branches.
-    let tail = ALLOW_LEADING_GUARD.with(|c| c.replace(false));
-    let _guard_tail_reset = GuardTailReset(tail);
+fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Expr> {
 
     // Byte offsets into the text registered for `file` (the exact text
     // prism is parsing). FileId(0) when the entry point didn't
@@ -1942,14 +1938,14 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             let if_node = n.as_if_node().unwrap();
             let cond = ingest_expr(&if_node.predicate(), file)?;
             let then_branch = match if_node.statements() {
-                Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let else_branch = match if_node.subsequent() {
                 Some(sub) => {
                     if let Some(else_node) = sub.as_else_node() {
                         match else_node.statements() {
-                            Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                            Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                             None => Expr::new(
                                 Span::synthetic(),
                                 ExprNode::Seq { exprs: vec![] },
@@ -1957,7 +1953,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                         }
                     } else {
                         // elsif — recurse as nested if.
-                        with_guard_tail(tail, || ingest_expr(&sub, file))?
+                        ingest_expr_tail(&sub, file, tail)?
                     }
                 }
                 None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
@@ -2499,12 +2495,12 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             // In Prism, `unless`'s `statements()` is the "when false" body
             // and `consequent()` (if present) is the `else` body.
             let when_false = match u.statements() {
-                Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let when_true = match u.else_clause() {
                 Some(else_node) => match else_node.statements() {
-                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
                 },
                 None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
@@ -2562,7 +2558,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             let b = n.as_begin_node().unwrap();
             let body_tail = tail && b.else_clause().is_none();
             let body = match b.statements() {
-                Some(s) => with_guard_tail(body_tail, || ingest_expr(&s.as_node(), file))?,
+                Some(s) => ingest_expr_tail(&s.as_node(), file, body_tail)?,
                 None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
             };
             let mut rescues: Vec<crate::expr::RescueClause> = Vec::new();
@@ -2582,7 +2578,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                             .map(|lvt| Symbol::from(constant_id_str(&lvt.name())))
                     });
                     let rc_body = match current_rc.statements() {
-                        Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                        Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                         None => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![] }),
                     };
                     rescues.push(crate::expr::RescueClause {
@@ -2598,7 +2594,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             let else_branch = match b.else_clause() {
                 Some(e) => match e.statements() {
-                    Some(s) => Some(Box::new(with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?)),
+                    Some(s) => Some(Box::new(ingest_expr_tail(&s.as_node(), file, tail)?)),
                     None => None,
                 },
                 None => None,
@@ -3079,7 +3075,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     message: format!("unsupported case condition (expected when): {cond:?}"),
                 })?;
                 let body = match when.statements() {
-                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 let patterns = when.conditions();
@@ -3101,7 +3097,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             if let Some(else_clause) = case.else_clause() {
                 let body = match else_clause.statements() {
-                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 arms.push(Arm { pattern: Pattern::Wildcard, guard: None, body });
@@ -3133,7 +3129,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
                     message: format!("unsupported case/in condition (expected in): {cond:?}"),
                 })?;
                 let body = match in_node.statements() {
-                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 };
                 let (pattern, guard) = ingest_pattern_with_guard(&in_node.pattern(), file)?;
@@ -3141,7 +3137,7 @@ fn ingest_expr_node(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
             }
             let else_body = match case.else_clause() {
                 Some(else_clause) => Some(match else_clause.statements() {
-                    Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+                    Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
                     None => Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
                 }),
                 None => None,
@@ -5104,7 +5100,7 @@ fn ingest_condition_ladder(
     // Innermost fallback: the `else` body, or `nil` — a scrutinee-less
     // `case` with no matching `when` and no `else` evaluates to nil.
     let mut chain = match case.else_clause().and_then(|e| e.statements()) {
-        Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+        Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
         None => nil_expr(),
     };
     let clauses: Vec<_> = case.conditions().iter().collect();
@@ -5114,7 +5110,7 @@ fn ingest_condition_ladder(
             message: format!("unsupported case condition (expected when): {clause:?}"),
         })?;
         let body = match when.statements() {
-            Some(s) => with_guard_tail(tail, || ingest_expr(&s.as_node(), file))?,
+            Some(s) => ingest_expr_tail(&s.as_node(), file, tail)?,
             None => nil_expr(),
         };
         let mut test: Option<Expr> = None;

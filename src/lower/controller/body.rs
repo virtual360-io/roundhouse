@@ -322,6 +322,17 @@ fn unwrap_respond_to_inner(
     breadth: FormatBreadth,
     ctx: ActionFormats<'_>,
 ) -> Expr {
+    let mut out = expr.clone();
+    unwrap_respond_to_in_place(&mut out, with_format_dispatch, breadth, ctx);
+    out
+}
+
+fn unwrap_respond_to_in_place(
+    expr: &mut Expr,
+    with_format_dispatch: bool,
+    breadth: FormatBreadth,
+    ctx: ActionFormats<'_>,
+) {
     // Top-level `respond_to` with a block — replace the whole Send
     // with its flattened body. This short-circuits the structural
     // recursion so we don't re-enter the respond_to's Send/Lambda
@@ -339,131 +350,21 @@ fn unwrap_respond_to_inner(
                          write would land on the action's own `format` local"
                     ),
                 );
-                return expr.clone();
+                return;
             }
             let renamed = rename_format_binding(block);
             let lambda_body = unwrap_lambda(&renamed);
-            if with_format_dispatch && breadth.negotiates {
-                return flatten_negotiated(lambda_body, breadth, ctx);
-            }
-            return flatten_respond_to_body(lambda_body, with_format_dispatch, breadth, ctx);
-        }
-    }
-    let recurse = |e: &Expr| unwrap_respond_to_inner(e, with_format_dispatch, breadth, ctx);
-    let new_node = match &*expr.node {
-        ExprNode::Seq { exprs } => ExprNode::Seq {
-            exprs: exprs.iter().map(&recurse).collect(),
-        },
-        ExprNode::If { cond, then_branch, else_branch } => ExprNode::If {
-            cond: recurse(cond),
-            then_branch: recurse(then_branch),
-            else_branch: recurse(else_branch),
-        },
-        ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(&recurse),
-            method: method.clone(),
-            args: args.iter().map(&recurse).collect(),
-            block: block.as_ref().map(&recurse),
-            parenthesized: *parenthesized,
-        },
-        ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
-            op: *op,
-            surface: *surface,
-            left: recurse(left),
-            right: recurse(right),
-        },
-        ExprNode::Lambda { rest_param, extra_params, params, block_param, block_locals, body, block_style } => ExprNode::Lambda { rest_param: rest_param.clone(), extra_params: extra_params.clone(),
-            params: params.clone(),
-            block_param: block_param.clone(),
-            block_locals: block_locals.clone(),
-            body: recurse(body),
-            block_style: *block_style,
-        },
-        ExprNode::Assign { target, value } => {
-            let new_target = match target {
-                LValue::Attr { recv, name } => LValue::Attr {
-                    recv: recurse(recv),
-                    name: name.clone(),
-                },
-                LValue::Index { recv, index } => LValue::Index {
-                    recv: recurse(recv),
-                    index: recurse(index),
-                },
-                other => other.clone(),
+            *expr = if with_format_dispatch && breadth.negotiates {
+                flatten_negotiated(lambda_body, breadth, ctx)
+            } else {
+                flatten_respond_to_body(lambda_body, with_format_dispatch, breadth, ctx)
             };
-            ExprNode::Assign {
-                target: new_target,
-                value: recurse(value),
-            }
+            return;
         }
-        ExprNode::Array { elements, style } => ExprNode::Array {
-            elements: elements.iter().map(&recurse).collect(),
-            style: *style,
-        },
-        ExprNode::Hash { entries, kwargs } => ExprNode::Hash {
-            entries: entries
-                .iter()
-                .map(|(k, v)| (recurse(k), recurse(v)))
-                .collect(),
-            kwargs: *kwargs,
-        },
-        ExprNode::BeginRescue { body, rescues, else_branch, ensure, implicit } => ExprNode::BeginRescue {
-            body: recurse(body),
-            rescues: rescues
-                .iter()
-                .map(|r| crate::expr::RescueClause {
-                    classes: r.classes.iter().map(&recurse).collect(),
-                    binding: r.binding.clone(),
-                    body: recurse(&r.body),
-                })
-                .collect(),
-            else_branch: else_branch.as_ref().map(|e| Box::new(recurse(e))),
-            ensure: ensure.as_ref().map(|e| Box::new(recurse(e))),
-            implicit: *implicit,
-        },
-        ExprNode::Return { value } => ExprNode::Return {
-            value: recurse(value),
-        },
-        ExprNode::Case { scrutinee, arms } => ExprNode::Case {
-            scrutinee: recurse(scrutinee),
-            arms: arms
-                .iter()
-                .map(|a| crate::expr::Arm {
-                    pattern: a.pattern.clone(),
-                    guard: a.guard.as_ref().map(&recurse),
-                    body: recurse(&a.body),
-                })
-                .collect(),
-        },
-        ExprNode::CaseMatch { scrutinee, arms, else_body } => ExprNode::CaseMatch {
-            scrutinee: recurse(scrutinee),
-            arms: arms
-                .iter()
-                .map(|a| crate::expr::MatchArm {
-                    pattern: a.pattern.clone(),
-                    guard: a.guard.as_ref().map(|(kind, g)| (*kind, recurse(g))),
-                    body: recurse(&a.body),
-                })
-                .collect(),
-            else_body: else_body.as_ref().map(&recurse),
-        },
-        ExprNode::Let { id, name, value, body } => ExprNode::Let {
-            id: *id,
-            name: name.clone(),
-            value: recurse(value),
-            body: recurse(body),
-        },
-        other => other.clone(),
-    };
-    Expr {
-        span: expr.span,
-        node: Box::new(new_node),
-        ty: expr.ty.clone(),
-        effects: expr.effects.clone(),
-        leading_blank_line: expr.leading_blank_line,
-        cold: expr.cold.clone(),
-        decisions: expr.decisions,
     }
+    expr.node.for_each_child_mut(&mut |child| {
+        unwrap_respond_to_in_place(child, with_format_dispatch, breadth, ctx);
+    });
 }
 
 /// Flatten the immediate body of a `respond_to` block. Recognized

@@ -353,7 +353,7 @@ pub(crate) fn nested_candidates(expr: &Expr, controller: &ClassId) -> Vec<Nested
 
 impl ParamsSpec {
     fn value_demand(&self) -> bool {
-        ["key?", "include?", "delete"].iter().any(|method|
+        ["key?", "has_key?", "include?", "delete"].iter().any(|method|
             self.lookup_methods.contains(&Symbol::from(*method)))
     }
 
@@ -825,7 +825,9 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
         let inherited = super::inherited_params_helpers(controller, controllers);
         let write_helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(inherited.iter().chain(&actions), specs)
             .into_iter().map(|(name, spec)| (name, spec.class_id.clone())).collect();
-        for action in actions {
+        let action_by_name: BTreeMap<Symbol, &crate::dialect::Action> =
+            actions.iter().map(|a| (a.name.clone(), a)).collect();
+        for action in &actions {
             let sources = super::params_sources::ParamsSources::new(
                 &action.body, helpers.clone(), specs,
             );
@@ -902,6 +904,42 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 {
                     calls.push((class, Symbol::from("require")));
                 }
+                // Propagate `key?` / `has_key?` / `include?` / `delete` demand
+                // through same-controller helper calls (`describe_attrs(attrs)`).
+                if let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node
+                    && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                    && let Some(callee) = action_by_name.get(method)
+                {
+                    let formal_names: Vec<Symbol> = callee
+                        .params
+                        .fields
+                        .keys()
+                        .cloned()
+                        .chain(callee.opt_params.iter().map(|(n, _)| n.clone()))
+                        .collect();
+                    for (arg, formal) in args.iter().zip(formal_names.iter()) {
+                        if let Some(class) = sources.class(arg, specs) {
+                            walk_all(&callee.body, &mut |inner| {
+                                let ExprNode::Send {
+                                    recv: Some(inner_recv),
+                                    method: inner_method,
+                                    args: inner_args,
+                                    block: None,
+                                    ..
+                                } = &*inner.node
+                                else {
+                                    return;
+                                };
+                                if matches!(&*inner_recv.node, ExprNode::Var { name, .. } if name == formal)
+                                    && matches!(inner_method.as_str(), "key?" | "has_key?" | "include?" | "delete")
+                                    && inner_args.len() == 1
+                                {
+                                    calls.push((class.clone(), inner_method.clone()));
+                                }
+                            });
+                        }
+                    }
+                }
                 let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*expr.node else {
                     return;
                 };
@@ -918,7 +956,7 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     })
                 });
                 let Some(class) = class else { return };
-                if matches!(method.as_str(), "key?" | "include?" | "delete")
+                if matches!(method.as_str(), "key?" | "has_key?" | "include?" | "delete")
                     && args.len() == 1 && block.is_none()
                 {
                     calls.push((class, method.clone()));
@@ -2339,7 +2377,9 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(synth_attr_writer(&spec.class_id, &values, params_hash_ty()));
             methods.push(synth_scalar_lookup(spec, "[]"));
             for method in ["key?", "has_key?", "include?"] {
-                methods.push(synth_scalar_lookup(spec, method));
+                if spec.lookup_methods.contains(&Symbol::from(method)) {
+                    methods.push(synth_scalar_lookup(spec, method));
+                }
             }
         } else {
             methods.push(synth_index_read(spec));

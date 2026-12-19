@@ -67,12 +67,14 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   def to_h: () -> Hash[String, Roundhouse::ParamValue]
 "#);
     for method in ["key?", "has_key?", "include?"] {
-        source.push_str(&format!(r#"
+        if spec.lookup_methods.contains(&Symbol::from(method)) {
+            source.push_str(&format!(r#"
   def {method}(key)
     self.__rh_values.key?(key.to_s)
   end
 "#));
-        signatures.push_str(&format!("  def {method}: (String | Symbol) -> bool\n"));
+            signatures.push_str(&format!("  def {method}: (String | Symbol) -> bool\n"));
+        }
     }
     if spec.lookup_methods.contains(&Symbol::from("delete")) {
         source.push_str(r#"

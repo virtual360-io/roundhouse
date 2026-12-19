@@ -49,11 +49,11 @@ use crate::ty::Ty;
 /// Returns the residue ledger:
 /// recognizable `errors[…]` sites left dynamic, with the reason.
 pub fn apply_errors_index_lowering(app: &mut App) -> Vec<Diagnostic> {
-    apply_errors_index_lowering_for(app, crate::project::BuildTarget::Spinel)
+    apply_errors_index_lowering_for(app, crate::build_target::BuildTarget::Spinel)
 }
 
-pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::project::BuildTarget) -> Vec<Diagnostic> {
-    let keep_to_a = target == crate::project::BuildTarget::Ruby;
+pub fn apply_errors_index_lowering_for(app: &mut App, target: crate::build_target::BuildTarget) -> Vec<Diagnostic> {
+    let keep_to_a = target == crate::build_target::BuildTarget::Ruby;
     let mut diags = Vec::new();
     super::for_each_owned_hook_body(app, &mut |_, body| rewrite_body(body, keep_to_a, &mut diags));
     super::for_each_test_body(app, &mut |body| rewrite_body(body, keep_to_a, &mut diags));

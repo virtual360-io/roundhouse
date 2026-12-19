@@ -17,7 +17,7 @@ use crate::{ClassId, Symbol};
 
 use super::expr::ingest_expr;
 use super::library_class::{
-    ingest_library_method_with_keywords, library_class_from_node, library_class_from_node_with_scope,
+    ingest_library_method_with_keywords, ingest_test_helper_method, library_class_from_node, library_class_from_node_with_scope,
 };
 use super::util::{
     class_name_path, constant_id_str, constant_path_of, flatten_statements, module_name_path,
@@ -1255,7 +1255,11 @@ fn class_body_statement(
         let preserve_kw = def.parameters().is_some_and(|pn| {
             !pn.keywords().is_empty() && pn.keyword_rest().is_some()
         });
-        let m = ingest_library_method_with_keywords(&def, name, file, preserve_kw)?;
+        let m = if preserve_kw {
+            ingest_library_method_with_keywords(&def, name, file, true)?
+        } else {
+            ingest_test_helper_method(&def, name, file)?
+        };
         acc.helpers.push(m);
         return Ok(true);
     }
