@@ -1567,7 +1567,8 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1233 with ActionDispatch::Request#set_header ending in a value read (+2 in action_dispatch/request.rb: Seq + trailing untyped value).
     // MEASURED 1234 merging origin/main's sum_integer delegate (+1) with the above.
     // MEASURED 1256 on v360-once-all-prs merged with origin/main (2a33b2c9a).
-    const CEILING: usize = 1256;
+    // MEASURED 1257 (+1) on `create_or_find_by` / `create_or_find_by!` yielding to an optional block.
+    const CEILING: usize = 1257;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

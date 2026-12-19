@@ -420,6 +420,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
     // `accessible_boards.joins(:cards)`) resolve the exact same join SQL as
     // static chains.
     library::apply_join_tail_lowering(&mut lcs, app);
+    if expr::carries_body_statements() {
+        library::apply_missing_join_lowering(&mut lcs, app);
+    }
     // A belongs_to reader memoizes, and writing the foreign key or the
     // association invalidates it (no-op for models with no belongs_to). AFTER the
     // preload pass, which is what puts the `return @<name>_cache if
