@@ -894,6 +894,14 @@ pub(crate) fn wrap_teardown_blocks(helpers: &mut Vec<MethodDef>, class_name: &Cl
                 )
             };
             let mut own_body = m.body;
+            // When `own_body` was already wrapped by an earlier `teardown do ... end`
+            // pass, its `BeginRescue` had `implicit: true` (eliding `begin`/`end`
+            // inside `def teardown`). Nesting it inside another `BeginRescue` must
+            // restore explicit `begin ... end` or Ruby sees two `ensure` clauses
+            // directly in the `def` body.
+            if let ExprNode::BeginRescue { implicit, .. } = &mut *own_body.node {
+                *implicit = false;
+            }
             mark_teardown_super_ran(&mut own_body, &flag);
             let fallback_super = Expr::new(
                 syn,

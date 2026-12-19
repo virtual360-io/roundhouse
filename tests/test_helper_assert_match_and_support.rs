@@ -115,6 +115,10 @@ class SupportSmokeTest < ActionDispatch::IntegrationTest
   include ItemAssertions
   include ExtraRuleToggle
 
+  teardown do
+    LifecycleTracker.record(:own_teardown)
+  end
+
   test "assert_match escapes strings and support modules + nested structs work" do
     get "/ping"
     assert_response :success
@@ -138,6 +142,7 @@ class SupportSmokeTest < ActionDispatch::IntegrationTest
 
   test "app-wide setup and teardown ran around previous test" do
     assert_includes LifecycleTracker.events, :case_setup
+    assert_includes LifecycleTracker.events, :own_teardown
     assert_includes LifecycleTracker.events, :case_teardown
   end
 end
