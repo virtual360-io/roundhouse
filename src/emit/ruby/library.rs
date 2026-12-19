@@ -5929,6 +5929,8 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "turbo_frame_request?"
             | "turbo_frame_request_id"
             | "label_tag"
+            | "l"
+            | "localize"
             | "url_for"
             // `polymorphic_url(record, only_path: true)` — beside
             // `url_for`, which is the same question asked of a value

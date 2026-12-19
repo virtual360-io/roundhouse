@@ -2480,6 +2480,22 @@ pub(super) fn emit_form_builder_block_inline(
             out.push(accumulator_append_call(lit_str("</button>".to_string()), ctx));
             Some(out)
         }
+        FormBuilderMethod::Label => {
+            let Some(field_sym) = field_symbol(positional.first().copied()) else {
+                return Some(vec![accumulator_append_call(lit_str(String::new()), ctx)]);
+            };
+            let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
+            append_attr_parts(&mut parts, opts.as_slice());
+            if !opts_have_key(opts.as_slice(), "for") {
+                parts.push(InterpPart::Text { value: label_for_attr(binding, field_sym.as_str()) });
+            }
+            parts.push(InterpPart::Text { value: ">".to_string() });
+            let mut out = vec![accumulator_append_call(string_interp(parts), ctx)];
+            let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
+            out.extend(walk_body(body, &inner));
+            out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
+            Some(out)
+        }
         FormBuilderMethod::FieldsFor => {
             emit_fields_for(binding, &positional, opts.as_slice(), params, body, ctx)
         }

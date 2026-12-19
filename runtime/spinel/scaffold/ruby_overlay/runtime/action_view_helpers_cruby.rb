@@ -217,3 +217,13 @@ module ActionController
     end
   end
 end
+
+module I18n
+  def self.localize(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:localize)
+
+  def self.l(object, format: :default, locale: nil)
+    ActionView::ViewHelpers.localize(object, format: format, locale: locale)
+  end unless respond_to?(:l)
+end

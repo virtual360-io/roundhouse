@@ -223,6 +223,31 @@ module ActionView
       out
     end
 
+    # Rails' `ActionView::Helpers::TranslationHelper#localize` / `#l`:
+    # formats a Time or Date with an explicit strftime String or an I18n
+    # `time.formats.*` / `date.formats.*` key (with Rails default fallbacks).
+    def self.localize(object, format: :default, locale: nil)
+      return "" if object.nil?
+      fmt = if format.is_a?(String)
+        format
+      else
+        key = object.is_a?(Time) ? "time.formats.#{format}" : "date.formats.#{format}"
+        found = I18n.translate_runtime(key, {}, "", false, false)
+        if !found.start_with?("Translation missing:")
+          found
+        elsif object.is_a?(Time)
+          format.to_s == "short" ? "%d %b %H:%M" : "%Y-%m-%d %H:%M:%S %z"
+        else
+          format.to_s == "short" ? "%b %d" : "%Y-%m-%d"
+        end
+      end
+      object.strftime(fmt)
+    end
+
+    def self.l(object, format: :default, locale: nil)
+      localize(object, format: format, locale: locale)
+    end
+
     # Ruby-family reopen of `radio_button_tag_build` and `radio_button_tag`:
     # normalizes mixed String/Symbol keys into Symbol keys (matching
     # `render_attrs`'s Symbol-keyed contract on Spinel) and uses Ruby `*args`

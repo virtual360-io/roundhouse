@@ -250,6 +250,19 @@ module ActiveRecord
       selected = @__selected_aliases
       (!selected.nil? && selected.key?(name.to_s)) || super
     end
+
+    # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
+    # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
+    # for serialized / rich-text columns like `ActionText::RichText#body`, or
+    # `self[attr]` fallback) before type-casting wrappers like `ActionText::Content`.
+    def read_attribute_before_type_cast(attr_name)
+      key = attr_name.to_s
+      raw_ivar = :"@#{key}_raw"
+      return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
+      ivar = :"@#{key}"
+      return instance_variable_get(ivar) if instance_variable_defined?(ivar)
+      self[key]
+    end
   end
 
   module Associations

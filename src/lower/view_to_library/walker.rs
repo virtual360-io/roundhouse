@@ -2171,7 +2171,99 @@ pub(super) fn classify_template_helper<'a>(
 /// %>` and similar combinations end up with the helper rewritten
 /// before the html_escape wrap, matching the convention every
 /// emitter would otherwise have to repeat.
+/// Whether `e` writes into the ERB `_buf` accumulator (as compiled ERB
+/// template blocks do) rather than returning a plain Ruby expression.
+fn expr_writes_erb_buf(e: &Expr) -> bool {
+    let mut found = false;
+    fn scan(node: &Expr, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*node.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str() == "_buf" => {
+                *found = true;
+                return;
+            }
+            ExprNode::Send { recv: Some(r), method, .. }
+                if matches!(method.as_str(), "<<" | "concat")
+                    && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == "_buf") =>
+            {
+                *found = true;
+                return;
+            }
+            _ => {}
+        }
+        node.node.for_each_child(&mut |c| scan(c, found));
+    }
+    scan(e, &mut found);
+    found
+}
+
 pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
+    // `capture do ... end` in expression position (e.g.
+    // `<% tools = if bar; capture do %>...<% end; end %>`): walk the ERB
+    // block body against a fresh capture buffer and mark the result html-safe
+    // via `ActionView::ViewHelpers.raw(...)`.
+    if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node
+        && method.as_str() == "capture"
+        && args.is_empty()
+        && !ctx.is_local("capture")
+        && let ExprNode::Lambda { params, body, .. } = &*block.node
+        && params.is_empty()
+    {
+        let cap = format!("__rh_cap_{}", e.span.start);
+        let cap_ctx = ViewCtx { accumulator: cap.clone(), ..ctx.inlined() };
+        let mut out = vec![assign_accumulator_string_new(&cap)];
+        if expr_writes_erb_buf(body) {
+            out.extend(walk_body(body, &cap_ctx));
+        } else {
+            out.extend(emit_io_append(body, &cap_ctx));
+        }
+        let mut safe = view_helpers_call("raw", vec![accumulator_result_ref(&cap)]);
+        safe.inherit_span(e.span);
+        out.push(safe);
+        let mut built = seq(out);
+        built.inherit_span(e.span);
+        return built;
+    }
+    // `render "partial", ...` in expression / block-return position (e.g.
+    // `<%= RequestTiming.span(:header_view) { render "shared/foo", ... } %>`):
+    // lower to the view module call wrapped in `ActionView::ViewHelpers.raw(...)`
+    // so an enclosing `<%= ... %>` does not double-escape the partial's HTML.
+    if let ExprNode::Send { recv, method, args, block, .. } = &*e.node
+        && method.as_str() == "render"
+        && block.is_none()
+        && !ctx.is_local("render")
+        && let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) =
+            classify_render_partial(
+                recv.as_ref(),
+                method.as_str(),
+                args,
+                block.as_ref(),
+                &|n| ctx.is_local(n),
+                &|_| false,
+            )
+    {
+        let rewritten_arg = arg.map(|a| rewrite_helpers_in_expr(a, ctx));
+        let rewritten_locals: Option<Vec<(Expr, Expr)>> = locals.map(|entries| {
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(v, ctx)))
+                .collect()
+        });
+        let rewritten_object = object.map(|o| rewrite_helpers_in_expr(o, ctx));
+        if let Some(call) = super::partial::named_partial_object_call(
+            partial,
+            rewritten_arg.as_ref(),
+            rewritten_locals.as_deref(),
+            rewritten_object.as_ref(),
+            ctx,
+        ) {
+            let mut safe = view_helpers_call("raw", vec![call]);
+            safe.inherit_span(e.span);
+            return safe;
+        }
+    }
     // `link_to "Back", :back` by any route a link takes: `:back` is Rails' `url_for(:back)`, the referrer.
     if let ExprNode::Send { recv: None, method, args, block, parenthesized } = &*e.node
         && method.as_str() == "link_to"
@@ -2424,6 +2516,31 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             op: op.clone(),
             value: rewrite_helpers_in_expr(value, ctx),
         },
+        ExprNode::Lambda {
+            params,
+            extra_params,
+            rest_param,
+            block_param,
+            block_locals,
+            body,
+            block_style,
+        } => {
+            let inner = ctx.with_locals(
+                params
+                    .iter()
+                    .chain(extra_params.iter().map(|p| &p.name))
+                    .map(|p| p.as_str().to_string()),
+            );
+            ExprNode::Lambda {
+                params: params.clone(),
+                extra_params: extra_params.clone(),
+                rest_param: rest_param.clone(),
+                block_param: block_param.clone(),
+                block_locals: block_locals.clone(),
+                body: rewrite_helpers_in_expr(body, &inner),
+                block_style: *block_style,
+            }
+        }
         other => other.clone(),
     };
     let mut out = Expr::new(e.span, new_node);

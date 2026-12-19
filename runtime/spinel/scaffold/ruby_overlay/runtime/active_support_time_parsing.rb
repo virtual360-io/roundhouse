@@ -316,3 +316,20 @@ class Time
     end
   end
 end
+
+# Rails' `Time#in_time_zone(zone = Time.zone)` for dynamic/untyped Time values
+# (e.g. Data/Struct fields or plucked timestamps passed into helpers).
+class Time
+  unless method_defined?(:in_time_zone)
+    def in_time_zone(zone = nil)
+      zone_name = if zone.nil?
+        ActiveSupport.zone_name(ActiveSupport.zone)
+      elsif zone.respond_to?(:name)
+        zone.name
+      else
+        zone.to_s
+      end
+      ActiveSupport.in_time_zone(self, zone_name)
+    end
+  end
+end
