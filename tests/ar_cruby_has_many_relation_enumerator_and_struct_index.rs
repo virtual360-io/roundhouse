@@ -39,6 +39,7 @@ end
             "app/models/board.rb",
             r#"class Board < ApplicationRecord
   has_many :members
+  alias roster members
   has_many :cards
 
   def self.active_card_count_for(template)
@@ -54,6 +55,14 @@ end
 
   def card_titles_sql
     cards.select(:title).order(:id).map(&:title)
+  end
+
+  def stage_card(title)
+    cards.build(title: title)
+  end
+
+  def build_on_rel(rel, attrs)
+    rel.build(attrs)
   end
 end
 "#,
@@ -86,6 +95,20 @@ end
 
   class Pair < Struct.new(:left, :right)
   end
+
+  ValuesStruct = Struct.new(:values, :other)
+
+  CustomIndex = Struct.new(:x) do
+    def [](_k)
+      99
+    end
+
+    def to_h
+      { x: 99 }
+    end
+  end
+
+  Cyclic = Struct.new(:x)
 end
 "#,
         )
@@ -131,16 +154,30 @@ class RelationAndStructTest < ActiveSupport::TestCase
     unsaved = Board.new(name: "Unsaved")
     assert_equal 0, unsaved.cards.active.count
     assert unsaved.cards.empty?
+    # Detached build on an unsaved held association registers and persists on save!
+    unsaved_rel = unsaved.cards
+    draft = unsaved.build_on_rel(unsaved_rel, title: "HeldDraft", points: 4, archived: false)
+    assert draft.new_record?
+    unsaved.save!
+    assert_equal unsaved.id, draft.reload.board_id
+    # Detached build on an unsaved unheld association raises instead of silently dropping.
+    unheld = Board.new(name: "Unheld")
+    assert_raises(NotImplementedError) { unheld.build_on_rel(unheld.members, role: "ghost") }
+    # Association alias keeps Relation behavior.
+    assert_equal 2, board.roster.where(role: [ "admin", "ops" ]).count
 
-    # SQL select(:col) vs Enumerable select { ... }
+    # SQL select(:col) vs Enumerable select { ... } vs bare select ArgumentError
     assert_equal [ "Alpha", "Beta", "Old", "Gamma" ], board.card_titles_sql
     assert_equal [ "Beta" ], board.cards.select { |c| c.points >= 8 }.map(&:title)
+    assert_raises(ArgumentError) { board.cards.select }
 
-    # Blockless Enumerators: each.with_index, map.with_index, reject.with_index
+    # Blockless Enumerators: each.with_index, map.with_index, index_by.with_index
     indexed = board.cards.active.order(:id).each.with_index(1).map { |c, i| "#{i}:#{c.title}" }
     assert_equal [ "1:Alpha", "2:Beta", "3:Gamma" ], indexed
     mapped = board.cards.active.order(:id).map.with_index { |c, i| "#{i}=#{c.title}" }
     assert_equal [ "0=Alpha", "1=Beta", "2=Gamma" ], mapped
+    by_title = board.cards.active.order(:id).index_by.each(&:title)
+    assert_equal "Alpha", by_title["Alpha"].title
 
     # Indexing, block find, block sum, Array delegation, JSON
     ordered = board.cards.active.order(:id)
@@ -150,7 +187,10 @@ class RelationAndStructTest < ActiveSupport::TestCase
     assert_equal 12, ordered.sum { |c| c.points }
     assert_equal 3, ordered.uniq.length
     assert ordered.all?
-    assert_equal 3, JSON.parse(ordered.to_json).length
+    assert_equal "Alpha", ordered.as_json.first["title"]
+    parsed = JSON.parse(ordered.to_json)
+    assert_equal 3, parsed.length
+    assert_equal "Alpha", parsed.first["title"]
   end
 
   test "Struct.new supports [], []=, members, values, to_h, dig, and ==" do
@@ -160,9 +200,13 @@ class RelationAndStructTest < ActiveSupport::TestCase
     assert_equal 25, e.effective_limit
     assert_equal 25, e["limit"]
     assert_equal "base", e[0]
+    assert_equal "base", e[0.0]
     assert_equal({ disk: 50 }, e[-1])
     e[-2] = 30
     assert_equal 30, e.limit
+    e[1.0] = 35
+    assert_equal 35, e.limit
+    e[1] = 30
     assert_equal [ :key, :limit, :meta ], Catalog::Entry.members
     assert_equal [ :key, :limit, :meta ], e.members
     assert_equal [ "base", 30, { disk: 50 } ], e.values
@@ -179,6 +223,29 @@ class RelationAndStructTest < ActiveSupport::TestCase
     p["right"] = "R2"
     assert_equal "R2", p.right
     assert_equal Catalog::Pair.new("L", "R2"), p
+
+    # Member named :values must not break to_a, deconstruct, or ==
+    v1 = Catalog::ValuesStruct.new(1, 2)
+    v2 = Catalog::ValuesStruct.new(1, 3)
+    assert_equal [ 1, 2 ], v1.to_a
+    assert_equal [ 1, 2 ], v1.deconstruct
+    refute_equal v1, v2
+
+    # Overridden []/to_h must not corrupt dig/deconstruct_keys; oversized/out-of-range keys return {}
+    ci = Catalog::CustomIndex.new(2)
+    assert_equal 2, ci.dig(:x)
+    assert_equal({ x: 2 }, ci.deconstruct_keys([ :x ]))
+    assert_equal({ x: 2 }, ci.deconstruct_keys(nil))
+    assert_equal({}, ci.deconstruct_keys([ :x, :x ]))
+    assert_equal({}, ci.deconstruct_keys([ 1 ]))
+    assert_equal({}, ci.deconstruct_keys([ -2 ]))
+
+    # Cyclic struct equality terminates cleanly
+    c1 = Catalog::Cyclic.new(nil)
+    c2 = Catalog::Cyclic.new(nil)
+    c1.x = c1
+    c2.x = c2
+    assert_equal c1, c2
   end
 end
 "##,

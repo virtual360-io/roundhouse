@@ -149,7 +149,7 @@ module ActiveRecord
     alias_method :rh_shared_select, :select
 
     def select(*specs, &block)
-      return to_a.select(&block) if specs.empty?
+      return to_a.select(&block) if specs.empty? && block_given?
       rh_shared_select(*specs)
     end
 
@@ -319,7 +319,7 @@ module ActiveRecord
 
     alias_method :rh_shared_index_by, :index_by
     def index_by(&block)
-      return to_a.index_by unless block_given?
+      return enum_for(:index_by) unless block_given?
       rh_shared_index_by(&block)
     end
 
@@ -372,16 +372,78 @@ module ActiveRecord
     end
 
     def as_json(options = nil)
-      to_a.as_json(options)
+      to_a.map { |rec| rec.as_json(options) }
     end
 
     def to_json(*args)
-      to_a.to_json(*args)
+      to_a.map { |rec| rec.as_json }.to_json(*args)
+    end
+
+    # Wrap a direct `has_many` reader's materialized rows in a preloaded,
+    # owner-bound `ActiveRecord::Relation` so callers keep folded SQL reads
+    # (zero extra queries on iteration/size/empty?) while dynamic chaining
+    # (`where`, `find_by`, scopes, `select`, `build`, `<<`) works as in Rails.
+    def self._association_proxy(model, fk_col, owner_id, owner, assoc_name, rows, type_col = nil, type_val = nil, unscope_fk = false)
+      if rows.is_a?(ActiveRecord::Relation)
+        rows._attach_association_owner(owner, assoc_name, fk_col, type_col, type_val)
+        return rows
+      end
+      unsaved = owner_id.nil? || (owner_id == 0 && owner.respond_to?(:new_record?) && owner.new_record?)
+      rel = if unsaved
+        ActiveRecord::Relation.new(model).none
+      else
+        base = ActiveRecord::Relation.new(model)
+        base = base.unscope(where: fk_col) if unscope_fk
+        conds = { fk_col => owner_id }
+        conds[type_col] = type_val unless type_col.nil?
+        base.where(conds)
+      end
+      rel._attach_association_owner(owner, assoc_name, fk_col, type_col, type_val)
+      rel._preload_association_records(rows) unless rows.nil?
+      rel
+    end
+
+    def _attach_association_owner(owner, assoc_name, fk_col = nil, type_col = nil, type_val = nil)
+      @__assoc_owner = owner
+      @__assoc_name = assoc_name
+      @__assoc_fk = fk_col
+      @__assoc_type_col = type_col
+      @__assoc_type_val = type_val
+      self
+    end
+
+    def _preload_association_records(rows)
+      @records = rows
+      self
     end
 
     # Collection-proxy builders/creators with optional args, block, and `<<`.
     def build(conditions = {}, &block)
-      rec = @model.new(scope_attributes.merge(conditions || {}))
+      attrs = scope_attributes.merge(conditions || {})
+      if @__assoc_owner && @__assoc_name
+        hold_method = :"__hold_#{@__assoc_name}"
+        owner_unsaved = @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
+        if owner_unsaved && !@__assoc_owner.respond_to?(hold_method)
+          raise NotImplementedError,
+            "build through a detached association on unsaved #{@__assoc_owner.class}##{@__assoc_name} requires association holding"
+        end
+        if !owner_unsaved && @__assoc_fk && !attrs.key?(@__assoc_fk) && @__assoc_owner.respond_to?(:_primary_key_value)
+          attrs[@__assoc_fk] = @__assoc_owner._primary_key_value
+        end
+        if @__assoc_type_col && !attrs.key?(@__assoc_type_col)
+          attrs[@__assoc_type_col] = @__assoc_type_val
+        end
+        rec = @model.new(attrs)
+        yield rec if block
+        if @__assoc_owner.respond_to?(hold_method)
+          @__assoc_owner.public_send(hold_method, rec)
+        end
+        if @records && !@records.any? { |r| r.equal?(rec) }
+          @records = @records + [rec]
+        end
+        return rec
+      end
+      rec = @model.new(attrs)
       yield rec if block
       rec
     end
@@ -389,32 +451,53 @@ module ActiveRecord
 
     def create(conditions = {}, &block)
       rec = build(conditions, &block)
-      rec.save
-      unload_records
+      begin
+        rec.save
+      ensure
+        unload_records
+      end
       rec
     end
 
     def create!(conditions = {}, &block)
       rec = build(conditions, &block)
-      rec.save!
-      unload_records
+      begin
+        rec.save!
+      ensure
+        unload_records
+      end
       rec
     end
 
     def <<(*records)
-      attrs = scope_attributes
-      records.flatten.each do |rec|
-        attrs.each do |k, v|
-          setter = :"#{k}="
-          if rec.respond_to?(setter)
-            rec.public_send(setter, v)
-          else
-            rec[k] = v
+      flat = records.flatten
+      begin
+        if @__assoc_owner && @__assoc_name
+          push_method = :"__push_#{@__assoc_name}"
+          owner_unsaved = @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
+          if @__assoc_owner.respond_to?(push_method)
+            flat.each { |rec| @__assoc_owner.public_send(push_method, rec) }
+            return self
+          elsif owner_unsaved
+            raise NotImplementedError,
+              "<< through a detached association on unsaved #{@__assoc_owner.class}##{@__assoc_name} requires association holding"
           end
         end
-        rec.save!
+        attrs = scope_attributes
+        flat.each do |rec|
+          attrs.each do |k, v|
+            setter = :"#{k}="
+            if rec.respond_to?(setter)
+              rec.public_send(setter, v)
+            else
+              rec[k] = v
+            end
+          end
+          rec.save!
+        end
+      ensure
+        unload_records
       end
-      unload_records
       self
     end
 
