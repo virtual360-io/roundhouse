@@ -1194,7 +1194,7 @@ pub(super) fn push_attribute_api_methods(
             });
         }
     }
-    if !decls.is_empty() {
+    if !decls.is_empty() && !is_abstract_class(model) {
         let mut names: Vec<String> = Vec::new();
         if let Some(t) = table {
             for col in &t.columns {

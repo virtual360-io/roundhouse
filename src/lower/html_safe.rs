@@ -113,15 +113,6 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         app.html_safe_method_owners.insert((owner, name.as_str().to_string()));
         app.html_safe_methods.insert(name);
     }
-    // CRuby and JRuby ship `SafeString` (`String#html_safe` / `html_safe?` +
-    // SafeString-aware `ActionView::ViewHelpers.html_escape`), so runtime
-    // `.html_safe` marks survive across value boundaries the static view
-    // walker cannot see (e.g. wrapper blocks like `Timing.span { helper }` or
-    // helpers inspecting `html.html_safe?`). Strict targets and Spinel have no
-    // `SafeString` type and still erase the mark below.
-    if app.native_object_extend {
-        return;
-    }
     for model in &mut app.models {
         for item in &mut model.body {
             match item {
@@ -133,11 +124,21 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         }
     }
     let components = components(app);
+    // CRuby and JRuby (`app.native_object_extend`) ship `SafeString`
+    // (`String#html_safe` / `html_safe?` + SafeString-aware `html_escape`),
+    // so view helpers (`app/helpers/*.rb`) keep their runtime `.html_safe`
+    // marks across value boundaries the static view walker cannot see
+    // (e.g. wrapper blocks like `Timing.span { helper }` or helpers
+    // inspecting `html.html_safe?`), matching ViewComponents and source gems.
+    // Model methods and strict targets still erase the mark statically.
+    let preserve_helpers = app.native_object_extend;
     for lc in &mut app.library_classes {
         if components.contains(lc.name.0.as_str()) {
             continue;
         }
-        for m in lc.methods.iter_mut().filter(|m| !from_source_gem(&app.sources, m)) {
+        for m in lc.methods.iter_mut().filter(|m| {
+            !from_source_gem(&app.sources, m) && !(preserve_helpers && from_view_helper(&app.sources, m))
+        }) {
             rewrite(&mut m.body);
         }
     }
@@ -174,6 +175,13 @@ fn from_source_gem(sources: &[crate::span::SourceFile], m: &crate::dialect::Meth
         .checked_sub(1)
         .and_then(|i| sources.get(i))
         .is_some_and(|f| crate::ingest::absence_guards::is_source_gem_path(&f.path))
+}
+
+fn from_view_helper(sources: &[crate::span::SourceFile], m: &crate::dialect::MethodDef) -> bool {
+    (m.name_span.file.0 as usize)
+        .checked_sub(1)
+        .and_then(|i| sources.get(i))
+        .is_some_and(|f| f.path.starts_with("app/helpers/") || f.path.contains("/app/helpers/"))
 }
 
 /// Every other target has no safe String (Spinel has one only where components render): a source gem's marks are

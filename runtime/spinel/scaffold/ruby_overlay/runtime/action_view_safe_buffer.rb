@@ -36,7 +36,7 @@ module ActionView
       # though at today's ~137ms/iter baseline the delta is inside
       # run-to-run noise — this is the strictly-better form, not a
       # measured win.
-      CGI.escapeHTML(s)
+      SafeString.new(CGI.escapeHTML(s))
     end
 
     # CGI.escapeURIComponent is the C-accelerated RFC 3986 percent-encoder
