@@ -103,10 +103,13 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
 /// `None` when the class can be synthesized; otherwise the reason the
 /// ledger records.
 fn decline_reason(lc: &LibraryClass) -> Option<&'static str> {
+    if defines(lc, "initialize") {
+        return Some("class defines its own initialize");
+    }
     if defines(lc, "validate") || declares_validates(lc) {
         return Some("class declares validations, which this pass does not lower");
     }
-    if !defines(lc, "initialize") && attribute_writers(&lc.methods).is_empty() {
+    if attribute_writers(&lc.methods).is_empty() {
         return Some("class declares no attribute writers to assign through");
     }
     None

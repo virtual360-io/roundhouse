@@ -197,11 +197,11 @@ module ActiveRecord
         end
       end
 
-      def added?(attribute, message = :invalid)
+      def added?(attribute, message = :invalid, **options)
         attr = attribute.to_s
         if message.is_a?(Symbol)
           kind = message.to_s
-          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && d.optionless }
+          @record.error_details.any? { |d| d.attribute == attr && d.symbolic && d.kind == kind && (!options.empty? || d.optionless) }
         else
           @record.error_messages_for(attr).include?(message.to_s)
         end
