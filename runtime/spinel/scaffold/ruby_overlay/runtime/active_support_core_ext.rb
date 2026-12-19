@@ -1232,6 +1232,7 @@ if defined?(ActiveSupport::Notifications)
       end
 
       def self.start_processing(controller, action, route_pattern = "")
+        Thread.current[:active_support_render_depth] = 0
         return 0.0 unless @process_listening
         cpu_start = begin
           Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID, :float_millisecond)
