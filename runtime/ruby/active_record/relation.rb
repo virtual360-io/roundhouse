@@ -5270,7 +5270,7 @@ module ActiveRecord
       name = sql_ident(sym)
       if name.include?(".")
         quote_qualified_ident(name)
-      elsif from_names_table? && @model.schema_columns.include?(sym)
+      elsif @joins.length > 0 && @from.nil? && @model.schema_columns.include?(sym)
         "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
       else
         order_string(name)

@@ -2200,7 +2200,7 @@ fn collect_permit_args(args: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
     if args.len() == 1 {
         // Single Array arg form.
         if let ExprNode::Array { elements, .. } = &*args[0].node {
-            return sym_list(elements);
+            return sym_list(elements, false);
         }
         // Single Sym arg form (1-permit case).
         if let Some(s) = sym_of(&args[0]) {
@@ -2208,19 +2208,19 @@ fn collect_permit_args(args: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
         }
         // Single keyword-hash form: `permit(tags_a: [])` permits
         // nothing this record can hold, but it is still a permit.
-        if let Some(nested) = nested_keys(&args[0]) {
+        if let Some(nested) = nested_keys(&args[0], false) {
             return Some((Vec::new(), nested));
         }
         return None;
     }
     // Splat-of-Syms form.
-    sym_list(args)
+    sym_list(args, false)
 }
 
 /// Split a permit list into its Sym elements and the array-valued keys
 /// of a trailing keyword hash. Anything else in the list is
 /// unrecognized and fails the whole match, as before.
-fn sym_list(elements: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
+fn sym_list(elements: &[Expr], require_static_nested: bool) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
     let mut fields = Vec::with_capacity(elements.len());
     for (i, el) in elements.iter().enumerate() {
         if let Some(s) = sym_of(el) {
@@ -2231,7 +2231,7 @@ fn sym_list(elements: &[Expr]) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
         // Ruby puts `tags_a: []`, and a hash anywhere else is a shape
         // this recognizer has never claimed.
         if i + 1 == elements.len() {
-            if let Some(nested) = nested_keys(el) {
+            if let Some(nested) = nested_keys(el, require_static_nested) {
                 return Some((fields, nested));
             }
         }
@@ -2269,14 +2269,14 @@ fn nested_value_static(v: &Expr) -> bool {
             [] => true,
             [inner] if matches!(&*inner.node, ExprNode::Array { .. }) => nested_value_static(inner),
             _ => elements.iter().enumerate().all(|(i, el)| {
-                sym_of(el).is_some() || (i + 1 == elements.len() && nested_keys(el).is_some())
+                sym_of(el).is_some() || (i + 1 == elements.len() && nested_keys(el, true).is_some())
             }),
         },
         _ => false,
     }
 }
 
-fn nested_keys(e: &Expr) -> Option<Vec<Symbol>> {
+fn nested_keys(e: &Expr, require_static_nested: bool) -> Option<Vec<Symbol>> {
     let ExprNode::Hash { entries, .. } = &*e.node else {
         return None;
     };
@@ -2285,7 +2285,12 @@ fn nested_keys(e: &Expr) -> Option<Vec<Symbol>> {
     }
     let mut out = Vec::with_capacity(entries.len());
     for (k, v) in entries {
-        if !nested_value_static(v) {
+        let ok = if require_static_nested {
+            nested_value_static(v)
+        } else {
+            matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+        };
+        if !ok {
             return None;
         }
         out.push(sym_of(k)?);
@@ -2307,7 +2312,7 @@ fn sym_array(e: &Expr) -> Option<(Vec<Symbol>, Vec<Symbol>)> {
     let ExprNode::Array { elements, .. } = &*e.node else {
         return None;
     };
-    sym_list(elements)
+    sym_list(elements, true)
 }
 
 fn is_bare_params(e: &Expr) -> bool {

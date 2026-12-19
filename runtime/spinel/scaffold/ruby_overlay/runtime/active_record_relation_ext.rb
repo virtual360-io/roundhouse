@@ -641,17 +641,23 @@ module ActiveRecord
           return [[rendered], target]
         end
       end
+      return [nil, nil] unless from_model._association_direct_joinable?(sym)
       refl = from_model.reflect_on_association(sym)
       return [nil, nil] if refl.nil? || refl.polymorphic? || target.nil?
-      from_table = from_model.table_name
-      to_table = target.table_name
+      return [nil, nil] unless target.method(:_default_scope_where).owner == ActiveRecord::Base.singleton_class
       fk = refl.foreign_key
       return [nil, nil] if fk.nil? || fk.empty?
+      adapter = ActiveRecord.adapter
+      from_table = adapter.quote_column_name(from_model.table_name)
+      to_table = adapter.quote_column_name(target.table_name)
+      q_fk = adapter.quote_column_name(fk)
       frag = case refl.macro
              when :belongs_to
-               "#{kind} #{to_table} ON #{to_table}.#{target.primary_key} = #{from_table}.#{fk}"
+               q_pk = adapter.quote_column_name(target.primary_key)
+               "#{kind} #{to_table} ON #{to_table}.#{q_pk} = #{from_table}.#{q_fk}"
              when :has_many, :has_one
-               "#{kind} #{to_table} ON #{to_table}.#{fk} = #{from_table}.#{from_model.primary_key}"
+               q_pk = adapter.quote_column_name(from_model.primary_key)
+               "#{kind} #{to_table} ON #{to_table}.#{q_fk} = #{from_table}.#{q_pk}"
              else
                return [nil, nil]
              end
@@ -836,6 +842,18 @@ module ActiveRecord
         i += 1
       end
       ""
+    end
+
+    def self._association_direct_joinable?(name)
+      needle = name.to_s
+      names = _association_names
+      flags = _association_direct_joinable
+      i = 0
+      while i < names.length
+        return !!flags[i] if names[i].to_s == needle
+        i += 1
+      end
+      false
     end
 
     def self._association_target_class(name)

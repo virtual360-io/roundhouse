@@ -2720,7 +2720,7 @@ pub(super) fn rewrite_request_format(expr: &Expr) -> Expr {
 // And bare `params` references (with no method call) lower to `@params`.
 // ---------------------------------------------------------------------------
 
-pub(super) fn rewrite_params(expr: &Expr) -> Expr {
+pub(super) fn rewrite_params(expr: &Expr, preserve_scalar_expect: bool) -> Expr {
     map_expr(expr, &|e| match &*e.node {
         // `params.expect(...)` — recognized first so the recv is still
         // the original params receiver, before recursive rewrites change it.
@@ -2728,7 +2728,7 @@ pub(super) fn rewrite_params(expr: &Expr) -> Expr {
             if method.as_str() == "expect"
                 && is_bare_params(recv) =>
         {
-            Some(rewrite_expect(args, block.as_ref(), *parenthesized, e.span))
+            Some(rewrite_expect(args, block.as_ref(), *parenthesized, e.span, preserve_scalar_expect))
         }
         ExprNode::Send { recv: Some(recv), method, args, .. }
             if method.as_str() == "expect"
@@ -4188,14 +4188,16 @@ fn rewrite_expect(
     block: Option<&Expr>,
     parenthesized: bool,
     span: Span,
+    preserve_scalar_expect: bool,
 ) -> Expr {
     if args.len() == 1 {
         let arg = &args[0];
         // Single-symbol ID form (`params.expect(:id)`, `params.expect(:article_id)`) → @params[:sym].to_i.
-        // Non-ID scalars (`params.expect(:board)`, `params.expect(:archived_at)`) stay `@params.expect(:sym)`
-        // so they preserve String values and raise ParameterMissing when absent.
+        // On CRuby/JRuby (where `Hash#expect` is in the overlay), non-ID scalars (`params.expect(:board)`)
+        // stay `@params.expect(:sym)` so they preserve String values and raise ParameterMissing when absent.
+        // Spinel and strict targets keep the legacy `.to_i` lowering for every single-symbol expect.
         if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node
-            && (value.as_str() == "id" || value.as_str().ends_with("_id"))
+            && (!preserve_scalar_expect || value.as_str() == "id" || value.as_str().ends_with("_id"))
         {
             return params_index_to_i(value, span);
         }
@@ -4221,8 +4223,8 @@ fn rewrite_expect(
         ExprNode::Send {
             recv: Some(recv),
             method: Symbol::from("expect"),
-            args: args.iter().map(rewrite_params).collect(),
-            block: block.map(rewrite_params),
+            args: args.iter().map(|a| rewrite_params(a, preserve_scalar_expect)).collect(),
+            block: block.map(|b| rewrite_params(b, preserve_scalar_expect)),
             parenthesized,
         },
     )

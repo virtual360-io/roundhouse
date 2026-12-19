@@ -548,6 +548,10 @@ module ActiveRecord
       []
     end
 
+    def self._association_direct_joinable
+      []
+    end
+
     # Rails' `Model.reflect_on_association(:name)`. Looks the name up in
     # `_association_names`.
     # Index recursion — not `each`+`return` — so rust/kotlin/swift do

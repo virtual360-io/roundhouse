@@ -717,6 +717,20 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
             e
         })
         .collect();
+    let direct_joinable: Vec<Expr> = model
+        .associations()
+        .map(|a| {
+            let ok = match a {
+                Association::BelongsTo { polymorphic: false, scope: None, primary_key: None, .. } => true,
+                Association::HasMany { through: None, as_interface: None, scope: None, primary_key: None, .. } => true,
+                Association::HasOne { through: None, as_interface: None, scope: None, primary_key: None, .. } => true,
+                _ => false,
+            };
+            let mut e = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: ok } });
+            e.ty = Some(Ty::Bool);
+            e
+        })
+        .collect();
     for (name, elements, elem) in [
         ("_association_names", names, Ty::Sym),
         ("_association_macros", macros, Ty::Sym),
@@ -724,6 +738,7 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         ("_association_polymorphic", polymorphic, Ty::Bool),
         ("_association_class_names", class_names, Ty::Str),
         ("_association_counter_caches", counter_caches, Ty::Str),
+        ("_association_direct_joinable", direct_joinable, Ty::Bool),
     ] {
         let name = Symbol::from(name);
         if defines(methods, &name) {

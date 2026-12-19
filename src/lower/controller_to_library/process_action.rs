@@ -167,6 +167,7 @@ pub(super) fn synthesize_process_action(
     missing: &[Symbol],
     csp_header: bool,
     emit_entry_guards: bool,
+    preserve_scalar_expect: bool,
 ) -> MethodDef {
     let mut stmts: Vec<Expr> = Vec::new();
 
@@ -387,7 +388,7 @@ pub(super) fn synthesize_process_action(
     // params[:deny] == "1"` never fired (rubys/roundhouse#998). The
     // action arms are already rewritten and carry `@params`, which the
     // pass leaves alone.
-    body = rewrites::rewrite_params(&body);
+    body = rewrites::rewrite_params(&body, preserve_scalar_expect);
 
     let param_sym = Symbol::from(param);
     MethodDef {

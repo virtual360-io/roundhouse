@@ -593,7 +593,13 @@ module ActionController
   end
 
   unless defined?(ExpectedParameterMissing)
-    class ExpectedParameterMissing < ParameterMissing
+    class ExpectedParameterMissing < StandardError
+      attr_reader :param
+
+      def initialize(param)
+        @param = param
+        super("param is missing or the value is empty or invalid: #{param}")
+      end
     end
   end
 end
@@ -607,13 +613,13 @@ end
 class Hash
   unless method_defined?(:permit)
     def permit(*filters)
-      rh_permit_filters(self, filters)
+      rh_permit_filters(self, filters, strict: false)
     end
   end
 
   unless method_defined?(:expect)
     def expect(*filters)
-      permitted = rh_permit_filters(self, filters)
+      permitted = rh_permit_filters(self, filters, strict: true)
       keys = filters.flatten.flat_map { |f| f.is_a?(Hash) ? f.keys : f }
       values = keys.map do |key|
         k = key.to_s
@@ -663,7 +669,7 @@ class Hash
     out
   end
 
-  def rh_permit_filters(source, filters)
+  def rh_permit_filters(source, filters, strict: false)
     out = ActiveSupport::HashWithIndifferentAccess.new
     filters.flatten.each do |filter|
       case filter
@@ -695,15 +701,23 @@ class Hash
             end
           elsif spec.is_a?(Array) && spec.length == 1 && spec[0].is_a?(Array)
             if val.is_a?(Array)
-              out[key] = val.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec[0]) }
+              out[key] = val.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec[0], strict: strict) }
+            elsif val.is_a?(Hash) && !val.empty? && val.keys.all? { |rk| rk.to_s.match?(/\A\d+\z/) }
+              out[key] = val.values.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec[0], strict: strict) }
             end
           elsif spec.is_a?(Array)
             if val.is_a?(Hash)
-              out[key] = rh_permit_filters(val, spec)
+              out[key] = rh_permit_filters(val, spec, strict: strict)
+            elsif !strict && val.is_a?(Array)
+              out[key] = val.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec, strict: strict) }
             end
           elsif spec.is_a?(Hash)
             if val.is_a?(Hash)
-              out[key] = rh_permit_filters(val, [spec])
+              out[key] = rh_permit_filters(val, [spec], strict: strict)
+            end
+          elsif spec.is_a?(Symbol) || spec.is_a?(String)
+            if val.is_a?(Hash)
+              out[key] = rh_permit_filters(val, [spec], strict: strict)
             end
           end
         end

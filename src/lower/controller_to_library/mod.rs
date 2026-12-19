@@ -1604,6 +1604,7 @@ fn build_methods(
             &missing,
             controller.csp_header,
             /*emit_entry_guards=*/ !wrapped_pa,
+            format_breadth.json_any,
         );
         // Assembly adds expressions after action lowering. Route-helper
         // rewriting is idempotent and must still cover the final dispatcher;
@@ -4403,7 +4404,7 @@ fn lower_action_body(
     let with_nested_params = self::params::rewrite_nested_lookups(
         &with_response_location, params_privs, &json_privs, params_specs,
     );
-    let with_params = rewrite_params(&with_nested_params);
+    let with_params = rewrite_params(&with_nested_params, format_breadth.json_any);
     // After bare `params.expect(...)` / `params.require(:r).permit(...)`
     // canonicalize via `rewrite_params`, replace each permit chain with
     // the typed factory `<Resource>Params.from_raw(@params)`. The

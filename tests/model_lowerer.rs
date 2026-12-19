@@ -187,6 +187,7 @@ fn article_lowers_with_schema_methods() {
         "_association_foreign_keys",
         "_association_polymorphic",
         "_association_class_names",
+        "_association_direct_joinable",
         "schema_column_types",
     ];
     for m in &lc.methods {

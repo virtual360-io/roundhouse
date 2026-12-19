@@ -499,7 +499,7 @@ module ActiveStorage
     def [](key)
       k = key.to_s
       if defined?(@extra) && @extra
-        return @extra[k] if @extra.key?(k)
+        return @extra[k]
       end
       return true if k == "analyzed" || k == "identified"
       rh_shared_bracket(key.to_sym)
