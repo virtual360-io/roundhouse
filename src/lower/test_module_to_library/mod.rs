@@ -470,6 +470,7 @@ pub fn lower_test_modules_with_inner_opts(
             // the same reason, and after the ordinal rewrite for no
             // reason but that the two are one re-type apart.
             ordinal |= crate::lower::enumerable_ext::rewrite_body(&mut method.body);
+            ordinal |= crate::lower::group_count::rewrite_body(&mut method.body);
             if ordinal {
                 crate::lower::typing::type_method_body(method, &classes, &ivars);
             }

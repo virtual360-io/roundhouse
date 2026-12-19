@@ -132,12 +132,21 @@ pub fn group_in_relation_chain(expr: &Expr) -> Option<GroupedCount<'_>> {
     }
 }
 
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr);
+pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
+    let mut changed = false;
+    expr.node.for_each_child_mut(&mut |c| {
+        if rewrite_body(c) {
+            changed = true;
+        }
+    });
+    rewrite_node(expr) || changed
 }
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
+fn rewrite(expr: &mut Expr) {
+    let _ = rewrite_body(expr);
+}
+
+pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
     // The SOURCE spelling only — `grouped_count_parts` accepts both, so
     // a second pass over an already-renamed tree is a no-op rather than
     // a rename of a rename.
@@ -167,5 +176,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
                 value: std::sync::Arc::new(Ty::Int),
             });
         }
+        return true;
     }
+    false
 }
