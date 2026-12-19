@@ -215,6 +215,13 @@ module ActiveRecord
         Array.new(self)
       end
 
+      # `errors.full_messages` lowers to `errors.dup` in `lower::errors_full_messages`;
+      # return a plain Array of full-message Strings so chained Enumerable calls
+      # like `errors.full_messages.map { |m| m.delete_suffix(".") }` yield Strings.
+      def dup
+        to_a
+      end
+
       def include?(value)
         return @record.error_details.any? { |d| d.attribute == value.to_s } if value.is_a?(Symbol)
         super || @record.error_details.any? { |d| d.attribute == value.to_s }

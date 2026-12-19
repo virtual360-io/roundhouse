@@ -112,6 +112,7 @@ rescue ActiveRecord::RecordInvalid => e
   raise "expected first.attribute" unless e.record.errors.first.attribute.is_a?(Symbol)
   raise "expected to_a strings: #{e.record.errors.to_a.inspect}" unless e.record.errors.to_a.all? { |s| s.is_a?(String) }
   raise "expected full_messages strings" unless e.record.errors.full_messages == e.record.errors.to_a
+  raise "expected dup.map strings" unless e.record.errors.dup.map { |m| m.delete_suffix(".") }.all? { |s| s.is_a?(String) }
   raise "expected any? with block" unless e.record.errors.any? { |err| err.attribute == :title }
   raise "expected count with block" unless e.record.errors.count { |err| err.attribute == :title } >= 1
 end
