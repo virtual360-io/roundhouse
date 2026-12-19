@@ -818,7 +818,8 @@ fn untyped_subexpressions_baseline() {
     // gate.
     // MEASURED 1664 on v360-once-all-prs merged with origin/main (2a33b2c9a).
     // MEASURED 1673 (+9) on `group_count_of(column)` and appending `select(*specs)`.
-    const CEILING: usize = 1673;
+    // MEASURED 1675 (+2) on `joins_with_kind!` / `join_fragment_for` consulting `@model._join_tail(spec)`.
+    const CEILING: usize = 1675;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
