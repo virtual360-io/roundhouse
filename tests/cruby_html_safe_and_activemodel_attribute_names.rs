@@ -163,6 +163,13 @@ class ArticlesControllerTest < ActionDispatch::IntegrationTest
     buf.safe_concat("</div>")
     assert_equal "<div>&lt;b&gt;x&lt;/b&gt;</div>", buf
     assert buf.html_safe?
+
+    mutated = "<b>x</b>".html_safe
+    mutated.sub!("x", "<script>")
+    refute mutated.html_safe?
+    mutated_all = "<b>x</b>".html_safe
+    mutated_all.gsub!("x", "<script>")
+    refute mutated_all.html_safe?
   end
 
   test "ActiveModel::Attributes classes expose class and instance attribute_names" do

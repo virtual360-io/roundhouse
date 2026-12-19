@@ -170,6 +170,18 @@ class SafeString < String
     super(*args, ActionView::ViewHelpers.html_escape(val))
   end
 
+  # Rails' SafeBuffer marks itself unsafe on in-place pattern replacements,
+  # matching squish! above so untrusted replacements cannot bypass escaping.
+  def sub!(*args, &block)
+    @html_safe = false
+    super
+  end
+
+  def gsub!(*args, &block)
+    @html_safe = false
+    super
+  end
+
   # Rails' `SafeBuffer#+`: still safe, the other side escaped unless it is safe too (a builder's `label + text_field`).
   def +(other)
     return String.new(self) + other.to_s unless html_safe?
