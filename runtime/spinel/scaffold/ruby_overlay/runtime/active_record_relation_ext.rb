@@ -339,6 +339,7 @@ module ActiveRecord
     alias_method :rh_shared_count, :count
     def count(*args, &block)
       if args.empty?
+        return group_count if !block && !@groups.empty?
         rh_shared_count(&block)
       elsif args.length == 1 && !block && (args[0].is_a?(Symbol) || args[0].is_a?(String))
         count_of(args[0])

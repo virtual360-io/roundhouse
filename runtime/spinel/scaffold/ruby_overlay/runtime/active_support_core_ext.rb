@@ -869,11 +869,30 @@ unless ERB::Util.respond_to?(:json_escape)
 end
 
 # I18n.transliterate backed by ActiveSupport::Inflector.transliterate
-# (accepting the I18n gem's keyword arguments such as `replacement:` and `locale:`).
+# (accepting the I18n gem's keyword arguments such as `replacement:` and `locale:`),
+# plus `I18n.exists?(key, locale = nil, **options)`.
 module I18n
   unless respond_to?(:transliterate)
     def self.transliterate(string, locale: nil, replacement: nil, **_options)
       ActiveSupport::Inflector.transliterate(string.to_s, replacement.nil? ? "?" : replacement.to_s)
+    end
+  end
+
+  unless respond_to?(:exists?)
+    def self.exists?(key, _locale = nil, locale: nil, scope: nil, **_options)
+      target_locale = locale.nil? ? _locale : locale
+      loc = target_locale.nil? ? self.locale.to_s : locale_name(target_locale)
+      scope_str = scope_text(scope)
+      full = normalize_key(scope_str.empty? ? key.to_s : "#{scope_str}.#{key}")
+      leaves = runtime_leaves
+      nodes = runtime_nodes
+      opaque = runtime_opaque
+      runtime_chain(loc).any? do |l|
+        k = "#{l}.#{full}"
+        leaves.key?(k) || nodes.key?(k) || opaque.key?(k)
+      end
+    rescue Errno::ENOENT
+      false
     end
   end
 end
@@ -1221,6 +1240,56 @@ if defined?(ActiveSupport::Notifications)
           Thread.current[:active_support_event_gc_ms] = prev_gc
         end
       end
+    end
+  end
+end
+
+# Rails 7.1+ `ActiveSupport::BroadcastLogger` subset on `Rails::Logger`:
+# `broadcast_to(*loggers)` and `stop_broadcasting_to(logger)` forward log lines
+# to attached loggers (e.g. StringIO loggers captured in tests).
+if defined?(Rails::Logger)
+  module Rails
+    class Logger
+      def broadcasts
+        @broadcasts ||= []
+      end
+
+      def broadcast_to(*loggers)
+        loggers.flatten.each { |l| broadcasts << l unless l.nil? || broadcasts.include?(l) }
+        self
+      end
+
+      def stop_broadcasting_to(logger)
+        broadcasts.delete(logger)
+        self
+      end
+
+      %i[debug info warn error fatal].each do |lvl|
+        orig = :"_rh_orig_#{lvl}"
+        next if method_defined?(orig)
+        alias_method orig, lvl
+        define_method(lvl) do |message = nil, &block|
+          msg = message.nil? && block ? block.call : message
+          __send__(orig, msg)
+          broadcasts.each { |b| b.public_send(lvl, msg) if b.respond_to?(lvl) }
+          nil
+        end
+      end
+    end
+  end
+end
+
+# ActiveSupport's `Hash#assert_valid_keys(*valid_keys)` (core_ext/hash/keys.rb).
+class Hash
+  unless method_defined?(:assert_valid_keys)
+    def assert_valid_keys(*valid_keys)
+      valid_keys.flatten!
+      each_key do |k|
+        unless valid_keys.include?(k)
+          raise ArgumentError, "Unknown key: #{k.inspect}. Valid keys are: #{valid_keys.map(&:inspect).join(', ')}"
+        end
+      end
+      self
     end
   end
 end
