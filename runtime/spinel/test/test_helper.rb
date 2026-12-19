@@ -3221,7 +3221,7 @@ module RequestDispatch
         Db.query_cache_begin unless cached
         Db.read_snapshot_begin if snapshot
         begin
-          controller.process_action(action)
+          dispatch_controller_action(controller, action)
         ensure
           Db.read_snapshot_end if snapshot
           Db.query_cache_end unless cached
@@ -3232,7 +3232,7 @@ module RequestDispatch
           Db.query_cache_begin unless cached
           Db.read_snapshot_begin if snapshot
           begin
-            controller.process_action(action)
+            dispatch_controller_action(controller, action)
           ensure
             Db.read_snapshot_end if snapshot
             Db.query_cache_end unless cached
@@ -3295,6 +3295,10 @@ module RequestDispatch
     @request = @__request
     @response = @__response
     @__response
+  end
+
+  def dispatch_controller_action(controller, action)
+    controller.process_action(action)
   end
 
   # A `headers:` key as the env spells it — Rails' `Http::Headers#
