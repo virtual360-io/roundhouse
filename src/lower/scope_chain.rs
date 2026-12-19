@@ -3121,6 +3121,12 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
+                            // Array answers none of these either: `review_destinations.exists?`
+                            // inside a callback with no other scope chain was left on the
+                            // reader's Array and raised NoMethodError.
+                            | "exists?"
+                            | "pluck"
+                            | "ids"
                     )
             {
                 if let ExprNode::Send { method: aname, args: aargs, block: None, .. } = &*r.node {
@@ -5340,8 +5346,48 @@ pub(crate) fn rewrite(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option
             let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
             let ExprNode::If { mut cond, mut then_branch, mut else_branch } = node else { unreachable!() };
             rewrite(&mut cond, ctx, locals);
-            let t = rewrite(&mut then_branch, ctx, locals);
-            let e = rewrite(&mut else_branch, ctx, locals);
+            let mut t = rewrite(&mut then_branch, ctx, locals);
+            let mut e = rewrite(&mut else_branch, ctx, locals);
+            // When one branch already returns a Relation of `model` and the other
+            // is a seedable `has_many` read of the same `model` (e.g.
+            // `source = board ? board.cards : Card.accessible_to(email)`), seed
+            // the association branch to a Relation too so chained queries on the
+            // result do not land on an Array.
+            let seed_matching_branch = |branch: &mut Expr, expected: &ClassId, locals: &mut Locals| -> Option<ClassId> {
+                let candidate = self_qualified_assoc_read(branch.clone(), ctx);
+                if seedable_assoc_read(ctx, &candidate, candidate.span).as_ref() != Some(expected) {
+                    return None;
+                }
+                let span = branch.span;
+                let ty = branch.ty.clone();
+                let mut wrapped = syn(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(candidate),
+                        method: Symbol::from("all"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                wrapped.ty = ty;
+                let seeded = rewrite(&mut wrapped, ctx, locals);
+                if seeded.as_ref() == Some(expected) {
+                    *branch = wrapped;
+                    seeded
+                } else {
+                    None
+                }
+            };
+            match (&t, &e) {
+                (None, Some(model)) => {
+                    t = seed_matching_branch(&mut then_branch, model, locals);
+                }
+                (Some(model), None) => {
+                    e = seed_matching_branch(&mut else_branch, model, locals);
+                }
+                _ => {}
+            }
             *expr.node = ExprNode::If { cond, then_branch, else_branch };
             match (t, e) {
                 (Some(a), Some(b)) if a == b => Some(a),
