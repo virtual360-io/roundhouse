@@ -33,4 +33,28 @@ module ActiveStorage
       m.nil? ? 0 : m[1].to_i
     end
   end
+
+  # Full Enumerable & block/enumerator parity on CRuby for `has_many_attached`
+  # and `<attr>_attachments` proxies (e.g. `ActionText::RichText#embeds_attachments`).
+  class AttachedMany
+    include Enumerable
+
+    def each(&block)
+      return attachments.each unless block_given?
+      attachments.each(&block)
+    end
+
+    def map(&block)
+      return attachments.map unless block_given?
+      attachments.map(&block)
+    end
+
+    def any?(*args, &block)
+      attachments.any?(*args, &block)
+    end
+
+    def count(*args, &block)
+      attachments.count(*args, &block)
+    end
+  end
 end

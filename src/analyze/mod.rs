@@ -822,10 +822,17 @@ impl Analyzer {
                     .or_insert_with(crate::lower::attached::attachment_changes_ty);
             }
             for (_span, attr) in crate::lower::attached::many_attached_attrs(model) {
-                cls.instance_methods.entry(attr).or_insert(Ty::Class {
+                let many_ty = Ty::Class {
                     id: ClassId(Symbol::from("ActiveStorage::AttachedMany")),
                     args: vec![].into(),
-                });
+                };
+                cls.instance_methods.entry(attr.clone()).or_insert(many_ty.clone());
+                cls.instance_methods
+                    .entry(crate::lower::attached::many_attachments_assoc_name(&attr))
+                    .or_insert(many_ty);
+                cls.instance_methods
+                    .entry(crate::lower::attached::many_attachments_loaded_name(&attr))
+                    .or_insert(Ty::Bool);
             }
             // `ActiveStorage::Attachment` helpers synthesized by
             // `lower::attachment_model::push_attachment_record_methods`

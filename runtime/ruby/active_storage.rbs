@@ -327,12 +327,23 @@ module ActiveStorage
     def record_id: () -> Integer?
     def attached?: () -> bool
     def attachments: () -> Array[ActiveStorage::ManyAttachment]
+    def loaded?: () -> bool
+    def includes: (*(Symbol | String | Hash[Symbol, Symbol]) _names) -> ActiveStorage::AttachedMany
+    def preload: (*(Symbol | String | Hash[Symbol, Symbol]) _names) -> ActiveStorage::AttachedMany
+    def to_a: () -> Array[ActiveStorage::ManyAttachment]
     def first: () -> ActiveStorage::ManyAttachment?
+    def last: () -> ActiveStorage::ManyAttachment?
     def _preload_rows: (Array[ActiveStorage::ManyAttachment] rows) -> nil
     def each: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[ActiveStorage::ManyAttachment]
     def map: () { (ActiveStorage::ManyAttachment) -> untyped } -> Array[untyped]
     def size: () -> Integer
+    def length: () -> Integer
+    def count: () -> Integer
     def empty?: () -> bool
+    def any?: () -> bool
+    def present?: () -> bool
+    def blank?: () -> bool
+    def blobs: () -> Array[ActiveStorage::Blob]
     def _sync_blob_ids: (Array[Integer] blob_ids) -> nil
     def attach_blob: (ActiveStorage::Blob blob) -> nil
     def attach: (String data, String filename, String content_type) -> nil

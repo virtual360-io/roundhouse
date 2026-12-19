@@ -1403,6 +1403,12 @@ pub fn many_attachments_assoc_name(attr: &Symbol) -> Symbol {
     Symbol::from(format!("{}_attachments", attr.as_str()))
 }
 
+/// `<attr>_attachments_loaded?` — the flat loaded flag of a
+/// `has_many_attached :<attr>`.
+pub fn many_attachments_loaded_name(attr: &Symbol) -> Symbol {
+    Symbol::from(format!("{}_loaded?", many_attachments_assoc_name(attr).as_str()))
+}
+
 /// `_preload_<attr>_attachment` — the setter the batch loader calls.
 pub fn preload_setter_name(attr: &Symbol) -> Symbol {
     Symbol::from(format!("_preload_{}", attachment_assoc_name(attr).as_str()))
@@ -1524,13 +1530,13 @@ fn push_many_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) 
         body: syn(ExprNode::Seq {
             exprs: vec![
                 syn(ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar { name: cache },
+                    target: crate::expr::LValue::Ivar { name: cache.clone() },
                     value: var_att(&att),
                 }),
                 syn(ExprNode::Lit { value: Literal::Nil }),
             ],
         }),
-        signature: Some(super::model_to_library::fn_sig(vec![(att, many_ty)], Ty::Nil)),
+        signature: Some(super::model_to_library::fn_sig(vec![(att, many_ty.clone())], Ty::Nil)),
         effects: EffectSet::default(),
         enclosing_class: Some(model.name.0.clone()),
         kind: AccessorKind::Method,
@@ -1538,6 +1544,122 @@ fn push_many_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) 
         mutates_self: true,
         block_param: None,
     });
+
+    // Rails' `has_many :<attr>_attachments` reader (e.g.
+    // `ActionText::RichText#embeds_attachments` or `doc.uploads_attachments`).
+    // Delegates to the memoized `ActiveStorage::AttachedMany` proxy so
+    // `.loaded?`, `.includes(:blob)`, and Enumerable reads observe the
+    // batch-preloaded rows installed by `_preload_<attr>_attachments`.
+    let attachments_name = many_attachments_assoc_name(attr);
+    if !super::model_to_library::model_defines_instance_method(model, &attachments_name)
+        && !methods
+            .iter()
+            .any(|m| m.name == attachments_name && m.receiver == MethodReceiver::Instance)
+    {
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: attachments_name,
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: syn(ExprNode::Send {
+                recv: Some(syn(ExprNode::SelfRef)),
+                method: attr.clone(),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            }),
+            signature: Some(super::model_to_library::fn_sig(vec![], many_ty)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
+
+    // `def <attr>_attachments_loaded?` — flat predicate `lower::assoc_loaded`
+    // rewrites `association(:<attr>_attachments).loaded?` onto.
+    let loaded_name = many_attachments_loaded_name(attr);
+    if !super::model_to_library::model_defines_instance_method(model, &loaded_name)
+        && !methods
+            .iter()
+            .any(|m| m.name == loaded_name && m.receiver == MethodReceiver::Instance)
+    {
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: loaded_name,
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: syn(ExprNode::Seq {
+                exprs: vec![
+                    syn(ExprNode::Assign {
+                        target: crate::expr::LValue::Var {
+                            id: crate::ident::VarId(0),
+                            name: cached.clone(),
+                        },
+                        value: syn(ExprNode::Ivar { name: cache }),
+                    }),
+                    syn(ExprNode::If {
+                        cond: syn(ExprNode::Send {
+                            recv: Some(syn(ExprNode::Send {
+                                recv: Some(var(&cached)),
+                                method: Symbol::from("nil?"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            })),
+                            method: Symbol::from("!"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        }),
+                        then_branch: syn(ExprNode::If {
+                            cond: syn(ExprNode::Send {
+                                recv: Some(syn(ExprNode::Send {
+                                    recv: Some(var(&cached)),
+                                    method: Symbol::from("record_id"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                })),
+                                method: Symbol::from("=="),
+                                args: vec![syn(ExprNode::Ivar { name: Symbol::from("id") })],
+                                block: None,
+                                parenthesized: false,
+                            }),
+                            then_branch: syn(ExprNode::Send {
+                                recv: Some(var(&cached)),
+                                method: Symbol::from("loaded?"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            }),
+                            else_branch: syn(ExprNode::Lit {
+                                value: Literal::Bool { value: false },
+                            }),
+                        }),
+                        else_branch: syn(ExprNode::Lit {
+                            value: Literal::Bool { value: false },
+                        }),
+                    }),
+                ],
+            }),
+            signature: Some(super::model_to_library::fn_sig(vec![], Ty::Bool)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
 }
 
 // ── the preload scope ──────────────────────────────────────────
