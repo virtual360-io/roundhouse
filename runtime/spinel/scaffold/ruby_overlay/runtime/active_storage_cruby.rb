@@ -86,6 +86,7 @@ module ActiveStorage
       elsif @key.nil? || @key.empty?
         @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, @byte_size.to_i) : SecureRandom.base36(28)
       end
+      prev_id = @id
       @id = ActiveRecord.adapter.insert("active_storage_blobs", {
         "key" => @key,
         "filename" => @filename,
@@ -97,7 +98,32 @@ module ActiveStorage
         "created_at" => ActiveSupport.db_now,
       })
       @pending_upload_data = nil
+      if defined?(::Db) && ::Db.respond_to?(:_txn_depth) && ::Db._txn_depth > 0
+        @__rollback_id = prev_id
+        @__rollback_pending_upload = data
+        ::Db._txn_records << ActiveRecord::EnlistedRecord.new(self, 4)
+      end
       true
+    end
+
+    def _rolled_back(kinds, _run_callback)
+      _restore_kinds(kinds)
+      nil
+    end
+
+    def _restore_kinds(_kinds)
+      if defined?(@__rollback_id) && !@__rollback_id.nil?
+        @id = @__rollback_id
+        @pending_upload_data = @__rollback_pending_upload
+      end
+      _forget_rollback_state
+      nil
+    end
+
+    def _forget_rollback_state
+      @__rollback_id = nil
+      @__rollback_pending_upload = nil
+      nil
     end
 
     def save

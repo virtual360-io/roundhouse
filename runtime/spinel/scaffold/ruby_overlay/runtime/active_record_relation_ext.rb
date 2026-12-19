@@ -555,11 +555,11 @@ module ActiveRecord
 
     def resolve_belongs_to_conditions(condition)
       return condition unless condition.is_a?(Hash) && @model.respond_to?(:reflect_on_association)
-      cols = @model.respond_to?(:column_names) ? @model.column_names : nil
+      cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
       rewritten = nil
       condition.each do |k, v|
         ks = k.to_s
-        if !ks.include?(".") && !(cols && cols.include?(ks))
+        if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(k.to_sym))
           refl = @model.reflect_on_association(k)
           if refl && refl.macro == :belongs_to
             unless rewritten

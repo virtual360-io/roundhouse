@@ -129,9 +129,17 @@ b2 = ActiveStorage::Blob.build_after_unfurling(io: StringIO.new("world!"), filen
 raise "build_after_unfurling unsaved" if b2.persisted?
 ActiveStorage::Blob.transaction { b2.save! }
 raise "build_after_unfurling saved" unless b2.persisted?
+b_rb = ActiveStorage::Blob.build_after_unfurling(io: StringIO.new("rollback"), filename: "rb.txt", content_type: "text/plain", identify: false)
+ActiveStorage::Blob.transaction do
+  b_rb.save!
+  raise ActiveRecord::Rollback
+end
+raise "rolled back blob still persisted" if b_rb.persisted?
+b_rb.save!
+raise "retry save! after rollback failed" unless b_rb.persisted? && ActiveStorage::Blob.exists?(b_rb.id)
 raise "Blob.exists?(id)" unless ActiveStorage::Blob.exists?(b1.id)
 raise "Blob.exists?(missing)" if ActiveStorage::Blob.exists?(999_999)
-raise "Blob.pluck(:filename)" unless ActiveStorage::Blob.pluck(:filename).sort == ["hello.txt", "world.txt"]
+raise "Blob.pluck(:filename)" unless ActiveStorage::Blob.pluck(:filename).sort == ["hello.txt", "rb.txt", "world.txt"]
 by_id = ActiveStorage::Blob.where(id: [b1.id, b2.id]).index_by(&:id)
 raise "Blob.where.index_by" unless by_id[b1.id].filename.to_s == "hello.txt" && by_id[b2.id].filename.to_s == "world.txt"
 unsaved = ActiveStorage::Blob.new(filename: "preview.png")
