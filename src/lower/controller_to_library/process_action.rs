@@ -252,19 +252,12 @@ pub(super) fn synthesize_process_action(
         // is what Rails' skipped callback does. lobsters'
         // `track_story_reads` loads the story and the read ribbon the
         // story page renders, then bumps the ribbon after it.
-        let mut dispatch = case_dispatch(publics, inherited, deferred_tails, param);
-        for f in wraps.around.iter().rev() {
-            let wrapped = around_call(f, dispatch.clone());
-            dispatch = match filter_cond(f, param) {
-                Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: dispatch }),
-                None => wrapped,
-            };
-        }
-        stmts.push(dispatch);
-        // `after_action :m` — after the action returns (a halted chain
-        // returned above; an action that raised is in the rescue).
+        let mut dispatch_stmts: Vec<Expr> = vec![case_dispatch(publics, inherited, deferred_tails, param)];
+        // `after_action :m` — after the action returns, INSIDE any
+        // `around_action` callbacks (matching Rails' ActiveSupport::Callbacks
+        // order: before -> around enter -> action -> after -> around exit).
         for a in wraps.after.iter().rev() {
-            stmts.push(match a {
+            dispatch_stmts.push(match a {
                 PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, param),
                 PreambleStmt::Block {
                     body,
@@ -295,6 +288,19 @@ pub(super) fn synthesize_process_action(
                 PreambleStmt::Lead { body } => body.clone(),
             });
         }
+        let mut dispatch = if dispatch_stmts.len() == 1 {
+            dispatch_stmts.into_iter().next().unwrap()
+        } else {
+            syn(ExprNode::Seq { exprs: dispatch_stmts })
+        };
+        for f in wraps.around.iter().rev() {
+            let wrapped = around_call(f, dispatch.clone());
+            dispatch = match filter_cond(f, param) {
+                Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: dispatch }),
+                None => wrapped,
+            };
+        }
+        stmts.push(dispatch);
     }
     // A `prepend_around_action` runs everything registered after it,
     // the action and its after filters too, by yielding: those

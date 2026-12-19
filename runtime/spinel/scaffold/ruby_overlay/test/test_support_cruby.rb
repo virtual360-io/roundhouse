@@ -617,3 +617,58 @@ class TestBase
     end
   end
 end
+
+# Rails' `ActionView::TestCase` view-rendering surface on CRuby:
+# `render(inline: / partial: / layout:)`, `flash`, `tag`, `content_tag`, `raw`,
+# `h`, and populating `@__response` so `assert_select` inspects rendered output.
+module ActionView
+  class TestCase
+    include RequestDispatch if defined?(RequestDispatch)
+    attr_reader :rendered
+
+    def flash
+      ActionController::Current.controller.flash
+    end
+
+    def tag(*args, **kwargs, &block)
+      if args.empty? && kwargs.empty? && block.nil?
+        ActionView::TagBuilder.new
+      else
+        ActionView::ViewHelpers.tag(*args, **kwargs, &block)
+      end
+    end
+
+    def content_tag(name, content_or_options = nil, options = nil, escape = true, &block)
+      ActionView::ViewHelpers.content_tag(name, content_or_options, options, escape, &block)
+    end
+
+    def raw(value)
+      ActionView::ViewHelpers.raw(value)
+    end
+
+    def h(value)
+      ActionView::ViewHelpers.html_escape(value)
+    end
+
+    def render(options = nil, locals_arg = nil, **kwargs, &block)
+      html = ActionView::ViewHelpers.render_view_dynamic(
+        options,
+        locals_arg,
+        controller: ActionController::Current.controller,
+        context: self,
+        **kwargs,
+        &block
+      )
+      @rendered = html
+      @__response = ActionResponse.new(
+        status: 200,
+        body: html.to_s,
+        location: nil,
+        flash: flash,
+        cookies: ActionController::CookieJar.new
+      )
+      @rh_nokogiri_doc = nil if instance_variable_defined?(:@rh_nokogiri_doc)
+      html
+    end
+  end
+end

@@ -6744,14 +6744,16 @@ fn synth_update_hash(
     // false, and the test read as a permissions failure with nothing
     // pointing at mass assignment.
     //
-    // `lower::assoc_attr_key` closes it at the CALL SITE — the one
-    // place the record is still a typed expression rather than a hash
-    // value — rewriting the key to the foreign-key column and the value
-    // to its `id`, so what arrives here is an Integer and goes through
-    // the column loop above. Giving the attrs Hash a value type that
-    // can carry a record is still the deeper fix, and still a change to
-    // the whole mass-assignment seam (initialize included) rather than
-    // to `update` alone.
+    // Association-object keys (`membership.update!(room: other_room)`):
+    // on strict targets (`RuntimeRelation::Absent`) the attrs Hash is
+    // `HashMap<String, serde_json::Value>` and cannot carry a record
+    // instance, so `lower::assoc_attr_key` rewrites call sites and the
+    // key is claimed here to keep it out of the virtual-writer loop.
+    // On the Ruby family (`RuntimeRelation::Present`), `attrs` is a
+    // plain Ruby Hash that CAN hold records (including through dynamic
+    // `**{ vm: vm }.merge(...)` splats call-site rewriting cannot see),
+    // so route each `belongs_to` key through its `<name>=` writer when
+    // present in `attrs`.
     let assoc_names: std::collections::BTreeSet<Symbol> = model
         .associations()
         .into_iter()
@@ -6760,6 +6762,34 @@ fn synth_update_hash(
             _ => None,
         })
         .collect();
+    if runtime_relation == super::RuntimeRelation::Present {
+        for assoc in model.associations() {
+            let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else {
+                continue;
+            };
+            let writer = Symbol::from(format!("{}=", name.as_str()));
+            let has_writer = if *polymorphic {
+                !polymorphic_targets.is_empty()
+                    || super::associations::model_defines_instance_method(model, &writer)
+            } else {
+                table.columns.iter().any(|c| &c.name == foreign_key)
+                    || super::associations::model_defines_instance_method(model, &writer)
+            };
+            if has_writer {
+                let assign = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(self_ref()),
+                        method: writer,
+                        args: vec![lookup(name)],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                stmts.push(when_present(name, assign));
+            }
+        }
+    }
 
     // Everything else the model can be assigned through: `attr_accessor`
     // / `attr_writer` virtuals, `typed_store` attrs, the Attributes API,

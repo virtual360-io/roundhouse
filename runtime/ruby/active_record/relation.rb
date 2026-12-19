@@ -1586,11 +1586,49 @@ module ActiveRecord
     def joins_with_kind!(kind, spec)
       unload_records
       frag = join_fragment_for(kind, spec)
-      unless @joins.include?(frag)
-        own_joins
-        @joins << frag
-      end
+      append_join_clauses!(frag)
       self
+    end
+
+    # Split multi-hop SQL join strings (e.g. "INNER JOIN a ON ... INNER JOIN b ON ...")
+    # into individual clauses before deduplicating, so combining `joins(:a)` and
+    # `joins(a: :b)` never repeats `INNER JOIN a ON ...` (which SQLite rejects as
+    # ambiguous column references).
+    def append_join_clauses!(frag)
+      clauses = split_join_clauses(frag)
+      clauses.each do |clause|
+        unless @joins.include?(clause)
+          own_joins
+          @joins << clause
+        end
+      end
+      nil
+    end
+
+    def split_join_clauses(frag)
+      markers = [" INNER JOIN ", " LEFT OUTER JOIN ", " LEFT JOIN ", " RIGHT OUTER JOIN ", " CROSS JOIN "]
+      out = []
+      pos = 0
+      n = frag.length
+      while pos < n
+        next_at = -1
+        markers.each do |marker|
+          idx = frag.index(marker, pos + 1)
+          if !idx.nil? && (next_at == -1 || idx < next_at)
+            next_at = idx
+          end
+        end
+        if next_at == -1
+          piece = frag[pos, n - pos].to_s.strip
+          out << piece unless piece.empty?
+          break
+        else
+          piece = frag[pos, next_at - pos].to_s.strip
+          out << piece unless piece.empty?
+          pos = next_at + 1
+        end
+      end
+      out
     end
 
     def left_outer_joins(*specs)

@@ -139,6 +139,7 @@ module ActiveSupport
     end
 
     def self.start_processing(controller, action, route_pattern = "")
+      Thread.current[:active_support_render_depth] = 0
       return 0.0 unless @process_listening
       now = monotonic_now
       payload = route_pattern.empty? ? { controller: controller, action: action } : { controller: controller, action: action, route_pattern: route_pattern }

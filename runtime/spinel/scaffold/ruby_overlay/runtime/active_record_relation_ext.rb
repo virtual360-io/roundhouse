@@ -153,6 +153,21 @@ module ActiveRecord
       rh_shared_select(*specs)
     end
 
+    # Rails' `ActiveRecord::Relation#explain`: runs EXPLAIN QUERY PLAN (SQLite)
+    # or EXPLAIN (PostgreSQL) on the relation's SQL and returns a readable plan.
+    def explain
+      sql = to_sql
+      plan_sql = if ActiveRecord.adapter.respond_to?(:dialect_name) && ActiveRecord.adapter.dialect_name.to_s == "postgresql"
+        "EXPLAIN #{sql}"
+      else
+        "EXPLAIN QUERY PLAN #{sql}"
+      end
+      rows = ActiveRecord.adapter.select_rows(plan_sql)
+      lines = ["EXPLAIN for: #{sql}"]
+      rows.each { |row| lines << Array(row).join("|") }
+      lines.join("\n")
+    end
+
     # Rails' `FinderMethods#first(limit = nil)` and `#last(limit = nil)`:
     # the shared runtime splits counted forms into `first_n` / `last_n` for
     # strict targets, while dynamic call sites and tests invoke `first(n)` /

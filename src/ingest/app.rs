@@ -19147,6 +19147,11 @@ fn test_case_helpers(
             for lc in reopened.iter().rev().filter(|lc| lc.name.0.as_str().trim_start_matches("::") == name) {
                 let mut lc = lc.clone();
                 lc.methods.retain(|m| !shadowed.contains(&m.name));
+                for m in &mut lc.methods {
+                    if should_restore_helper_keywords(&m.params) {
+                        restore_source_keywords(&mut m.params);
+                    }
+                }
                 out.push(lc);
             }
             current = match bases.iter().find(|b| b.name.0.as_str() == name) {
@@ -19166,9 +19171,54 @@ fn test_case_helpers(
     }
     out.extend(shared.iter().cloned().map(|mut lc| {
         lc.methods.retain(|m| !shadowed.contains(&m.name));
+        for m in &mut lc.methods {
+            if should_restore_helper_keywords(&m.params) {
+                restore_source_keywords(&mut m.params);
+            }
+        }
         lc
     }));
     out
+}
+
+/// True when a test helper's flattened keyword parameters must stay Ruby
+/// keywords: either the signature also carries `*rest` / `**kwrest`, or a
+/// non-last optional keyword has a non-context-free default (like
+/// `expires: 2.hours.from_now`) that `helper_kwargs::respell` cannot inline
+/// when a caller skips that keyword.
+fn should_restore_helper_keywords(params: &[crate::dialect::Param]) -> bool {
+    if params.iter().any(|p| p.from_kwrest || p.rest) {
+        return true;
+    }
+    let kw_indices: Vec<usize> = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.from_keyword.then_some(i))
+        .collect();
+    if kw_indices.len() < 2 {
+        return false;
+    }
+    let last_kw = *kw_indices.last().unwrap();
+    kw_indices.into_iter().any(|i| {
+        i < last_kw
+            && params[i]
+                .default
+                .as_ref()
+                .is_some_and(|d| !is_context_free_helper_default(d))
+    })
+}
+
+fn is_context_free_helper_default(e: &crate::expr::Expr) -> bool {
+    match &*e.node {
+        crate::expr::ExprNode::Lit { .. } | crate::expr::ExprNode::Const { .. } => true,
+        crate::expr::ExprNode::Array { elements, .. } => {
+            elements.iter().all(is_context_free_helper_default)
+        }
+        crate::expr::ExprNode::Hash { entries, .. } => entries
+            .iter()
+            .all(|(k, v)| is_context_free_helper_default(k) && is_context_free_helper_default(v)),
+        _ => false,
+    }
 }
 
 fn ingest_test_helper_modules<V: Vfs + ?Sized>(

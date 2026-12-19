@@ -43,15 +43,16 @@ use crate::expr::{Expr, ExprNode};
 use crate::ty::Ty;
 
 pub fn apply_symbolize_keys_grounding(app: &mut App) {
-    super::for_each_hook_body(app, &mut rewrite);
+    let preserve_native_keys = app.native_object_extend;
+    super::for_each_hook_body(app, &mut |e| rewrite(e, preserve_native_keys));
     for view in &mut app.views {
-        rewrite(&mut view.body);
+        rewrite(&mut view.body, preserve_native_keys);
     }
 }
 
-fn rewrite(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite);
-    rewrite_node(expr, true);
+fn rewrite(expr: &mut Expr, preserve_native_keys: bool) {
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, preserve_native_keys));
+    rewrite_node(expr, true, preserve_native_keys);
 }
 
 /// Whether the untyped guard applies: only the targets that ship the
@@ -261,7 +262,7 @@ fn plain_hash_guard(expr: &Expr, r: &Expr, converted: Expr) -> Expr {
     guarded
 }
 
-pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
+pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool, preserve_native_keys: bool) {
     // A `**h.symbolize_keys` argument that `lower::forwarding` made
     // positional is marked on the node in argument position, and the
     // Ruby emitter writes the `**` back from that mark. Whatever replaces
@@ -430,7 +431,11 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
             if method.as_str() == "stringify_keys" && args.is_empty() =>
         {
             match r.ty.as_ref() {
-                Some(Ty::Hash { key, .. }) if **key == Ty::Str => Some(r.clone()),
+                // On CRuby/JRuby (`preserve_native_keys`), keep `.stringify_keys`
+                // rather than erasing it on a `Hash[String, _]` type: an untyped
+                // value's `.to_h` may carry symbol keys at runtime, and Rails'
+                // `stringify_keys` also returns a distinct Hash copy.
+                Some(Ty::Hash { key, .. }) if **key == Ty::Str && !preserve_native_keys => Some(r.clone()),
                 Some(Ty::Hash { key, value }) if **key == Ty::Sym => {
                     let value = value.clone();
                     let mut call = active_support_call(expr.span, "stringify_keys", r.clone());
@@ -457,7 +462,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
                 other => other,
             };
             match hash_ty {
-                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) => {
+                Some(Ty::Hash { key, .. }) if **key == Ty::Sym && matches!(r.ty, Some(Ty::Hash { .. })) && !preserve_native_keys => {
                     Some(r.clone())
                 }
                 // A String-keyed receiver: the real conversion, through
@@ -698,7 +703,7 @@ mod as_json_tests {
                 parenthesized: false,
             },
         );
-        rewrite_node(&mut call, true);
+        rewrite_node(&mut call, true, false);
         call
     }
 
