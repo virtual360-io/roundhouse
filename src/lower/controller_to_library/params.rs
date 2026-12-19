@@ -106,6 +106,9 @@ pub struct ParamsSpec {
     pub lookup_methods: std::collections::BTreeSet<Symbol>,
     /// Writes and unsupported filters prevent use of the value map.
     pub lookup_blocked: bool,
+    /// Unsupported nested filters or block-form/invalid-arity `delete` prevent
+    /// synthesizing typed-field `delete`.
+    pub delete_blocked: bool,
     /// Set by [`ParamsSpecs::carry_nested`]: the target carries nested
     /// params (ruby family), so the value map replaces the scalar helpers.
     pub(crate) ruby_values: bool,
@@ -811,6 +814,7 @@ fn rewrite_params_writes_with(
 fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     let mut calls = Vec::new();
     let mut blocked = Vec::new();
+    let mut delete_blocked = Vec::new();
     let mut written: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut merged: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut direct: Vec<(ClassId, Symbol)> = Vec::new();
@@ -985,7 +989,10 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     || (method.as_str().ends_with('=')
                         && !matches!(method.as_str(), "==" | "===" | "!=" | "<=" | ">="))
                 {
-                    if method.as_str() == "delete" { calls.push((class.clone(), method.clone())); }
+                    if method.as_str() == "delete" {
+                        calls.push((class.clone(), method.clone()));
+                        delete_blocked.push(class.clone());
+                    }
                     blocked.push(class);
                 }
             });
@@ -999,6 +1006,11 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     for class in blocked {
         if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
             spec.lookup_blocked = true;
+        }
+    }
+    for class in delete_blocked {
+        if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
+            spec.delete_blocked = true;
         }
     }
     for (class, key, ty) in merged {
@@ -1221,6 +1233,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 wants_as_json: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
+                delete_blocked: false,
                 ruby_values: false,
                 declaring: Vec::new(),
                 is_canonical: true,
@@ -1283,6 +1296,7 @@ fn record(
                 wants_as_json: false,
                 lookup_methods: Default::default(),
                 lookup_blocked: false,
+                delete_blocked: false,
                 ruby_values: false,
                 declaring: vec![controller.clone()],
                 is_canonical: false,
@@ -1334,6 +1348,7 @@ fn collect_from_expr(
         record(resource, fields, controller, expr.span, Wants::default(), candidates, index, specs);
         if !unsupported.is_empty() {
             specs[index[&key]].lookup_blocked = true;
+            specs[index[&key]].delete_blocked = true;
         }
         // Stop here. The merge form (`permit(...).merge(k: v)`) matched
         // this node with the WIDER field set; recursing would reach the
@@ -2408,10 +2423,9 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         let needs_map_lookup = ["key?", "include?"]
             .iter()
             .any(|m| spec.lookup_methods.contains(&Symbol::from(*m)));
-        let file_bearing_delete = !spec.lookup_blocked
-            && (!spec.file_fields.is_empty() || !spec.file_array_fields.is_empty())
+        let typed_delete = !spec.delete_blocked
             && spec.lookup_methods.contains(&Symbol::from("delete"));
-        if spec.value_demand() && !spec.scalar_lookup() && !(file_bearing_delete && !needs_map_lookup) {
+        if spec.value_demand() && !spec.scalar_lookup() && !(typed_delete && !needs_map_lookup) {
             use crate::diagnostic::{Diagnostic, DiagnosticKind};
             let kind = DiagnosticKind::LowerResidue {
                 pass: Symbol::from("params_scalar_lookup"),
@@ -2428,12 +2442,10 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
                 ),
             });
         }
-        if file_bearing_delete {
+        if typed_delete && !spec.scalar_lookup() {
             methods.push(synth_params_delete(spec));
-            if !spec.scalar_lookup() {
-                methods.push(synth_params_key_p(spec, "key?"));
-                methods.push(synth_params_key_p(spec, "include?"));
-            }
+            methods.push(synth_params_key_p(spec, "key?"));
+            methods.push(synth_params_key_p(spec, "include?"));
         }
         methods.push(synth_to_h(spec));
         if spec.lookup_methods.contains(&Symbol::from("require")) {
