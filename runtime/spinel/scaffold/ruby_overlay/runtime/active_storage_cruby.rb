@@ -320,6 +320,17 @@ module ActiveStorage
     def persisted?
       !@id.nil? && @id != 0
     end
+
+    # Rails' `ActiveStorage::Blob#upload_without_unfurling(io)`: writes raw
+    # bytes to the storage service for an already-built/saved blob without
+    # re-running metadata unfurling.
+    def upload_without_unfurling(io)
+      io.rewind if io.respond_to?(:rewind)
+      data = io.is_a?(String) ? io : io.read.to_s
+      @key = Blob.generate_key(@filename, data.bytesize) if @key.nil? || @key.empty?
+      Blob.service.upload(@key, data)
+      self
+    end
   end
 
   class BlobMetadata
