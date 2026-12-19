@@ -433,6 +433,8 @@ impl<'a> ColumnSlot<'a> {
     fn json_load(&self) -> Expr {
         let slot_ty = super::model_to_library::ty_of_column_slot(self.col);
         let (prelude, json_src) = if let Some(opts) = self.encrypted {
+            let dec_name = Symbol::from(format!("__enc_dec_{}", self.col.name.as_str()));
+            let dec_var = || with_ty(Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: dec_name.clone() }), slot_ty.clone());
             let refresh = with_ty(
                 Expr::new(
                     Span::synthetic(),
@@ -441,14 +443,21 @@ impl<'a> ColumnSlot<'a> {
                             with_ty(
                                 Expr::new(
                                     Span::synthetic(),
-                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_key_name() }, value: self.stored() },
+                                    ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: dec_name.clone() }, value: self.encrypted_load(opts) },
                                 ),
                                 slot_ty.clone(),
                             ),
                             with_ty(
                                 Expr::new(
                                     Span::synthetic(),
-                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_plain_name() }, value: self.encrypted_load(opts) },
+                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_plain_name() }, value: dec_var() },
+                                ),
+                                slot_ty.clone(),
+                            ),
+                            with_ty(
+                                Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Assign { target: LValue::Ivar { name: self.enc_key_name() }, value: self.stored() },
                                 ),
                                 slot_ty.clone(),
                             ),

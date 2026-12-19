@@ -4660,7 +4660,9 @@ impl<'a> BodyTyper<'a> {
                                 || matches!(
                                     recv_ty.as_ref(),
                                     Some(Ty::Union { variants })
-                                        if variants.iter().any(|v| self.owns_operator(Some(v), method, false))
+                                        if !variants.is_empty()
+                                            && variants.iter().any(|v| self.owns_operator(Some(v), method, false))
+                                            && variants.iter().all(|v| matches!(v, Ty::Nil) || self.owns_operator(Some(v), method, false))
                                 )) =>
                         {
                             None

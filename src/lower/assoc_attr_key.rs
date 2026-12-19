@@ -110,10 +110,11 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
     for m in &app.models {
         let model_table = app.schema.tables.get(&m.table.0);
         for a in m.associations() {
-            if let Association::BelongsTo { name, foreign_key, .. } = a {
-                let nullable = model_table
-                    .and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
-                    .is_some_and(|c| c.nullable);
+            if let Association::BelongsTo { name, foreign_key, polymorphic, .. } = a {
+                let nullable = !*polymorphic
+                    && model_table
+                        .and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
+                        .is_some_and(|c| c.nullable);
                 match table.get_mut(name) {
                     Some((existing, _)) if existing != foreign_key => {
                         conflicted.insert(name.clone());

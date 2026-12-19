@@ -1988,24 +1988,31 @@ fn push_belongs_to_counter_caches(
     }
     for (idx, assoc) in model.associations().enumerate() {
         let crate::dialect::Association::BelongsTo {
+            name,
             target,
             foreign_key,
-            polymorphic: false,
+            foreign_type,
+            polymorphic,
+            polymorphic_targets,
+            primary_key,
             counter_cache: Some(cc),
             ..
         } = assoc
         else {
             continue;
         };
+        if *polymorphic && polymorphic_targets.is_empty() {
+            continue;
+        }
         let span = Span::synthetic();
         let counter_col = match cc {
             crate::dialect::CounterCache::Default => {
-                Symbol::from(format!("{}_count", model.table.0.as_str()))
+                Symbol::from(format!("{}_count", crate::naming::rails_table_name(model.name.0.as_str())))
             }
             crate::dialect::CounterCache::Column(col) => col.clone(),
         };
-        let target_const = || {
-            let path: Vec<Symbol> = target
+        let target_const = |cid: &crate::ident::ClassId| {
+            let path: Vec<Symbol> = cid
                 .0
                 .as_str()
                 .trim_start_matches("::")
@@ -2015,16 +2022,67 @@ fn push_belongs_to_counter_caches(
                 .collect();
             Expr::new(span, ExprNode::Const { path })
         };
-        let delta_call = |id_expr: Expr, delta: i64, tag: &str| {
-            let tmp = Symbol::from(format!("__cc_id_{idx}_{tag}"));
-            let tmp_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() });
-            let bind = Expr::new(
-                span,
-                ExprNode::Assign {
-                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: tmp.clone() },
-                    value: id_expr,
-                },
-            );
+        let target_update_call = |cid: &crate::ident::ClassId, id_var: Expr, delta: i64| {
+            if let Some(pk) = primary_key {
+                let where_hash = Expr::new(
+                    span,
+                    ExprNode::Hash {
+                        entries: vec![(
+                            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: pk.clone() } }),
+                            id_var,
+                        )],
+                        kwargs: false,
+                    },
+                );
+                let rel = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(target_const(cid)),
+                        method: Symbol::from("where"),
+                        args: vec![where_hash],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let sql_expr = if delta >= 0 {
+                    format!("{} = COALESCE({}, 0) + {}", counter_col.as_str(), counter_col.as_str(), delta)
+                } else {
+                    format!("{} = COALESCE({}, 0) - {}", counter_col.as_str(), counter_col.as_str(), -delta)
+                };
+                Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(rel),
+                        method: Symbol::from("update_all"),
+                        args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: sql_expr } })],
+                        block: None,
+                        parenthesized: true,
+                    },
+                )
+            } else {
+                let counters_hash = Expr::new(
+                    span,
+                    ExprNode::Hash {
+                        entries: vec![(
+                            Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: counter_col.clone() } }),
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: delta } }),
+                        )],
+                        kwargs: false,
+                    },
+                );
+                Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(target_const(cid)),
+                        method: Symbol::from("update_counters"),
+                        args: vec![id_var, counters_hash],
+                        block: None,
+                        parenthesized: true,
+                    },
+                )
+            }
+        };
+        let non_blank_id_cond = |tmp_var: &dyn Fn() -> Expr| {
             let not_nil = Expr::new(
                 span,
                 ExprNode::Send {
@@ -2054,7 +2112,7 @@ fn push_belongs_to_counter_caches(
                     parenthesized: false,
                 },
             );
-            let cond = Expr::new(
+            Expr::new(
                 span,
                 ExprNode::BoolOp {
                     op: crate::expr::BoolOpKind::And,
@@ -2062,79 +2120,159 @@ fn push_belongs_to_counter_caches(
                     left: not_nil,
                     right: not_zero,
                 },
-            );
-            let counters_hash = Expr::new(
-                span,
-                ExprNode::Hash {
-                    entries: vec![(
-                        Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: counter_col.clone() } }),
-                        Expr::new(span, ExprNode::Lit { value: Literal::Int { value: delta } }),
-                    )],
-                    kwargs: false,
-                },
-            );
-            let call = Expr::new(
+            )
+        };
+        let fk_ivar = || Expr::new(span, ExprNode::Ivar { name: foreign_key.clone() });
+        let saved_change_call = |col: &Symbol| {
+            Expr::new(
                 span,
                 ExprNode::Send {
-                    recv: Some(target_const()),
-                    method: Symbol::from("update_counters"),
-                    args: vec![tmp_var(), counters_hash],
+                    recv: None,
+                    method: Symbol::from("saved_change_to_attribute?"),
+                    args: vec![Expr::new(
+                        span,
+                        ExprNode::Lit { value: Literal::Str { value: col.as_str().to_string() } },
+                    )],
                     block: None,
                     parenthesized: true,
                 },
-            );
-            seq(vec![
-                bind,
-                Expr::new(
-                    span,
-                    ExprNode::If {
-                        cond,
-                        then_branch: call,
-                        else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
-                    },
-                ),
-            ])
+            )
         };
-        let fk_ivar = || Expr::new(span, ExprNode::Ivar { name: foreign_key.clone() });
+        let prev_attr_call = |col: &Symbol| {
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: None,
+                    method: Symbol::from("attribute_previously_was"),
+                    args: vec![Expr::new(
+                        span,
+                        ExprNode::Lit { value: Literal::Str { value: col.as_str().to_string() } },
+                    )],
+                    block: None,
+                    parenthesized: true,
+                },
+            )
+        };
 
-        fold_into_or_push(methods, model, "after_create", delta_call(fk_ivar(), 1, "c"));
-        fold_into_or_push(methods, model, "after_destroy", delta_call(fk_ivar(), -1, "d"));
-
-        let changed = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: None,
-                method: Symbol::from("saved_change_to_attribute?"),
-                args: vec![Expr::new(
+        if *polymorphic {
+            let type_col = foreign_type
+                .clone()
+                .unwrap_or_else(|| Symbol::from(format!("{}_type", name.as_str())));
+            let type_ivar = || Expr::new(span, ExprNode::Ivar { name: type_col.clone() });
+            let poly_delta_call = |type_expr: Expr, id_expr: Expr, delta: i64, tag: &str| {
+                let id_tmp = Symbol::from(format!("__cc_id_{idx}_{tag}"));
+                let type_tmp = Symbol::from(format!("__cc_type_{idx}_{tag}"));
+                let id_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: id_tmp.clone() });
+                let type_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: type_tmp.clone() });
+                let bind_id = Expr::new(
                     span,
-                    ExprNode::Lit { value: Literal::Str { value: foreign_key.as_str().to_string() } },
-                )],
-                block: None,
-                parenthesized: true,
-            },
-        );
-        let prev_fk = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: None,
-                method: Symbol::from("attribute_previously_was"),
-                args: vec![Expr::new(
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: id_tmp.clone() },
+                        value: id_expr,
+                    },
+                );
+                let bind_type = Expr::new(
                     span,
-                    ExprNode::Lit { value: Literal::Str { value: foreign_key.as_str().to_string() } },
-                )],
-                block: None,
-                parenthesized: true,
-            },
-        );
-        let update_body = Expr::new(
-            span,
-            ExprNode::If {
-                cond: changed,
-                then_branch: seq(vec![delta_call(prev_fk, -1, "u_old"), delta_call(fk_ivar(), 1, "u_new")]),
-                else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
-            },
-        );
-        fold_into_or_push(methods, model, "after_update", update_body);
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: type_tmp.clone() },
+                        value: type_expr,
+                    },
+                );
+                let mut dispatch = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+                for t in polymorphic_targets.iter().rev() {
+                    let eq = Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(type_var()),
+                            method: Symbol::from("=="),
+                            args: vec![Expr::new(span, ExprNode::Lit { value: Literal::Str { value: t.0.as_str().to_string() } })],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    dispatch = Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: eq,
+                            then_branch: target_update_call(t, id_var(), delta),
+                            else_branch: dispatch,
+                        },
+                    );
+                }
+                seq(vec![
+                    bind_id,
+                    bind_type,
+                    Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: non_blank_id_cond(&id_var),
+                            then_branch: dispatch,
+                            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                        },
+                    ),
+                ])
+            };
+            fold_into_or_push(methods, model, "after_create", poly_delta_call(type_ivar(), fk_ivar(), 1, "c"));
+            fold_into_or_push(methods, model, "after_destroy", poly_delta_call(type_ivar(), fk_ivar(), -1, "d"));
+            let changed = Expr::new(
+                span,
+                ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::Or,
+                    surface: crate::expr::BoolOpSurface::Symbol,
+                    left: saved_change_call(foreign_key),
+                    right: saved_change_call(&type_col),
+                },
+            );
+            let update_body = Expr::new(
+                span,
+                ExprNode::If {
+                    cond: changed,
+                    then_branch: seq(vec![
+                        poly_delta_call(prev_attr_call(&type_col), prev_attr_call(foreign_key), -1, "u_old"),
+                        poly_delta_call(type_ivar(), fk_ivar(), 1, "u_new"),
+                    ]),
+                    else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                },
+            );
+            fold_into_or_push(methods, model, "after_update", update_body);
+        } else {
+            let delta_call = |id_expr: Expr, delta: i64, tag: &str| {
+                let tmp = Symbol::from(format!("__cc_id_{idx}_{tag}"));
+                let tmp_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: tmp.clone() });
+                let bind = Expr::new(
+                    span,
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: tmp.clone() },
+                        value: id_expr,
+                    },
+                );
+                seq(vec![
+                    bind,
+                    Expr::new(
+                        span,
+                        ExprNode::If {
+                            cond: non_blank_id_cond(&tmp_var),
+                            then_branch: target_update_call(target, tmp_var(), delta),
+                            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                        },
+                    ),
+                ])
+            };
+            fold_into_or_push(methods, model, "after_create", delta_call(fk_ivar(), 1, "c"));
+            fold_into_or_push(methods, model, "after_destroy", delta_call(fk_ivar(), -1, "d"));
+            let update_body = Expr::new(
+                span,
+                ExprNode::If {
+                    cond: saved_change_call(foreign_key),
+                    then_branch: seq(vec![
+                        delta_call(prev_attr_call(foreign_key), -1, "u_old"),
+                        delta_call(fk_ivar(), 1, "u_new"),
+                    ]),
+                    else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                },
+            );
+            fold_into_or_push(methods, model, "after_update", update_body);
+        }
     }
 }
 

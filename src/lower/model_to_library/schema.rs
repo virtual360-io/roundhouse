@@ -5043,14 +5043,22 @@ fn push_coded_where_methods(methods: &mut Vec<MethodDef>, model: &Model, table: 
             ),
             Ty::Bool,
         );
-        let single = with_ty(
-            Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
-            values_ty.clone(),
-        );
+        let encoded = if let Some(enc) = det_encrypts.iter().find(|e| e.column == decl.column) {
+            column_slot::encrypt_query_values_call(
+                Span::synthetic(),
+                with_ty(var_ref(d_var), Ty::Str),
+                enc.opts,
+            )
+        } else {
+            with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Array { elements: vec![with_ty(var_ref(d_var), Ty::Str)], style: ArrayStyle::Brackets }),
+                values_ty.clone(),
+            )
+        };
         let wrapped = with_ty(
             seq(vec![
                 assign_d,
-                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: single }), values_ty.clone()),
+                with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_nil, then_branch: empty_values(), else_branch: encoded }), values_ty.clone()),
             ]),
             values_ty.clone(),
         );

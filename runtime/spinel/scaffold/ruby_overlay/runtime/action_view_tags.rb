@@ -393,9 +393,11 @@ module ActionView
           @options.delete("direct_upload")
           options = @options.transform_keys(&:to_s)
           if options["multiple"] && include_hidden
-            hidden_options = options.slice("name", "disabled", "form").merge("value" => "", "type" => "hidden")
+            hidden_options = options.slice("name", "disabled", "form", "index", "multiple").merge("value" => "", "type" => "hidden")
             add_default_name_and_field(hidden_options)
             hidden_options.delete("id")
+            hidden_options.delete("multiple")
+            hidden_options.delete("index")
             tag("input", hidden_options.merge(ActionView::Base.hidden_autocomplete)) + super
           else
             super

@@ -705,7 +705,7 @@ fn push_association_names(methods: &mut Vec<MethodDef>, model: &Model) {
         .map(|a| {
             let col = match a {
                 Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Default), .. } => {
-                    format!("{}_count", model.table.0.as_str())
+                    format!("{}_count", crate::naming::rails_table_name(model.name.0.as_str()))
                 }
                 Association::BelongsTo { counter_cache: Some(crate::dialect::CounterCache::Column(c)), .. } => {
                     c.as_str().to_string()

@@ -188,6 +188,7 @@ fn article_lowers_with_schema_methods() {
         "_association_polymorphic",
         "_association_class_names",
         "_association_direct_joinable",
+        "_association_counter_caches",
         "schema_column_types",
     ];
     for m in &lc.methods {

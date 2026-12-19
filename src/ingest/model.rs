@@ -6032,11 +6032,12 @@ fn parse_association(
                             .map(|s| crate::dialect::Touch::Column(Symbol::from(s.as_str()))),
                     }
                 }
-                "counter_cache" if method == "belongs_to" && (bool_value(&value).is_some() || symbol_value(&value).is_some()) => {
+                "counter_cache" if method == "belongs_to" && (bool_value(&value).is_some() || symbol_value(&value).is_some() || string_value(&value).is_some()) => {
                     counter_cache = match bool_value(&value) {
                         Some(true) => Some(crate::dialect::CounterCache::Default),
                         Some(false) => None,
                         None => symbol_value(&value)
+                            .or_else(|| string_value(&value))
                             .map(|s| crate::dialect::CounterCache::Column(Symbol::from(s.as_str()))),
                     };
                 }
