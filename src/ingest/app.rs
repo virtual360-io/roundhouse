@@ -4797,10 +4797,35 @@ fn record_mixin_sends(app: &mut App) {
             by.entry(&c.name).or_default().push(c);
             by
         });
-    let mut library_sends = crate::det::HashSet::default();
+    let mut external_sends = crate::det::HashSet::default();
     for class in &app.library_classes {
         for method in &class.methods {
-            walk(&method.body, &mut library_sends);
+            walk(&method.body, &mut external_sends);
+        }
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            walk(&action.body, &mut external_sends);
+        }
+        for method in controller.class_methods() {
+            walk(&method.body, &mut external_sends);
+        }
+    }
+    for view in &app.views {
+        walk(&view.body, &mut external_sends);
+    }
+    for tm in &app.test_modules {
+        if let Some(setup) = &tm.setup {
+            walk(setup, &mut external_sends);
+        }
+        for (_, value) in &tm.constants {
+            walk(value, &mut external_sends);
+        }
+        for t in &tm.tests {
+            walk(&t.body, &mut external_sends);
+        }
+        for h in &tm.helpers {
+            walk(&h.body, &mut external_sends);
         }
     }
     let mut found: Vec<Vec<crate::ident::Symbol>> = Vec::new();
@@ -4819,7 +4844,7 @@ fn record_mixin_sends(app: &mut App) {
                 pending.extend(module.includes.iter().cloned());
             }
         }
-        sends.extend(library_sends.iter().filter(|s| names_a_column_of(model, s.as_str())).cloned());
+        sends.extend(external_sends.iter().filter(|s| names_a_column_of(model, s.as_str())).cloned());
         // Only the names the model's demand reads: the per-column Dirty spellings it synthesizes on demand.
         let mut sends: Vec<_> = sends.into_iter().filter(|s| crate::lower::model_to_library::schema::is_pending_change_spelling(s.as_str())).collect();
         sends.sort_by(|a, b| a.as_str().cmp(b.as_str()));

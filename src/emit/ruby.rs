@@ -1942,9 +1942,12 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                     );
                     let stripped = strip_require_headers(&helper_emitted.content);
                     let lines: Vec<&str> = stripped.lines().collect();
-                    if lines.len() >= 2 {
-                        for line in &lines[1..lines.len() - 1] {
-                            header_block.push_str(line);
+                    let depth = class_name.split("::").count();
+                    let extra_indent = "  ".repeat(depth.saturating_sub(1));
+                    if lines.len() >= depth * 2 {
+                        for line in &lines[depth..lines.len() - depth] {
+                            let dedented = line.strip_prefix(extra_indent.as_str()).unwrap_or(line);
+                            header_block.push_str(dedented);
                             header_block.push('\n');
                         }
                         header_block.push('\n');
