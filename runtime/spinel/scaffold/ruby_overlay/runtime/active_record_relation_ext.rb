@@ -331,23 +331,9 @@ module ActiveRecord
       rh_shared_all?(&block)
     end
 
-    # Array-style indexing, Enumerable `find` with block / multi-id `find`,
-    # `count(col_or_item)`, `sum { ... }`, and JSON serialization.
+    # Array-style indexing, `count(col_or_item)`, `sum { ... }`, and JSON serialization.
     def [](*args)
       to_a[*args]
-    end
-
-    alias_method :rh_shared_find, :find
-    def find(*args, &block)
-      if args.empty?
-        to_a.find(&block)
-      elsif block && args.length == 1
-        to_a.find(args[0], &block)
-      elsif args.length == 1
-        rh_shared_find(args[0])
-      else
-        rh_shared_find(args)
-      end
     end
 
     alias_method :rh_shared_count, :count
