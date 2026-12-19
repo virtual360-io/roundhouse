@@ -734,10 +734,19 @@ impl<'a> BodyTyper<'a> {
         // Required parameters come first, so the extra ones (optional,
         // keyword, keyword rest) leave their positions alone; the Lambda
         // arm binds the extras themselves from their defaults.
-        let ExprNode::Lambda { params, .. } = &*block.node else {
+        let ExprNode::Lambda { params, rest_param, block_param, block_locals, .. } = &*block.node else {
             return new_ctx;
         };
-        for name in params { new_ctx.class_objects.remove(name); new_ctx.query_class_objects.remove(name); }
+        for name in params
+            .iter()
+            .chain(rest_param.iter())
+            .chain(block_param.iter())
+            .chain(block_locals.iter())
+        {
+            new_ctx.local_bindings.remove(name);
+            new_ctx.class_objects.remove(name);
+            new_ctx.query_class_objects.remove(name);
+        }
         super::forget_class_object_writes(block, &mut new_ctx);
         if class_object_receiver && matches!(method.as_str(), "tap" | "then" | "yield_self")
             && !self.owns_operator(recv_ty, method, true)

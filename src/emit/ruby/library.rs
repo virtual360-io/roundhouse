@@ -8246,6 +8246,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         own_methods: None,
         local_records: crate::det::HashMap::default(),
         scalar_locals: crate::det::HashSet::default(),
+        non_name_locals: crate::det::HashSet::default(),
         self_model: None,
         next_local: std::cell::Cell::new(0),
         taken_locals: std::cell::RefCell::new(crate::det::HashSet::default()),
@@ -8351,6 +8352,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
         for m in &mut lc.methods {
             sig.local_records.clear();
             sig.scalar_locals.clear();
+            sig.non_name_locals.clear();
             if let Some(scalars) = wrapper_scalar_params.get(m.name.as_str()) {
                 sig.scalar_locals.extend(scalars.iter().cloned());
             }
@@ -8368,7 +8370,7 @@ fn route_param_lowering(lcs: &mut [LibraryClass], app: &App, tests: bool) {
                 taken.extend(m.params.iter().map(|p| p.name.clone()));
                 crate::lower::model_to_library::markers::collect_local_names(&m.body, &mut taken);
             }
-            rewrite_route_params(&mut m.body, &sig);
+            rewrite_route_params(&mut m.body, &mut sig);
         }
     }
 }
@@ -8807,6 +8809,10 @@ pub(crate) struct RecordSignals<'a> {
     /// scalar-typed values: these never resolve to a model by name alone
     /// (`tag` typed `String` when a `Tag` model also exists).
     scalar_locals: crate::det::HashSet<String>,
+    /// Block-scoped locals bound by an iterator over a non-model collection
+    /// (e.g. `card.tag_list.each do |tag|`). Disables Signal (3)'s bare-name
+    /// model guess while preserving positive type signals.
+    non_name_locals: crate::det::HashSet<String>,
     /// The model whose methods are being rewritten, when the enclosing
     /// class is one — what a bare `self` names there.
     self_model: Option<String>,
@@ -8817,7 +8823,370 @@ pub(crate) struct RecordSignals<'a> {
     taken_locals: std::cell::RefCell<crate::det::HashSet<Symbol>>,
 }
 
-fn rewrite_route_params(expr: &mut Expr, sig: &RecordSignals<'_>) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BlockParamBinding {
+    Model(String),
+    NonModel,
+}
+
+fn is_collection_iterator(method: &str) -> bool {
+    matches!(
+        method,
+        "each"
+            | "each_pair"
+            | "each_with_index"
+            | "each_with_object"
+            | "reverse_each"
+            | "map"
+            | "collect"
+            | "select"
+            | "filter"
+            | "reject"
+            | "filter_map"
+            | "flat_map"
+            | "collect_concat"
+            | "find"
+            | "detect"
+            | "any?"
+            | "all?"
+            | "none?"
+            | "one?"
+            | "count"
+            | "sort_by"
+            | "group_by"
+            | "index_by"
+            | "max_by"
+            | "min_by"
+            | "uniq"
+    )
+}
+
+fn is_chain_preserving_method(method: &str) -> bool {
+    matches!(
+        method,
+        "all"
+            | "where"
+            | "not"
+            | "or"
+            | "and"
+            | "order"
+            | "reorder"
+            | "rewhere"
+            | "unscope"
+            | "unscoped"
+            | "limit"
+            | "offset"
+            | "includes"
+            | "preload"
+            | "eager_load"
+            | "joins"
+            | "left_joins"
+            | "left_outer_joins"
+            | "distinct"
+            | "uniq"
+            | "select"
+            | "filter"
+            | "reject"
+            | "sort"
+            | "sort_by"
+            | "reverse"
+            | "reverse_order"
+            | "compact"
+            | "to_a"
+            | "first"
+            | "last"
+            | "drop"
+            | "take"
+            | "slice"
+            | "from"
+            | "having"
+            | "group"
+            | "merge"
+            | "extending"
+            | "readonly"
+            | "lock"
+            | "none"
+    )
+}
+
+fn is_scalar_extract_method(method: &str) -> bool {
+    matches!(
+        method,
+        "pluck"
+            | "ids"
+            | "pick"
+            | "keys"
+            | "values"
+            | "map"
+            | "collect"
+            | "filter_map"
+            | "flat_map"
+            | "collect_concat"
+            | "split"
+            | "chars"
+            | "bytes"
+            | "lines"
+            | "to_s"
+            | "column_names"
+            | "attribute_names"
+            | "count"
+            | "size"
+            | "length"
+            | "sum"
+    )
+}
+
+fn ty_block_binding(
+    ty: &crate::ty::Ty,
+    all_models: &crate::det::HashSet<String>,
+) -> Option<BlockParamBinding> {
+    match ty.peel_nilable() {
+        crate::ty::Ty::Class { id, .. } => {
+            if all_models.contains(id.0.as_str()) {
+                Some(BlockParamBinding::Model(id.0.as_str().to_string()))
+            } else {
+                Some(BlockParamBinding::NonModel)
+            }
+        }
+        crate::ty::Ty::Str
+        | crate::ty::Ty::Int
+        | crate::ty::Ty::Float
+        | crate::ty::Ty::Sym
+        | crate::ty::Ty::Bool
+        | crate::ty::Ty::Array { .. }
+        | crate::ty::Ty::Hash { .. } => Some(BlockParamBinding::NonModel),
+        _ => None,
+    }
+}
+
+fn plural_model_name(
+    raw: &str,
+    all_models: &crate::det::HashSet<String>,
+) -> Option<String> {
+    let trimmed = raw.trim_start_matches('@');
+    let segs: Vec<&str> = trimmed.split('_').collect();
+    let last = *segs.last()?;
+    if last.is_empty() || crate::naming::singularize(last) == last {
+        return None;
+    }
+    for i in 0..segs.len() {
+        let suffix = segs[i..].join("_");
+        let sing = crate::naming::singularize(&suffix);
+        let camel = crate::naming::camelize(&sing);
+        if all_models.contains(&camel) {
+            return Some(camel);
+        }
+    }
+    None
+}
+
+fn model_collection_chain(
+    expr: &Expr,
+    sig: &RecordSignals<'_>,
+    depth: usize,
+) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    match &*expr.node {
+        ExprNode::Const { path } => {
+            let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            sig.all_models.contains(&joined).then_some(joined)
+        }
+        ExprNode::Var { name, .. } | ExprNode::Ivar { name } => {
+            plural_model_name(name.as_str(), sig.all_models)
+        }
+        ExprNode::Send { recv, method, args, .. } => {
+            if is_scalar_extract_method(method.as_str()) {
+                return None;
+            }
+            if args.is_empty() {
+                if let Some(target) = sig
+                    .collection_targets
+                    .get(method.as_str())
+                    .filter(|t| sig.all_models.contains(*t))
+                {
+                    return Some(target.clone());
+                }
+                if let Some(model) = plural_model_name(method.as_str(), sig.all_models) {
+                    return Some(model);
+                }
+            }
+            if let Some(inner) = recv {
+                if is_chain_preserving_method(method.as_str()) {
+                    return model_collection_chain(inner, sig, depth - 1);
+                }
+                if let ExprNode::Const { path } = &*inner.node {
+                    let joined: String =
+                        path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                    if sig.all_models.contains(&joined) {
+                        return Some(joined);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collection_element_binding(r: &Expr, sig: &RecordSignals<'_>) -> BlockParamBinding {
+    if let Some(ty) = r.ty.as_ref().map(crate::ty::Ty::peel_nilable) {
+        match ty {
+            crate::ty::Ty::Relation { of } => {
+                if sig.all_models.contains(of.0.as_str()) {
+                    return BlockParamBinding::Model(of.0.as_str().to_string());
+                }
+                return BlockParamBinding::NonModel;
+            }
+            crate::ty::Ty::Array { elem } => {
+                if let Some(binding) = ty_block_binding(elem, sig.all_models) {
+                    return binding;
+                }
+            }
+            crate::ty::Ty::Hash { .. } => return BlockParamBinding::NonModel,
+            _ => {}
+        }
+    }
+    if let ExprNode::Array { elements, .. } = &*r.node {
+        if !elements.is_empty() {
+            let mut common: Option<String> = None;
+            let mut all_same = true;
+            for el in elements {
+                match arg_record_model(el, sig) {
+                    Some(m) => match &common {
+                        None => common = Some(m),
+                        Some(existing) if existing == &m => {}
+                        Some(_) => {
+                            all_same = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        all_same = false;
+                        break;
+                    }
+                }
+            }
+            if all_same {
+                if let Some(m) = common {
+                    return BlockParamBinding::Model(m);
+                }
+            }
+        }
+        return BlockParamBinding::NonModel;
+    }
+    if let Some(model) = model_collection_chain(r, sig, 8) {
+        return BlockParamBinding::Model(model);
+    }
+    BlockParamBinding::NonModel
+}
+
+fn iterator_block_bindings(
+    r: &Expr,
+    method: &str,
+    params: &[Symbol],
+    sig: &RecordSignals<'_>,
+) -> Vec<(String, BlockParamBinding)> {
+    let mut out = Vec::new();
+    match method {
+        "each" | "each_pair" if params.len() == 2 => {
+            if let Some(crate::ty::Ty::Hash { key, value }) =
+                r.ty.as_ref().map(crate::ty::Ty::peel_nilable)
+            {
+                let kb = ty_block_binding(key, sig.all_models).unwrap_or(BlockParamBinding::NonModel);
+                let vb = ty_block_binding(value, sig.all_models).unwrap_or(BlockParamBinding::NonModel);
+                out.push((params[0].as_str().to_string(), kb));
+                out.push((params[1].as_str().to_string(), vb));
+            } else {
+                out.push((params[0].as_str().to_string(), BlockParamBinding::NonModel));
+                out.push((params[1].as_str().to_string(), BlockParamBinding::NonModel));
+            }
+        }
+        "each_with_index" => {
+            out.push((params[0].as_str().to_string(), collection_element_binding(r, sig)));
+            if let Some(idx) = params.get(1) {
+                out.push((idx.as_str().to_string(), BlockParamBinding::NonModel));
+            }
+        }
+        "each_with_object" => {
+            out.push((params[0].as_str().to_string(), collection_element_binding(r, sig)));
+            if let Some(acc) = params.get(1) {
+                out.push((acc.as_str().to_string(), BlockParamBinding::NonModel));
+            }
+        }
+        _ => {
+            out.push((params[0].as_str().to_string(), collection_element_binding(r, sig)));
+        }
+    }
+    out
+}
+
+fn push_block_bindings(
+    bindings: &[(String, BlockParamBinding)],
+    sig: &mut RecordSignals<'_>,
+) -> Vec<(String, Option<String>, bool, bool)> {
+    let mut saved = Vec::with_capacity(bindings.len());
+    for (name, binding) in bindings {
+        let prev_rec = sig.local_records.remove(name);
+        let prev_non_name = sig.non_name_locals.contains(name);
+        let prev_scalar = sig.scalar_locals.remove(name);
+        match binding {
+            BlockParamBinding::Model(m) => {
+                sig.local_records.insert(name.clone(), m.clone());
+                sig.non_name_locals.remove(name);
+            }
+            BlockParamBinding::NonModel => {
+                sig.non_name_locals.insert(name.clone());
+            }
+        }
+        saved.push((name.clone(), prev_rec, prev_non_name, prev_scalar));
+    }
+    saved
+}
+
+fn pop_block_bindings(
+    saved: Vec<(String, Option<String>, bool, bool)>,
+    sig: &mut RecordSignals<'_>,
+) {
+    for (name, prev_rec, prev_non_name, prev_scalar) in saved.into_iter().rev() {
+        sig.local_records.remove(&name);
+        if let Some(m) = prev_rec {
+            sig.local_records.insert(name.clone(), m);
+        }
+        if prev_scalar {
+            sig.scalar_locals.insert(name.clone());
+        } else {
+            sig.scalar_locals.remove(&name);
+        }
+        if prev_non_name {
+            sig.non_name_locals.insert(name);
+        } else {
+            sig.non_name_locals.remove(&name);
+        }
+    }
+}
+
+fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
+    if let ExprNode::Send { recv: Some(r), method, args, block: Some(block), .. } = &mut *expr.node {
+        if is_collection_iterator(method.as_str()) {
+            let block_params = match &*block.node {
+                ExprNode::Lambda { params, .. } if !params.is_empty() => Some(params.clone()),
+                _ => None,
+            };
+            if let Some(params) = block_params {
+                let bindings = iterator_block_bindings(r, method.as_str(), &params, sig);
+                rewrite_route_params(r, sig);
+                for a in args.iter_mut() {
+                    rewrite_route_params(a, sig);
+                }
+                let saved = push_block_bindings(&bindings, sig);
+                rewrite_route_params(block, sig);
+                pop_block_bindings(saved, sig);
+                return;
+            }
+        }
+    }
     expr.node.for_each_child_mut(&mut |e| rewrite_route_params(e, sig));
     let is_helper_call = matches!(
         &*expr.node,
@@ -9397,7 +9766,9 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
         // `room_path(room)` unconverted — the same owner-form note
         // `scope_chain::owner_model_from_name` carries.
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => {
-            if matches!(&*arg.node, ExprNode::Var { .. }) && sig.scalar_locals.contains(name.as_str()) {
+            if matches!(&*arg.node, ExprNode::Var { .. })
+                && (sig.scalar_locals.contains(name.as_str()) || sig.non_name_locals.contains(name.as_str()))
+            {
                 return None;
             }
             let camel = crate::naming::camelize(name.as_str());
@@ -9423,8 +9794,11 @@ fn arg_record_model(arg: &Expr, sig: &RecordSignals<'_>) -> Option<String> {
                 .find(|camel| all_models.contains(camel))
         }
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
-            if sig.scalar_locals.contains(method.as_str()) {
+            if sig.scalar_locals.contains(method.as_str()) || sig.non_name_locals.contains(method.as_str()) {
                 return None;
+            }
+            if let Some(model) = sig.local_records.get(method.as_str()) {
+                return Some(model.clone());
             }
             let camel = crate::naming::camelize(method.as_str());
             if all_models.contains(&camel) {

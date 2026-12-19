@@ -1761,6 +1761,9 @@ fn project_path_arg(arg: &Expr, resource: &str, ctx: &ViewCtx, param: &str, type
                     };
                 }
             }
+            if ctx.non_model_locals.iter().any(|l| l == name.as_str()) {
+                return arg.clone();
+            }
             if is_scalar_param_local(name.as_str()) {
                 return arg.clone();
             }

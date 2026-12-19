@@ -1042,6 +1042,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_locals: std::rc::Rc::new(ivar_locals),
         own_flash,
         held_ivars,
+        non_model_locals: Vec::new(),
         temp_seq: std::rc::Rc::new(std::cell::Cell::new(0)),
     };
 
@@ -6440,6 +6441,10 @@ pub(super) struct ViewCtx {
     /// these may stand for the ivar a partial it renders reads
     /// (`caller_record_ivar`).
     pub(super) held_ivars: Vec<String>,
+    /// Block-scoped locals bound by a template iteration over a non-model
+    /// collection (e.g. `@card.tag_list.each do |tag|`), so route helper
+    /// lowering does not project them via `.id`/`.to_param` by name alone.
+    pub(super) non_model_locals: Vec<String>,
     /// Per-render-method counter for synthetic helper temps (e.g.
     /// `radio_button_tag` single-eval bindings). Shared via `Rc<Cell>` across
     /// cloned sub-contexts of the same render method so sequential or nested
@@ -7328,6 +7333,7 @@ impl ViewCtx {
             next.shadow_flash(&n);
             next.ivar_params.retain(|x| x != &n);
             next.held_ivars.retain(|held| held != &n);
+            next.non_model_locals.retain(|x| x != &n);
             if !next.locals.iter().any(|x| x == &n) {
                 next.locals.push(n);
             }

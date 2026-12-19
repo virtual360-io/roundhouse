@@ -657,10 +657,13 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             } else {
                 body.clone()
             };
-            let inner_ctx = ViewCtx {
+            let mut inner_ctx = ViewCtx {
                 in_kept_block: true,
                 ..ctx.with_locals(params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()))
             };
+            inner_ctx
+                .non_model_locals
+                .extend(non_model_iter_params(recv, method.as_str(), params, ctx));
             let inner_stmts = walk_body(&body, &inner_ctx);
             let inner_body = if inner_stmts.len() == 1 {
                 inner_stmts.into_iter().next().unwrap()
@@ -2642,6 +2645,194 @@ fn is_template_iteration(method: &str, args: &[Expr]) -> bool {
     }
 }
 
+fn model_key_in_ctx(class_name: &str, ctx: &ViewCtx) -> bool {
+    let key = ctx
+        .model_param_keys
+        .get(class_name)
+        .cloned()
+        .unwrap_or_else(|| crate::naming::model_param_key(class_name));
+    ctx.model_singulars.contains(&key)
+}
+
+fn plural_matches_model_singular(raw: &str, ctx: &ViewCtx) -> bool {
+    let trimmed = raw.trim_start_matches('@');
+    let segs: Vec<&str> = trimmed.split('_').collect();
+    let Some(&last) = segs.last() else { return false };
+    if last.is_empty() || crate::naming::singularize(last) == last {
+        return false;
+    }
+    (0..segs.len()).any(|i| {
+        let suffix = segs[i..].join("_");
+        let sing = crate::naming::singularize(&suffix);
+        ctx.model_singulars.contains(&sing)
+    })
+}
+
+fn is_model_collection_expr(recv: &Expr, ctx: &ViewCtx, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    if let Some(ty) = recv.ty.as_ref().map(crate::ty::Ty::peel_nilable) {
+        match ty {
+            crate::ty::Ty::Relation { of } => return model_key_in_ctx(of.0.as_str(), ctx),
+            crate::ty::Ty::Array { elem } => match elem.peel_nilable() {
+                crate::ty::Ty::Class { id, .. } => return model_key_in_ctx(id.0.as_str(), ctx),
+                crate::ty::Ty::Str
+                | crate::ty::Ty::Int
+                | crate::ty::Ty::Float
+                | crate::ty::Ty::Sym
+                | crate::ty::Ty::Bool
+                | crate::ty::Ty::Array { .. }
+                | crate::ty::Ty::Hash { .. } => return false,
+                _ => {}
+            },
+            crate::ty::Ty::Hash { .. } => return false,
+            _ => {}
+        }
+    }
+    match &*recv.node {
+        ExprNode::Const { path } => {
+            let joined: String = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            model_key_in_ctx(&joined, ctx)
+        }
+        ExprNode::Var { name, .. } | ExprNode::Ivar { name } => {
+            plural_matches_model_singular(name.as_str(), ctx)
+        }
+        ExprNode::Send { recv: inner, method, args, .. } => {
+            let m = method.as_str();
+            if matches!(
+                m,
+                "pluck"
+                    | "ids"
+                    | "pick"
+                    | "keys"
+                    | "values"
+                    | "map"
+                    | "collect"
+                    | "filter_map"
+                    | "flat_map"
+                    | "collect_concat"
+                    | "split"
+                    | "chars"
+                    | "bytes"
+                    | "lines"
+                    | "to_s"
+            ) {
+                return false;
+            }
+            if args.is_empty() && plural_matches_model_singular(m, ctx) {
+                return true;
+            }
+            if let Some(inner) = inner {
+                if matches!(
+                    m,
+                    "all"
+                        | "where"
+                        | "not"
+                        | "or"
+                        | "and"
+                        | "order"
+                        | "reorder"
+                        | "rewhere"
+                        | "unscope"
+                        | "unscoped"
+                        | "limit"
+                        | "offset"
+                        | "includes"
+                        | "preload"
+                        | "eager_load"
+                        | "joins"
+                        | "left_joins"
+                        | "left_outer_joins"
+                        | "distinct"
+                        | "uniq"
+                        | "select"
+                        | "filter"
+                        | "reject"
+                        | "sort"
+                        | "sort_by"
+                        | "reverse"
+                        | "reverse_order"
+                        | "compact"
+                        | "to_a"
+                        | "first"
+                        | "last"
+                        | "drop"
+                        | "take"
+                        | "slice"
+                        | "from"
+                        | "having"
+                        | "group"
+                        | "merge"
+                        | "extending"
+                        | "readonly"
+                        | "lock"
+                        | "none"
+                ) {
+                    return is_model_collection_expr(inner, ctx, depth - 1);
+                }
+                if let ExprNode::Const { path } = &*inner.node {
+                    let joined: String =
+                        path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                    if model_key_in_ctx(&joined, ctx) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn non_model_iter_params(
+    recv: &Expr,
+    method: &str,
+    params: &[Symbol],
+    ctx: &ViewCtx,
+) -> Vec<String> {
+    if ctx.model_singulars.is_empty() || params.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match method {
+        "times" | "upto" | "downto" | "step" | "each_key" | "each_value" => {
+            out.extend(params.iter().map(|p| p.as_str().to_string()));
+        }
+        "each" | "each_pair" if params.len() == 2 => {
+            if let Some(crate::ty::Ty::Hash { key, value }) =
+                recv.ty.as_ref().map(crate::ty::Ty::peel_nilable)
+            {
+                let key_model = matches!(key.peel_nilable(), crate::ty::Ty::Class { id, .. } if model_key_in_ctx(id.0.as_str(), ctx));
+                let val_model = matches!(value.peel_nilable(), crate::ty::Ty::Class { id, .. } if model_key_in_ctx(id.0.as_str(), ctx));
+                if !key_model {
+                    out.push(params[0].as_str().to_string());
+                }
+                if !val_model {
+                    out.push(params[1].as_str().to_string());
+                }
+            } else {
+                out.push(params[0].as_str().to_string());
+                out.push(params[1].as_str().to_string());
+            }
+        }
+        "each_with_index" | "each_with_object" => {
+            if !is_model_collection_expr(recv, ctx, 8) {
+                out.push(params[0].as_str().to_string());
+            }
+            if let Some(second) = params.get(1) {
+                out.push(second.as_str().to_string());
+            }
+        }
+        _ => {
+            if !is_model_collection_expr(recv, ctx, 8) {
+                out.push(params[0].as_str().to_string());
+            }
+        }
+    }
+    out
+}
+
 fn next_capture_name(outer: &str) -> String {
     let Some(rest) = outer.strip_prefix("_cap") else {
         return "_cap".to_string();
@@ -2977,6 +3168,7 @@ mod tests {
             ivar_locals: Default::default(),
             own_flash: Default::default(),
             held_ivars: Vec::new(),
+            non_model_locals: Vec::new(),
             temp_seq: Default::default(),
         }
     }

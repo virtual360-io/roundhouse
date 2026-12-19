@@ -2311,6 +2311,7 @@ mod tests {
             ivar_locals: Default::default(),
             own_flash: Default::default(),
             held_ivars: Vec::new(),
+            non_model_locals: Vec::new(),
             temp_seq: Default::default(),
             ivar_models: Rc::new(
                 ivar_models
