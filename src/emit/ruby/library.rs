@@ -6122,6 +6122,7 @@ fn is_framework_view_helper(name: &str) -> bool {
             | "select_tag"
             | "options_for_select"
             | "options_from_collection_for_select"
+            | "grouped_options_for_select"
             // Rails' array-of-fragments concat. campfire's
             // `current_user_meta_tags` builds the two `<meta>` tags the
             // page's `<head>` needs and joins them with it.
