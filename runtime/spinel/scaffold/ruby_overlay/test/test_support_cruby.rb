@@ -67,7 +67,7 @@ module RoundhouseSelectorAssertions
           out << ch
         elsif ch == "?" && !values.empty? && substitutable?(values.first)
           val = values.shift
-          out << (val.is_a?(Regexp) ? "\"#{val}\"" : val.to_s.inspect)
+          out << val.to_s.inspect
         else
           out << ch
         end

@@ -23,7 +23,7 @@ module ActionController
         ref = req.referer.to_s
         target = ref if !ref.empty? && (allow_other_host || referer_host_allowed?(ref, req.host))
       end
-      redirect_to(target, notice: notice, alert: alert, status: status)
+      redirect_to(target, notice: notice, alert: alert, status: status, allow_other_host: allow_other_host)
     end
 
     # Rails' `redirect_back(fallback_location:, ...)` — handles calls that
