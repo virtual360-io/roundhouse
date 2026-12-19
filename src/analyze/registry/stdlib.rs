@@ -1418,6 +1418,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("compress=", Ty::Bool),
         ("compression_threshold", Ty::Int),
         ("compression_threshold=", Ty::Int),
+        ("[]", Ty::Untyped),
+        ("[]=", Ty::Untyped),
     ]);
     register_stdlib_class(classes, "ActiveRecord::Encryption", &[
         ("config", ar_enc_config),

@@ -115,6 +115,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
             if !engine
                 && !written_constants(&node).iter().any(|name| class_body_reads.contains(name))
                 && let Some((starts, exprs)) = yielded_self_setup(&node, app, &file_name, &wanted)
+                    .or_else(|| rails_encryption_configure(&node, &file_name, &wanted))
             {
                 app.boot_program.extend(exprs);
                 taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
@@ -173,7 +174,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
                 if node.as_constant_write_node().is_some() || node.as_constant_path_write_node().is_some() {
                     defined.extend(written_constants(&node));
                 }
-                app.boot_program.push(expr);
+                app.boot_program.push(rewrite_ar_encryption_config(&expr));
             }
             taken.insert((path.clone(), start));
         }
@@ -233,6 +234,10 @@ fn boot_configured(target: &str) -> bool {
     let normalized = target.trim_start_matches("::");
     if normalized == "ActiveRecord::Encryption.configure"
         || normalized.starts_with("ActiveRecord::Encryption.config.")
+        || normalized.starts_with("config.active_record.encryption.")
+        || normalized.starts_with("config.active_record.encryption[")
+        || normalized.starts_with("Rails.application.config.active_record.encryption.")
+        || normalized.starts_with("Rails.application.config.active_record.encryption[")
     {
         return true;
     }
@@ -308,6 +313,134 @@ fn yielded_self_setup(node: &ruby_prism::Node<'_>, app: &App, file: &str, wanted
         out.push((start, written));
     }
     Some(out.into_iter().unzip())
+}
+
+/// `Rails.application.configure do … end` configuring `config.active_record.encryption`:
+/// Rails evaluates the block with `self = Rails.application`, so `config.active_record.encryption`
+/// writes `ActiveRecord::Encryption.config`. Unwrap the block when every statement inside it is
+/// already boot-safe (`wanted`) and at least one touches `config.active_record.encryption`,
+/// rewriting that chain to `ActiveRecord::Encryption.config` so both CRuby and Spinel run it
+/// directly without `instance_eval`.
+fn rails_encryption_configure(
+    node: &ruby_prism::Node<'_>,
+    file: &str,
+    wanted: &[(String, u32)],
+) -> Option<(Vec<u32>, Vec<crate::expr::Expr>)> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"configure" || call.arguments().is_some() {
+        return None;
+    }
+    let app_call = call.receiver()?.as_call_node()?;
+    if app_call.name().as_slice() != b"application" || app_call.arguments().is_some() {
+        return None;
+    }
+    let rails_path = super::util::constant_path_of(&app_call.receiver()?)?;
+    if rails_path.as_slice() != ["Rails"] && rails_path.as_slice() != ["", "Rails"] {
+        return None;
+    }
+    let block = call.block()?.as_block_node()?;
+    if block.parameters().is_some() {
+        return None;
+    }
+    let body = block.body()?.as_statements_node()?;
+    let starts: Vec<u32> = body
+        .body()
+        .iter()
+        .map(|stmt| stmt.location().start_offset() as u32)
+        .collect();
+    if starts.is_empty() || !starts.iter().all(|start| wanted.iter().any(|(_, s)| s == start)) {
+        return None;
+    }
+    let (read, _) = super::prism::scope(|| {
+        super::survey::without_recording(|| super::expr::ingest_expr(&body.as_node(), file))
+    });
+    let expr = read.ok()?;
+    let mut touched_encryption = false;
+    let rewritten = rewrite_ar_encryption_config_inner(&expr, &mut touched_encryption);
+    if !touched_encryption {
+        return None;
+    }
+    let exprs = match *rewritten.node {
+        ExprNode::Seq { exprs } => exprs,
+        _ => vec![rewritten],
+    };
+    Some((starts, exprs))
+}
+
+fn is_rails_application_expr(expr: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(rails), method, args, block: None, .. } = &*expr.node else {
+        return false;
+    };
+    if method.as_str() != "application" || !args.is_empty() {
+        return false;
+    }
+    matches!(
+        &*rails.node,
+        ExprNode::Const { path }
+            if matches!(
+                path.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice(),
+                ["Rails"] | ["", "Rails"]
+            )
+    )
+}
+
+fn is_ar_encryption_config_chain(expr: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(ar), method, args, block: None, .. } = &*expr.node else {
+        return false;
+    };
+    if method.as_str() != "encryption" || !args.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv: Some(cfg), method: ar_m, args: ar_args, block: None, .. } = &*ar.node else {
+        return false;
+    };
+    if ar_m.as_str() != "active_record" || !ar_args.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv: cfg_recv, method: cfg_m, args: cfg_args, block: None, .. } = &*cfg.node else {
+        return false;
+    };
+    if cfg_m.as_str() != "config" || !cfg_args.is_empty() {
+        return false;
+    }
+    cfg_recv.as_ref().is_none_or(is_rails_application_expr)
+}
+
+fn rewrite_ar_encryption_config(expr: &Expr) -> Expr {
+    let mut touched = false;
+    rewrite_ar_encryption_config_inner(expr, &mut touched)
+}
+
+fn rewrite_ar_encryption_config_inner(expr: &Expr, touched: &mut bool) -> Expr {
+    let flag = std::cell::Cell::new(false);
+    let out = crate::lower::controller_to_library::util::map_expr(expr, &|e| {
+        if is_ar_encryption_config_chain(e) {
+            flag.set(true);
+            let mut enc = Expr::new(
+                e.span,
+                ExprNode::Const {
+                    path: vec![Symbol::from("ActiveRecord"), Symbol::from("Encryption")],
+                },
+            );
+            enc.decisions |= crate::expr::GENERATED_CONST_REF;
+            Some(Expr::new(
+                e.span,
+                ExprNode::Send {
+                    recv: Some(enc),
+                    method: Symbol::from("config"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            ))
+        } else {
+            None
+        }
+    });
+    if flag.get() {
+        *touched = true;
+    }
+    out
 }
 
 /// The constant a ledger target calls or writes: `Rack::Attack` of
