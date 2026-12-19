@@ -483,10 +483,39 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
         ));
     }
     // `ActiveModel::AttributeAssignment#assign_attributes`: synthesize even
-    // when the class defines its own `initialize`, collecting public custom
-    // writers (`def foo=`) alongside declared attributes.
+    // when the class defines its own `initialize`, collecting only public
+    // writers (`attr_accessor`, `attr_writer`, `attribute`, and public 1-arg
+    // `def foo=`) — never `attr_reader`-only attributes or private setters.
     if !defines_assign_attributes {
-        let mut assignable = names;
+        let mut non_public_writers: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for item in &model.body {
+            if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                && method.receiver == MethodReceiver::Instance
+                && method.visibility != crate::dialect::MethodVisibility::Public
+                && let Some(stem) = method.name.as_str().strip_suffix('=')
+            {
+                non_public_writers.insert(Symbol::from(stem));
+            }
+        }
+        for m in methods.iter() {
+            if m.receiver == MethodReceiver::Instance
+                && m.visibility != crate::dialect::MethodVisibility::Public
+                && let Some(stem) = m.name.as_str().strip_suffix('=')
+            {
+                non_public_writers.insert(Symbol::from(stem));
+            }
+        }
+        let mut assignable: Vec<Symbol> = Vec::new();
+        for name in super::markers::attr_declared(model, false) {
+            if !non_public_writers.contains(&name) && !assignable.contains(&name) {
+                assignable.push(name);
+            }
+        }
+        for name in &attribute_api {
+            if !non_public_writers.contains(name) && !assignable.contains(name) {
+                assignable.push(name.clone());
+            }
+        }
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Method { method, .. } = item else { continue };
             if method.receiver != MethodReceiver::Instance
@@ -503,11 +532,11 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
                 continue;
             }
             let sym = Symbol::from(stem);
-            if !assignable.contains(&sym) {
+            if !non_public_writers.contains(&sym) && !assignable.contains(&sym) {
                 assignable.push(sym);
             }
         }
-        if !assignable.is_empty() {
+        if !assignable.is_empty() || model.parent.is_none() {
             methods.push(crate::lower::active_model_model::attributes_assign_attributes(
                 &model.name,
                 model.span,

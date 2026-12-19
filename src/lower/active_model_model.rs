@@ -83,7 +83,9 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
         }
         let writers = attribute_writers(&lc.methods);
         let owner = lc.name.clone();
-        lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &[], &[]));
+        if !defines(lc, "initialize") {
+            lc.methods.push(attributes_initialize(&owner, Span::synthetic(), &writers, &[], &[]));
+        }
         if !defines(lc, "assign_attributes") {
             lc.methods.push(attributes_assign_attributes(&owner, Span::synthetic(), &writers));
         }
@@ -101,13 +103,10 @@ pub fn apply_active_model_model_synthesis(app: &mut App) -> Vec<Diagnostic> {
 /// `None` when the class can be synthesized; otherwise the reason the
 /// ledger records.
 fn decline_reason(lc: &LibraryClass) -> Option<&'static str> {
-    if defines(lc, "initialize") {
-        return Some("class defines its own initialize");
-    }
     if defines(lc, "validate") || declares_validates(lc) {
         return Some("class declares validations, which this pass does not lower");
     }
-    if attribute_writers(&lc.methods).is_empty() {
+    if !defines(lc, "initialize") && attribute_writers(&lc.methods).is_empty() {
         return Some("class declares no attribute writers to assign through");
     }
     None
@@ -129,19 +128,41 @@ fn declares_validates(lc: &LibraryClass) -> bool {
     })
 }
 
-/// The names a `attr_writer` / `attr_accessor` declared, in declaration
-/// order. Ingest tags those `AccessorKind::AttributeWriter`, so this
-/// reads the tag rather than re-deriving the shape from the body.
+/// The public attribute writers (`attr_writer` / `attr_accessor` or public
+/// 1-arg `def foo=` setters), in declaration order, excluding any writer
+/// overridden with non-public visibility.
 fn attribute_writers(methods: &[MethodDef]) -> Vec<Symbol> {
+    let mut non_public: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+    for m in methods {
+        if m.receiver == MethodReceiver::Instance
+            && m.visibility != crate::dialect::MethodVisibility::Public
+            && let Some(base) = m.name.as_str().strip_suffix('=')
+        {
+            non_public.insert(Symbol::from(base));
+        }
+    }
     let mut out = Vec::new();
     for m in methods {
-        if m.receiver != MethodReceiver::Instance || m.kind != AccessorKind::AttributeWriter {
+        if m.receiver != MethodReceiver::Instance
+            || m.visibility != crate::dialect::MethodVisibility::Public
+        {
+            continue;
+        }
+        let is_attr_writer = m.kind == AccessorKind::AttributeWriter;
+        let is_custom_setter = m.kind == AccessorKind::Method && m.params.len() == 1;
+        if !is_attr_writer && !is_custom_setter {
             continue;
         }
         let name = m.name.as_str();
         let Some(base) = name.strip_suffix('=') else { continue };
+        let mut chars = base.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
         let base = Symbol::from(base);
-        if !out.contains(&base) {
+        if !non_public.contains(&base) && !out.contains(&base) {
             out.push(base);
         }
     }

@@ -103,14 +103,24 @@ module Turbo
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
         body = (html || content || "").to_s
-        Broadcasts.record(action: :before, stream: stream, target: (target || targets).to_s, html: body, attributes: attributes)
+        if target.nil? && !targets.nil?
+          extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
+          Broadcasts.record(action: :before, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")
+        else
+          Broadcasts.record(action: :before, stream: stream, target: target.to_s, html: body, attributes: attributes)
+        end
       end
 
       def broadcast_after_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **_rendering)
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
         body = (html || content || "").to_s
-        Broadcasts.record(action: :after, stream: stream, target: (target || targets).to_s, html: body, attributes: attributes)
+        if target.nil? && !targets.nil?
+          extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
+          Broadcasts.record(action: :after, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")
+        else
+          Broadcasts.record(action: :after, stream: stream, target: target.to_s, html: body, attributes: attributes)
+        end
       end
 
       def broadcast_action_to(*streamables, action:, target: nil, targets: nil, html: nil, content: nil, attributes: "", **_rendering)
@@ -132,7 +142,10 @@ module Turbo
       def broadcast_render_to(*streamables, html: nil, content: nil, **_rendering)
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
-        Broadcasts.record(action: :render, stream: stream, target: "", html: (html || content || "").to_s)
+        body = (html || content || "").to_s
+        Broadcasts.log_append({ action: :render, stream: stream, target: "", html: body, attributes: "" })
+        Broadcasts::TRANSPORTS[0].broadcast(stream, body)
+        nil
       end
 
       def broadcast_render_later_to(*streamables, **rendering)

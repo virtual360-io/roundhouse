@@ -318,10 +318,12 @@ module ActiveRecord
         attr = attribute.to_s
         if type.nil?
           @record.error_details.select { |e| e.attribute == attr }
-        else
-          symbolic = type.is_a?(Symbol)
+        elsif type.is_a?(Symbol)
           kind = type.to_s
-          @record.error_details.select { |e| e.attribute == attr && e.symbolic == symbolic && e.kind == kind }
+          @record.error_details.select { |e| e.attribute == attr && e.symbolic && e.kind == kind }
+        else
+          kind = type.to_s
+          @record.error_details.select { |e| e.attribute == attr && (e.message == kind || (!e.symbolic && e.kind == kind)) }
         end
       end
 
@@ -360,16 +362,16 @@ module ActiveRecord
       def details
         out = {}
         @record.error_details.each do |e|
-          (out[e.attribute.to_sym] ||= []) << { error: e.type }
+          (out[e.attribute.to_sym] ||= []) << { error: _detail_type(e) }
         end
         out
       end
 
       def merge!(other)
+        return self if equal?(other)
         if other.respond_to?(:objects)
-          other.objects.each do |e|
-            self << e.full_message
-            @record.error_details << e
+          other.objects.dup.each do |e|
+            add(e.attribute, _detail_type(e), message: e.message)
           end
         elsif other.respond_to?(:each)
           other.each { |m| add(:base, m.to_s) }
@@ -379,7 +381,7 @@ module ActiveRecord
 
       def import(error, override_options = {})
         attr = (override_options[:attribute] || error.attribute).to_s
-        type = override_options.key?(:type) ? override_options[:type] : error.type
+        type = override_options.key?(:type) ? override_options[:type] : _detail_type(error)
         add(attr, type, message: error.message)
       end
 
@@ -434,6 +436,16 @@ module ActiveRecord
           to_a.map { |msg| ErrorEntry.new(ActiveRecord::ErrorDetail.new("base", msg.to_s, msg.to_s, msg.to_s, false, true)) }
         else
           details.map { |d| ErrorEntry.new(d) }
+        end
+      end
+
+      def _detail_type(detail)
+        if detail.respond_to?(:type)
+          detail.type
+        elsif detail.respond_to?(:symbolic) && detail.symbolic
+          detail.kind.to_sym
+        else
+          detail.kind
         end
       end
 
@@ -718,24 +730,31 @@ module ActiveRecord
       ::Turbo::StreamsChannel.broadcast_render_later_to(*streamables, **rendering)
     end
 
+    def _default_broadcast_target_options(rendering)
+      return rendering if rendering.key?(:target) || rendering.key?(:targets)
+      target = defined?(::ActionView::ViewHelpers) ? ::ActionView::ViewHelpers.dom_id(self) : "#{self.class.name.downcase}_#{id}"
+      rendering.merge(target: target)
+    end
+    private :_default_broadcast_target_options
+
     def broadcast_replace(**rendering)
-      broadcast_replace_to(self, **rendering)
+      broadcast_replace_to(self, **_default_broadcast_target_options(rendering))
     end
 
     def broadcast_replace_later(**rendering)
-      broadcast_replace_later_to(self, **rendering)
+      broadcast_replace_later_to(self, **_default_broadcast_target_options(rendering))
     end
 
     def broadcast_update(**rendering)
-      broadcast_update_to(self, **rendering)
+      broadcast_update_to(self, **_default_broadcast_target_options(rendering))
     end
 
     def broadcast_update_later(**rendering)
-      broadcast_update_later_to(self, **rendering)
+      broadcast_update_later_to(self, **_default_broadcast_target_options(rendering))
     end
 
     def broadcast_remove(**rendering)
-      broadcast_remove_to(self, **rendering)
+      broadcast_remove_to(self, **_default_broadcast_target_options(rendering))
     end
   end
 
