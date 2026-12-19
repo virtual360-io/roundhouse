@@ -4078,6 +4078,127 @@ fn sti_dispatch(type_read: &Expr, subs: &[ClassId], new_args: &[Expr], span: Spa
 /// `valid?`, so the key is filled first; a direct `valid?` has no
 /// autosave, so the guard also asks the reader
 /// (`guard_default_on_reader`).
+/// Ruby-only `has_one` builders (`build_<name>`, `create_<name>`,
+/// `create_<name>!`, `reload_<name>`) for targets with native Ruby keyword
+/// dispatch (`app.native_library_keywords`). Strict targets use the call-site
+/// rewrite in `lower::has_one_builder`; CRuby models expose the real methods
+/// so dynamic/untyped receivers, blocks, positional hashes, and association
+/// caching all match Rails.
+pub(crate) fn apply_has_one_builders(lcs: &mut [LibraryClass], app: &App) {
+    use crate::dialect::Association;
+    use std::fmt::Write;
+
+    if !app.native_library_keywords {
+        return;
+    }
+
+    for lc in lcs.iter_mut() {
+        let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
+        let mut assocs: Vec<(Symbol, ClassId, Symbol, Symbol, Option<Symbol>, Span)> = Vec::new();
+        for (span, assoc) in model.spanned_associations() {
+            let Association::HasOne {
+                name,
+                target,
+                foreign_key,
+                as_interface,
+                through: None,
+                ..
+            } = assoc
+            else {
+                continue;
+            };
+            let owner_key = assoc.owner_key();
+            assocs.retain(|(n, ..)| n != name);
+            assocs.push((
+                name.clone(),
+                target.clone(),
+                foreign_key.clone(),
+                owner_key,
+                as_interface.clone(),
+                span,
+            ));
+        }
+        if assocs.is_empty() {
+            continue;
+        }
+        let owner = model.name.0.as_str();
+        for (name, target, fk, owner_key, as_interface, span) in assocs {
+            let n = name.as_str();
+            let fk = fk.as_str();
+            let owner_key = owner_key.as_str();
+            let target_const = target.0.as_str().trim_start_matches("::");
+            let poly_line = match as_interface {
+                Some(intf) => format!("    merged[:{}_type] = {:?}\n", intf.as_str(), owner),
+                None => String::new(),
+            };
+            let mut src = String::new();
+            let _ = writeln!(src, "class {owner}");
+            let _ = write!(
+                src,
+                "  def build_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+                 \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 {poly_line}\
+                 \x20   record = ::{target_const}.new(merged)\n\
+                 \x20   yield(record) if block_given?\n\
+                 \x20   @{n}_cache = record\n\
+                 \x20   @{n}_loaded = true\n\
+                 \x20   record\n\
+                 \x20 end\n\n\
+                 \x20 def create_{n}(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+                 \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 {poly_line}\
+                 \x20   record = ::{target_const}.new(merged)\n\
+                 \x20   yield(record) if block_given?\n\
+                 \x20   record.save\n\
+                 \x20   @{n}_cache = record\n\
+                 \x20   @{n}_loaded = true\n\
+                 \x20   record\n\
+                 \x20 end\n\n\
+                 \x20 def create_{n}!(attrs = ActiveRecord::Base::EMPTY_ATTRS, **kwargs)\n\
+                 \x20   merged = attrs.nil? ? {{}} : attrs.to_h.dup\n\
+                 \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+                 \x20   merged[:{fk}] = @{owner_key}\n\
+                 {poly_line}\
+                 \x20   record = ::{target_const}.new(merged)\n\
+                 \x20   yield(record) if block_given?\n\
+                 \x20   raise ActiveRecord::RecordInvalid, record unless record.save\n\
+                 \x20   @{n}_cache = record\n\
+                 \x20   @{n}_loaded = true\n\
+                 \x20   record\n\
+                 \x20 end\n\n\
+                 \x20 def reload_{n}\n\
+                 \x20   @{n}_loaded = false\n\
+                 \x20   @{n}_cache = nil\n\
+                 \x20   {n}\n\
+                 \x20 end\n\
+                 end\n"
+            );
+            let (parsed, diags) = crate::ingest::prism::scope(|| {
+                crate::ingest::ingest_library_classes(src.as_bytes(), "<has_one_builders>")
+            });
+            let Ok(classes) = parsed else { continue };
+            if !diags.is_empty() {
+                continue;
+            }
+            for mut m in classes.into_iter().flat_map(|c| c.methods) {
+                if lc
+                    .methods
+                    .iter()
+                    .any(|x| x.name == m.name && x.receiver == MethodReceiver::Instance)
+                {
+                    continue;
+                }
+                m.body.inherit_span(span);
+                lc.methods.push(m);
+            }
+        }
+    }
+}
+
 pub(crate) fn apply_belongs_to_autosave(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::Association;
 
