@@ -322,8 +322,9 @@ end
 class Time
   unless method_defined?(:in_time_zone)
     def in_time_zone(zone = nil)
+      # Not `ActiveSupport.zone`, which the runtime does not define: a nil zone is `in_time_zone`'s own current zone.
       zone_name = if zone.nil?
-        ActiveSupport.zone_name(ActiveSupport.zone)
+        nil
       elsif zone.respond_to?(:name)
         zone.name
       else

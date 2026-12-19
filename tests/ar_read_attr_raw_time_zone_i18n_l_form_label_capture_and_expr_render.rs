@@ -125,6 +125,8 @@ raise "missing span-wrapped banner: #{html}" unless html.include?('<div class="b
 raise "missing captured tools + banner: #{html}" unless html.include?('<div class="tools"><div class="banner">Filter</div>')
 raise "missing block form.label: #{html}" unless html.include?('<label for="custom_note"><span>O que falta</span></label>')
 raise "missing localized moment: #{html}" unless html.include?('<span class="moment">18/12 12:30</span>')
+# A dynamic Time's `in_time_zone` with no zone converts to the current one, not a NoMethodError.
+raise "no-zone in_time_zone" unless Time.at(0).in_time_zone.to_i == 0
 
 puts "ALL_OK"
 "##;
