@@ -1055,22 +1055,30 @@ if defined?(Rails::AppPath)
         to_pathname.children(with_directory).map { |p| AppPath.new(p.to_s) }
       end
 
-      def glob(pattern, *args)
-        to_pathname.glob(pattern, *args).map { |p| AppPath.new(p.to_s) }
+      def glob(pattern, *args, &block)
+        if block_given?
+          to_pathname.glob(pattern, *args) { |p| yield AppPath.new(p.to_s) }
+        else
+          to_pathname.glob(pattern, *args).map { |p| AppPath.new(p.to_s) }
+        end
       end
 
       def ==(other)
         return @base == other.to_s if other.is_a?(AppPath) || other.is_a?(Pathname)
         false
       end
-      alias eql? ==
+
+      def eql?(other)
+        other.is_a?(AppPath) && @base == other.to_s
+      end
 
       def hash
         @base.hash
       end
 
       def <=>(other)
-        return @base <=> other.to_s if other.is_a?(AppPath) || other.is_a?(Pathname)
+        return to_pathname <=> other.to_pathname if other.is_a?(AppPath)
+        return to_pathname <=> other if other.is_a?(Pathname)
         nil
       end
     end

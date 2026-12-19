@@ -2323,7 +2323,14 @@ module ActiveRecord
       records = if @select_sql.nil? && @from.nil?
         @model._hydrate_all(select_sql_with(@model._columns_sql))
       else
-        sql = @select_sql.nil? && !from_names_table? ? select_sql_with("*") : bound_sql
+        sql = if @select_sql.nil? && !from_names_table?
+          if @joins.length > 0
+            raise(ArgumentError.new("from(...) without select(...) cannot project wildcard columns over joins when FROM does not name #{@table}"))
+          end
+          select_sql_with("*")
+        else
+          bound_sql
+        end
         hydrated = []
         adapter = ActiveRecord.adapter
         adapter.each_row(sql) { |row| hydrated << @model.instantiate(row) }

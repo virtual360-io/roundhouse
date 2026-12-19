@@ -140,6 +140,32 @@ module ActiveRecord
         def to_s
           @detail.full_message
         end
+
+        def include?(other)
+          @detail.full_message.include?(other)
+        end
+
+        def match?(pattern, pos = 0)
+          @detail.full_message.match?(pattern, pos)
+        end
+
+        def =~(pattern)
+          @detail.full_message =~ pattern
+        end
+
+        def start_with?(*prefixes)
+          @detail.full_message.start_with?(*prefixes)
+        end
+
+        def end_with?(*suffixes)
+          @detail.full_message.end_with?(*suffixes)
+        end
+
+        def ==(other)
+          return @detail.full_message == other if other.is_a?(String)
+          return attribute == other.attribute && type == other.type && message == other.message if other.is_a?(ErrorEntry)
+          super
+        end
       end
 
       def initialize(record, messages)
@@ -795,15 +821,20 @@ module ActiveRecord
     end
   end
 
-  # CRuby query-cache no-op helpers: Roundhouse does not enable an AR query
-  # cache, so `clear_query_cache` is a no-op and `uncached` simply yields.
+  # CRuby query-cache helpers on `ActiveRecord::Base.connection`, delegating to
+  # the per-request query cache in `Db` / `ActiveRecord::Base.uncached`.
   class Connection
     def clear_query_cache
+      if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
+        ::Db.query_cache_end
+        ::Db.query_cache_begin
+      end
       nil
     end
 
-    def uncached
-      yield if block_given?
+    def uncached(&block)
+      return nil unless block_given?
+      ActiveRecord::Base.uncached(&block)
     end
 
     # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#select_one`:
