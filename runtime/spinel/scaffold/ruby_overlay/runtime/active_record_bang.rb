@@ -138,7 +138,80 @@ module ActiveRecord
           @record.error_messages_for(attr).include?(message.to_s)
         end
       end
+
+      def full_messages
+        to_a
+      end
+
+      def clear
+        @record.error_details.clear
+        super
+      end
+
+      # Runtime fallback for `errors.add(attribute, type = :invalid, **options)`
+      # when a dynamic attribute or unlowered keyword form (`errors.add(:url, :invalid, message: "...")`)
+      # reaches CRuby without compile-time `lower::errors_add` expansion.
+      DEFAULT_ERROR_MESSAGES = {
+        invalid: "is invalid",
+        blank: "can't be blank",
+        empty: "can't be empty",
+        taken: "has already been taken",
+        present: "must be blank",
+        accepted: "must be accepted",
+        inclusion: "is not included in the list",
+        exclusion: "is reserved",
+        confirmation: "doesn't match"
+      }.freeze
+
+      def add(attribute, type = :invalid, **options)
+        attr = attribute.to_s
+        symbolic = type.is_a?(Symbol)
+        kind = type.to_s
+        msg = if !options[:message].nil?
+          raw = options[:message]
+          raw = raw.call if raw.respond_to?(:call)
+          raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options) : raw.to_s
+        elsif symbolic
+          _resolve_error_symbol(type, options)
+        elsif type.respond_to?(:call)
+          type.call.to_s
+        else
+          kind
+        end
+        full = if attr == "base"
+          msg
+        else
+          human = @record.class.respond_to?(:human_attribute_name) ? @record.class.human_attribute_name(attr) : ActiveSupport.humanize(attr.tr(".", "_"))
+          "#{human} #{msg}"
+        end
+        self << full
+        optionless = options.all? { |k, _| k == :message || k == :strict }
+        detail = ActiveRecord::ErrorDetail.new(attr, kind, msg, full, symbolic, optionless)
+        @record.error_details << detail
+        detail
+      end
+
+      private
+
+      def _resolve_error_symbol(sym, options)
+        if defined?(::I18n) && ::I18n.respond_to?(:t)
+          opts = options.reject { |k, _| k == :message || k == :strict }
+          translated = begin
+            ::I18n.t(:"errors.messages.#{sym}", **opts, default: :"__rh_missing__")
+          rescue StandardError
+            :"__rh_missing__"
+          end
+          return translated.to_s unless translated == :"__rh_missing__"
+        end
+        DEFAULT_ERROR_MESSAGES.fetch(sym) { sym.to_s.tr("_", " ") }
+      end
     end
+
+    # Rails' `ActiveRecord::AutosaveAssociation#destroyed_by_association`:
+    # nil on direct destroys, or the parent association reflection during
+    # dependent destruction. Avoids NameError in `before_destroy`/`after_destroy`
+    # callbacks that guard on `unless destroyed_by_association`.
+    attr_accessor :destroyed_by_association
 
     # Base's constructor without the two error lists: a record makes them when one is first read,
     # as Rails' `errors` does (`@errors ||= Errors.new(self)`). A page builds many records it never
