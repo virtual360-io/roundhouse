@@ -203,9 +203,9 @@ require_relative "runtime/multipart"
 # extensions through `Mime::Type` when `attach` omits `content_type:`.
 require_relative "runtime/mime"
 require_relative "runtime/active_storage"
-# Column list and metadata reads without per-load String building.
-require_relative "runtime/active_storage_cruby"
 require_relative "runtime/active_storage_disk"
+# Column list, metadata reads, and CRuby overrides (after active_storage_disk so CRuby reopens win).
+require_relative "runtime/active_storage_cruby"
 # The video previewer over ffmpeg — see the file.
 require_relative "runtime/active_storage_previewer"
 # After action_controller: its require chain loads the shared

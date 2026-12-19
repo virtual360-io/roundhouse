@@ -750,8 +750,12 @@ module Db
   end
 
   def self.exec(sql)
-    record_query(sql)
-    write(sql) { |conn, s| run_exec(conn, s) }
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    begin
+      write(sql) { |conn, s| run_exec(conn, s) }
+    ensure
+      record_query(sql, t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0)
+    end
   end
 
   # A write that returns rows (`INSERT … RETURNING`, roundhouse#91). It
@@ -764,19 +768,23 @@ module Db
     if !returning_supported?(v)
       raise "Db.exec_returning: RETURNING needs SQLite 3.35 or newer; this process loads " + v.to_s
     end
-    record_query(sql)
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
     rows = nil
     names = nil
-    write(sql) do |conn, s|
-      stmt = conn.prepare(s)
-      begin
-        names = stmt.columns
-        rows = stmt.execute.to_a
-      rescue SQLite3::Exception => e
-        Db.raise_statement_error(e.message, e.is_a?(SQLite3::BusyException))
-      ensure
-        stmt.close
+    begin
+      write(sql) do |conn, s|
+        stmt = conn.prepare(s)
+        begin
+          names = stmt.columns
+          rows = stmt.execute.to_a
+        rescue SQLite3::Exception => e
+          Db.raise_statement_error(e.message, e.is_a?(SQLite3::BusyException))
+        ensure
+          stmt.close
+        end
       end
+    ensure
+      record_query(sql, t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0)
     end
     hit = { rows: rows, names: names, eof: true, sql: sql }
     { stmt: nil, row: nil, cached: false, replay: hit, pos: 0, sql: sql }
@@ -1645,9 +1653,13 @@ module Db
       # A replay is not a round trip, and `capture_sql` does not count
       # it — the same rule as Rails' SQLCounter, which skips CACHE
       # events, and as the spinel lane's `Db.prepare`.
+      if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
+        ActiveSupport::Notifications.sql_cached(sql)
+      end
       return replay_handle(hit, sql)
     end
-    record_query(sql)
+    @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
     conn  = current_dbh
     begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
@@ -1706,6 +1718,7 @@ module Db
       recent[stmt] = kept.nil? ? -sql : kept
     end
     handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
     open[stmt] = handle
     handle[:capture] = { rows: [], names: stmt.columns, eof: false, sql: sql, gen: qc_generation } if !qcache.nil? && !parameterized
     handle
@@ -1727,6 +1740,9 @@ module Db
     qcache = own_qcache
     cacheable = !qcache.nil? && !key.include?("?")
     if cacheable && (hit = qcache[key])
+      if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
+        ActiveSupport::Notifications.sql_cached(key)
+      end
       return replay_handle(hit, key)
     end
     handle = prepare_plain(sql)
@@ -1750,13 +1766,19 @@ module Db
     qcache = own_qcache
     parameterized = sql.include?("?")
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
+      if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
+        ActiveSupport::Notifications.sql_cached(sql)
+      end
       return replay_handle(hit, sql)
     end
-    record_query(sql)
+    @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
     conn = current_dbh
     begin_snapshot(conn)
     stmt = conn.prepare(sql)
-    statement_handle(open_statements(conn), stmt, sql, false, !qcache.nil? && !parameterized)
+    handle = statement_handle(open_statements(conn), stmt, sql, false, !qcache.nil? && !parameterized)
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle
   end
 
   # Transient handles use the same ownership and bounded capture contract.
@@ -1812,7 +1834,14 @@ module Db
       entry[:stepped] = true
       note_prepared_write(entry[:sql])
     end
-    row = entry[:stmt].step
+    if entry[:sql_spent]
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      row = entry[:stmt].step
+      entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      flush_statement_timing(entry) if row.nil?
+    else
+      row = entry[:stmt].step
+    end
     entry[:row] = row
     if (c = entry[:capture])
       if row.nil?
@@ -1833,6 +1862,7 @@ module Db
   end
 
   def self.statement_failed(entry, _operation, error)
+    flush_statement_timing(entry)
     entry[:closed] = true
     entry[:replay] = nil
     begin
@@ -1916,6 +1946,7 @@ module Db
   # only if it wants more.
   def self.finalize(entry)
     return if entry.nil?
+    flush_statement_timing(entry)
     if entry[:stmt].nil?
       # A replay handle: nothing left to complete, and only the stmt a
       # completion left open to close.
@@ -2065,11 +2096,26 @@ module Db
   # run is the bare word.
   LOGGED_TRANSACTION_SQL = { "BEGIN" => "BEGIN immediate TRANSACTION", "COMMIT" => "COMMIT TRANSACTION", "ROLLBACK" => "ROLLBACK TRANSACTION" }.freeze
 
-  def self.record_query(sql)
+  def self.sql_instrumenting?
+    return false unless defined?(ActiveSupport::Notifications)
+    ActiveSupport::Notifications.sql_listening? ||
+      (ActiveSupport::Notifications.respond_to?(:process_listening?) && ActiveSupport::Notifications.process_listening?)
+  end
+
+  def self.flush_statement_timing(entry)
+    spent = entry[:sql_spent]
+    return if spent.nil?
+    entry[:sql_spent] = nil
+    if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
+      ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(entry[:sql], entry[:sql]), spent)
+    end
+  end
+
+  def self.record_query(sql, spent = 0.0)
     sql = LOGGED_TRANSACTION_SQL.fetch(sql, sql)
     @query_log.push(sql) unless @query_log.nil?
     if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-      ActiveSupport::Notifications.sql(sql)
+      ActiveSupport::Notifications.sql(sql, spent)
     end
   end
 

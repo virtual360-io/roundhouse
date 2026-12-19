@@ -1404,6 +1404,13 @@ module ActiveStorage
       staged
     end
 
+    # Stage a pending blob assigned via `record.<attr> = ...` before save so
+    # `attached?`, `blob`, `metadata`, etc. reflect the staged blob immediately.
+    def stage_blob(blob)
+      @staged = blob
+      nil
+    end
+
     # The attachment row and its blob, in one join. `attachment_id` 0
     # means nothing is attached. The record id is marked, so `Db.prepare`
     # binds it as Rails does and records share one statement. PostgreSQL

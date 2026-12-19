@@ -901,6 +901,7 @@ unless ERB::Util.respond_to?(:json_escape)
   end
 end
 
+<<<<<<< HEAD
 # I18n.transliterate backed by ActiveSupport::Inflector.transliterate
 # (accepting the I18n gem's keyword arguments such as `replacement:` and `locale:`),
 # plus `I18n.exists?(key, locale = nil, **options)`.
@@ -1689,5 +1690,18 @@ module Params
       end
       out
     end
+=======
+# On CRuby, `caller_locations` carries absolute paths rooted at `Dir.pwd`;
+# returning `Dir.pwd` from `Rails.root` (instead of shared `"."`) matches
+# Rails' `Pathname` so `location.path.start_with?(Rails.root.join("app").to_s)`
+# matches app callsites accurately while keeping `Rails.root.join(...)` valid.
+module Rails
+  def self.root
+    AppPath.new(Dir.pwd)
+  end
+
+  def self.public_path
+    AppPath.new(File.join(Dir.pwd, "public"))
+>>>>>>> 421841fa2 (Propagate concern layout, time CRuby SQL notifications, stage pending blobs, and support file-bearing params delete & qualified extreme)
   end
 end

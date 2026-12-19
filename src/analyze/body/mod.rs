@@ -662,6 +662,8 @@ pub struct BodyTyper<'a> {
     ractor_lowered: bool,
     /// Whether any source class/module/model defines an explicit `def as_json`.
     app_defines_as_json: bool,
+    /// [`crate::app::App::native_object_extend`]: CRuby/JRuby runtime defines `Object#as_json`.
+    native_object_extend: bool,
     /// Methods whose value is an ActiveSupport inquirer (see
     /// [`crate::analyze::inquiry`]); empty for the bare constructor,
     /// which the runtime-source typer and tests use.
@@ -961,6 +963,7 @@ impl<'a> BodyTyper<'a> {
             session_key_types: None,
             ractor_lowered: false,
             app_defines_as_json: false,
+            native_object_extend: false,
             inquirers: None,
             i18n: None,
             helper_modules: None,
@@ -1160,6 +1163,11 @@ impl<'a> BodyTyper<'a> {
 
     pub(super) fn with_app_defines_as_json(mut self, defines: bool) -> Self {
         self.app_defines_as_json = defines;
+        self
+    }
+
+    pub(super) fn with_native_object_extend(mut self, enabled: bool) -> Self {
+        self.native_object_extend = enabled;
         self
     }
 
@@ -4620,7 +4628,12 @@ impl<'a> BodyTyper<'a> {
                         {
                             Some(id.0.as_str())
                         }
-                        Some(Ty::Str) if matches!(method.as_str(), "to_date" | "to_time" | "to_datetime" | "in_time_zone" | "as_json" | "tableize") => Some("String extension"),
+                        Some(Ty::Str)
+                            if matches!(method.as_str(), "to_date" | "to_time" | "to_datetime" | "in_time_zone" | "tableize")
+                                || (method.as_str() == "as_json" && !self.native_object_extend) =>
+                        {
+                            Some("String extension")
+                        }
                         Some(Ty::Hash { .. }) if method.as_str() == "to_sentence" => Some("Hash extension"),
                         _ if method.as_str() == "not_nil!" => Some("not_nil!"),
                         // `to_param` on Untyped goes through ActiveSupport.to_param
@@ -4651,12 +4664,12 @@ impl<'a> BodyTyper<'a> {
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
                         // Do not stamp ActiveSupport's `Object#as_json` gap on an
                         // untyped receiver when the app itself defines an explicit
-                        // `def as_json` (e.g. `Data.define(...) { def as_json(*); ...; end }`
-                        // mapped via `items.map(&:as_json)`), or on a union whose
-                        // members include classes/models defining their own `def as_json`.
+                        // `def as_json`, or on a union whose members define `as_json`,
+                        // or when the target provides `Object#as_json` natively.
                         _ if method.as_str() == "as_json"
-                            && ((matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped))
-                                && self.app_defines_as_json)
+                            && (self.native_object_extend
+                                || (matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped))
+                                    && self.app_defines_as_json)
                                 || matches!(
                                     recv_ty.as_ref(),
                                     Some(Ty::Union { variants })

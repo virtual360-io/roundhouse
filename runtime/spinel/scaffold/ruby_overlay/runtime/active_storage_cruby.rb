@@ -463,6 +463,40 @@ module ActiveStorage
     end
   end
 
+  class Blob
+    class << self
+      # CRuby override of `Blob.from_io_hash` supporting `metadata:` and
+      # `identify:` options in addition to `io:`, `filename:`, and `content_type:`.
+      def from_io_hash(value)
+        value.each_key do |key|
+          name = key.to_s
+          return nil unless name == "io" || name == "filename" || name == "content_type" || name == "metadata" || name == "identify"
+        end
+        io = value[:io]
+        io = value["io"] if io.nil?
+        raw_name = value[:filename]
+        raw_name = value["filename"] if raw_name.nil?
+        return nil if io.nil? || raw_name.nil?
+        filename = raw_name.to_s
+        raw_type = value[:content_type]
+        raw_type = value["content_type"] if raw_type.nil?
+        content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
+        data = io.is_a?(String) ? io : io.read.to_s
+        blob = Blob.create_and_upload!(data, filename, content_type)
+        raw_meta = value[:metadata]
+        raw_meta = value["metadata"] if raw_meta.nil?
+        if raw_meta.is_a?(Hash) && !raw_meta.empty?
+          merged = blob.metadata.to_h
+          raw_meta.each { |k, v| merged[k.to_s] = v }
+          meta = BlobMetadata.from_hash(merged)
+          ActiveRecord.adapter.update("active_storage_blobs", blob.id, { "metadata" => meta.to_json })
+          blob.instance_variable_set(:@metadata, meta)
+        end
+        blob
+      end
+    end
+  end
+
   class BlobMetadata
     INT_FIELD_PATTERNS = {} # rubocop:disable Style/MutableConstant -- a memo, filled once per name
 
@@ -605,5 +639,51 @@ if defined?(ActionText::Attachment)
         "<#{self.class.tag_name}#{attr_str}></#{self.class.tag_name}>"
       end
     end
+  end
+end
+
+module ActionText
+  module Attachable
+    LOCATOR_NAME = "attachable" unless const_defined?(:LOCATOR_NAME)
+  end
+end
+
+# Rails' `SignedGlobalID.parse(sgid, for: ...)` and `#find` on CRuby.
+class SignedGlobalID
+  attr_reader :model_name, :model_id
+
+  def initialize(model_name, model_id)
+    @model_name = model_name
+    @model_id = model_id
+  end
+
+  def self.parse(sgid, **opts)
+    return nil if sgid.nil? || sgid.to_s.empty?
+    purpose = opts[:for]
+    if defined?(GlobalID::Locator) && GlobalID::Locator.respond_to?(:parts_from_signed)
+      parts = GlobalID::Locator.parts_from_signed(sgid.to_s, purpose)
+      return new(parts[1], GlobalID::Locator.cast_id(parts[2])) unless parts.nil?
+    end
+    if (purpose.nil? || purpose.to_s == ActionText::Attachable::LOCATOR_NAME) &&
+        defined?(ActionText::SignedGlobalId)
+      model_name = ActionText::SignedGlobalId.model_of(sgid.to_s)
+      unless model_name.nil? || model_name.empty?
+        id = ActionText::SignedGlobalId.id_of(sgid.to_s)
+        return new(model_name, id) if id && id != 0
+      end
+    end
+    nil
+  end
+
+  def find
+    return ActiveStorage::Blob.find_by(id: @model_id) if @model_name == "ActiveStorage::Blob"
+    if defined?(ActionText::Attachable) && ActionText::Attachable.respond_to?(:locate)
+      located = ActionText::Attachable.locate(@model_name, @model_id)
+      return located unless located.nil?
+    end
+    klass = Object.const_get(@model_name)
+    klass.respond_to?(:find_by) ? klass.find_by(id: @model_id) : klass.find(@model_id)
+  rescue NameError, ActiveRecord::RecordNotFound
+    nil
   end
 end
