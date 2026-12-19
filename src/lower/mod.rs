@@ -924,7 +924,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
     arel_attribute::apply_arel_attribute_lowering(app);
     crate::timings::phase("post-analyze: fused send rewrites", || {
-        fused::apply_fused_independent_rewrites(app);
+        fused::apply_fused_independent_rewrites(app, target);
     });
     save_without_validation::apply_bare_model_saves(app);
     defined_ivar_read::apply_defined_ivar_read_lowering(app);

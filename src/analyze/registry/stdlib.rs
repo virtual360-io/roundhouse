@@ -2184,6 +2184,15 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("capture3", Ty::Tuple { elems: vec![Ty::Str, Ty::Str, Ty::Untyped].into() }),
     ], &[]);
     register_stdlib_class(classes, "Find", &[("find", Ty::Untyped), ("prune", Ty::Bottom)], &[]);
+    register_stdlib_class(classes, "Prism", &[
+        ("parse", Ty::Untyped),
+        ("parse_file", Ty::Untyped),
+        ("lex", Ty::Untyped),
+        ("lex_file", Ty::Untyped),
+    ], &[]);
+    for name in ["Prism::ParseResult", "Prism::Node"] {
+        register_stdlib_class(classes, name, &[], &[]);
+    }
     for (class, method) in BUILTIN_BLOCK_VALUE_METHODS {
         classes
             .entry(ClassId(Symbol::from(*class)))

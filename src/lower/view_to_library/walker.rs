@@ -2203,6 +2203,16 @@ fn expr_writes_erb_buf(e: &Expr) -> bool {
 }
 
 pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
+    // Expression-position `yield` / `yield(:slot)` in a view/partial (e.g.
+    // `<% decision = yield %>`): resolve to the template's yielded body/slot
+    // marked html-safe via `raw(...)` so downstream `<%= decision %>` keeps
+    // markup unescaped and rendering without a block returns `""` instead of
+    // raising `LocalJumpError: no block given (yield)`.
+    if let ExprNode::Yield { args } = &*e.node {
+        let mut safe = view_helpers_call("raw", vec![emit_yield(args, ctx)]);
+        safe.inherit_span(e.span);
+        return safe;
+    }
     // `capture do ... end` in expression position (e.g.
     // `<% tools = if bar; capture do %>...<% end; end %>`): walk the ERB
     // block body against a fresh capture buffer and mark the result html-safe

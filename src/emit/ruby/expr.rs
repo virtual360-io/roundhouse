@@ -636,7 +636,18 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
             let rhs = emit_expr(value);
-            let rhs = if is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            // Group multi-statement Seq / Let / modifier-if / word-bool RHS
+            // identically to Assign: bare newlines otherwise assign the first
+            // statement to the targets and discard the rest (e.g. `a, b = Current.set(...) { ... }`).
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             if lhs.len() == 1 {
                 format!("{}, = {rhs}", lhs[0])
             } else {

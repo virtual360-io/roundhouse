@@ -19518,6 +19518,9 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
                 }
             }
         }
+        for (_, value) in &mut tm.constants {
+            unqualify_helper_constants(value, &qualified);
+        }
     }
 
     // Every constant the class can be given, under its name in the class: a shared one by its module's own name.
@@ -19597,9 +19600,12 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             placed.extend(chosen.iter().filter(|i| !placed.contains(i)).copied().collect::<Vec<_>>());
         }
     }
-    for i in placed {
-        tm.constants.push(offered[i].clone());
-    }
+    // Prepend spliced helper / reopened-base constants ahead of the test
+    // class's own constants so declarations like `ISSUER = V360_ISSUER`
+    // see the inherited constant already defined (and locally owned).
+    let mut spliced: Vec<(Symbol, crate::expr::Expr)> = placed.into_iter().map(|i| offered[i].clone()).collect();
+    spliced.append(&mut tm.constants);
+    tm.constants = spliced;
 }
 
 /// Every method-ish and constant name an expression mentions.

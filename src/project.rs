@@ -15686,7 +15686,7 @@ fn drop_facades_the_program_defines(files: &mut [(String, String)]) {
 /// Constant → bundled library that provides it. One table, read by
 /// both the pass that writes the requires and the gate that checks a
 /// tree for missing ones — a second copy is how the rule drifts.
-const BUNDLED: [(&str, &str); 34] = [
+const BUNDLED: [(&str, &str); 35] = [
     // INERT in our trees, and deliberately: `runtime/spinel/base64.rb`
     // defines `Base64` without requiring the library, which the second
     // condition below reads as "the program defines it" and drops the
@@ -15800,6 +15800,8 @@ const BUNDLED: [(&str, &str); 34] = [
     // `OpenStruct.new(hash)`: a bundled gem on CRuby 4.0; without the
     // require both CRuby and spinel raise NameError on the constant.
     ("OpenStruct", "ostruct"),
+    // `Prism.parse(source)` / `Prism::Node`: Ruby's default parser gem (3.3+).
+    ("Prism", "prism"),
 ];
 
 fn bundled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
