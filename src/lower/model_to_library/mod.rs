@@ -3805,10 +3805,68 @@ pub(super) fn is_id_column(name: &Symbol) -> bool {
 /// method) reads its reader, which answers 0 until it is assigned, as
 /// the slot did before; one that assigns it calls its writer, or unsets
 /// `@<col>_raw` for a nil.
+///
+/// Inside the model's own methods (such as `before_validation :assign_position`
+/// writing `self.position ||= ...`, or guards like `position.nil?` /
+/// `position.blank?`), reading through the public reader would see the
+/// synthetic `0` fallback instead of `nil` and skip the assignment. Those
+/// presence-sensitive forms inspect `@<col>_raw` directly.
 fn read_held_columns_through_readers(methods: &mut [MethodDef], table: Option<&Table>) {
-    use crate::expr::{Expr, ExprNode, LValue};
-    fn rewrite(expr: &mut Expr, col: &Symbol, storage: &Symbol) {
-        expr.node.for_each_child_mut(&mut |c| rewrite(c, col, storage));
+    use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, LValue, Literal, OpAssignOp};
+    fn is_self_col_read(expr: &Expr, col: &Symbol) -> bool {
+        matches!(
+            &*expr.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method == col
+                    && args.is_empty()
+                    && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        )
+    }
+    fn unset_cond(span: Span, storage: &Symbol, is_bool: bool) -> Expr {
+        let mut raw = Expr::new(span, ExprNode::Ivar { name: storage.clone() });
+        raw.ty = None;
+        let mut nil_check = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(raw.clone()),
+                method: Symbol::from("nil?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        nil_check.ty = Some(Ty::Bool);
+        if !is_bool {
+            return nil_check;
+        }
+        let mut false_lit = Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } });
+        false_lit.ty = Some(Ty::Bool);
+        let mut is_false = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(raw),
+                method: Symbol::from("=="),
+                args: vec![false_lit],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        is_false.ty = Some(Ty::Bool);
+        let mut cond = Expr::new(
+            span,
+            ExprNode::BoolOp {
+                op: BoolOpKind::Or,
+                surface: BoolOpSurface::Symbol,
+                left: nil_check,
+                right: is_false,
+            },
+        );
+        cond.ty = Some(Ty::Bool);
+        cond
+    }
+    fn rewrite(expr: &mut Expr, col: &Symbol, storage: &Symbol, is_bool: bool) {
+        expr.node
+            .for_each_child_mut(&mut |c| rewrite(c, col, storage, is_bool));
         match &mut *expr.node {
             ExprNode::Ivar { name } if name == col => {
                 *expr.node = ExprNode::Send { recv: None, method: col.clone(), args: vec![], block: None, parenthesized: false };
@@ -3817,7 +3875,7 @@ fn read_held_columns_through_readers(methods: &mut [MethodDef], table: Option<&T
             // through the writer, which fills it (so a strict target's
             // slot stays nilable however the body's value is typed).
             ExprNode::Assign { target: LValue::Ivar { name }, value } if name == col => {
-                if matches!(&*value.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) {
+                if matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) {
                     *name = storage.clone();
                 } else {
                     let value = value.clone();
@@ -3830,15 +3888,76 @@ fn read_held_columns_through_readers(methods: &mut [MethodDef], table: Option<&T
                     };
                 }
             }
+            // `self.<col> ||= rhs` (or `@<col> ||= rhs`) must test whether the
+            // raw slot is unset rather than reading the public `0` fallback.
+            ExprNode::OpAssign { target, op: OpAssignOp::OrOr, value }
+                if matches!(
+                    &*target,
+                    LValue::Attr { recv, name } if matches!(&*recv.node, ExprNode::SelfRef) && name == col
+                ) || matches!(&*target, LValue::Ivar { name } if name == col) =>
+            {
+                let span = expr.span;
+                let rhs = value.clone();
+                let cond = unset_cond(span, storage, is_bool);
+                let mut assign = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                        method: Symbol::from(format!("{}=", col.as_str())),
+                        args: vec![rhs],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                assign.ty = expr.ty.clone();
+                let mut read = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                        method: col.clone(),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                read.ty = expr.ty.clone();
+                *expr.node = ExprNode::If {
+                    cond,
+                    then_branch: assign,
+                    else_branch: read,
+                };
+            }
+            // `(self.)?<col>.nil?` / `.blank?` / `.present?` inspect `@<col>_raw`.
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if args.is_empty()
+                    && matches!(method.as_str(), "nil?" | "blank?" | "present?")
+                    && is_self_col_read(r, col) =>
+            {
+                *r = Expr::new(r.span, ExprNode::Ivar { name: storage.clone() });
+            }
+            // `ActiveSupport.blank?((self.)?<col>)` / `.present?` inspect `@<col>_raw`.
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if args.len() == 1
+                    && matches!(method.as_str(), "blank?" | "present?")
+                    && matches!(
+                        &*r.node,
+                        ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport"
+                    )
+                    && is_self_col_read(&args[0], col) =>
+            {
+                let span = args[0].span;
+                args[0] = Expr::new(span, ExprNode::Ivar { name: storage.clone() });
+            }
             _ => {}
         }
     }
     let Some(table) = table else { return };
     for col in table.columns.iter().filter(|c| c.unset_until_assigned) {
         let storage = schema::col_storage_name(col);
+        let is_bool = matches!(col.col_type, crate::schema::ColumnType::Boolean);
         // Instance methods only: a class method's `@<col>` is the class's own state.
         for method in methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
-            rewrite(&mut method.body, &col.name, &storage);
+            rewrite(&mut method.body, &col.name, &storage, is_bool);
         }
     }
 }
