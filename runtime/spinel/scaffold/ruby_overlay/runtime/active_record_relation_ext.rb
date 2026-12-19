@@ -378,11 +378,16 @@ module ActiveRecord
       to_a.map { |rec| rec.as_json }.to_json(*args)
     end
 
-    # Wrap a direct `has_many` reader's materialized rows in a preloaded,
-    # owner-bound `ActiveRecord::Relation` so callers keep folded SQL reads
-    # (zero extra queries on iteration/size/empty?) while dynamic chaining
+    # Wrap a direct `has_many` reader's materialized rows in an Array-backed,
+    # owner-bound `ActiveRecord::Associations::CollectionProxy` so callers keep
+    # folded SQL reads, `is_a?(Array)` / `equal?` identity on preloaded caches,
+    # and zero extra queries on iteration/size/empty? while dynamic chaining
     # (`where`, `find_by`, scopes, `select`, `build`, `<<`) works as in Rails.
     def self._association_proxy(model, fk_col, owner_id, owner, assoc_name, rows, type_col = nil, type_val = nil, unscope_fk = false)
+      if rows.is_a?(ActiveRecord::Associations::CollectionProxy) &&
+          rows._assoc_owner.equal?(owner) && rows._assoc_name == assoc_name
+        return rows
+      end
       if rows.is_a?(ActiveRecord::Relation)
         rows._attach_association_owner(owner, assoc_name, fk_col, type_col, type_val)
         return rows
@@ -399,7 +404,14 @@ module ActiveRecord
       end
       rel._attach_association_owner(owner, assoc_name, fk_col, type_col, type_val)
       rel._preload_association_records(rows) unless rows.nil?
-      rel
+      proxy = ActiveRecord::Associations::CollectionProxy.new(rows || [], rel, owner, assoc_name)
+      if !owner.nil? && !rows.nil? && !assoc_name.nil?
+        cache_ivar = :"@#{assoc_name}_cache"
+        if owner.instance_variable_defined?(cache_ivar) && owner.instance_variable_get(cache_ivar).equal?(rows)
+          owner.instance_variable_set(cache_ivar, proxy)
+        end
+      end
+      proxy
     end
 
     def _attach_association_owner(owner, assoc_name, fk_col = nil, type_col = nil, type_val = nil)
@@ -872,6 +884,202 @@ module ActiveRecord
         return nil if refl.nil?
         refl._target_class_name = _association_class_name(name)
         refl
+      end
+    end
+  end
+
+  module Associations
+    # Array-backed association proxy returned by CRuby direct `has_many`
+    # readers. Inherits from `Array` so `is_a?(Array)`, `==`, `equal?`
+    # identity on preloaded caches, and all Enumerable/Array operations run
+    # directly over the folded/preloaded rows with zero extra SQL, while
+    # Relation query chains, scopes, and association mutators (`build`,
+    # `create`, `create!`, `<<`, `delete_all`, `destroy_all`) delegate to
+    # the owner-bound `ActiveRecord::Relation`.
+    class CollectionProxy < Array
+      attr_reader :_assoc_owner, :_assoc_name, :_relation
+
+      def initialize(rows, relation, owner, assoc_name)
+        super(rows)
+        @_relation = relation
+        @_assoc_owner = owner
+        @_assoc_name = assoc_name
+      end
+
+      def to_a
+        Array.new(self)
+      end
+
+      def select(*specs, &block)
+        return super(&block) if specs.empty? && block_given?
+        @_relation.select(*specs)
+      end
+
+      def find(*args, &block)
+        if args.empty?
+          super(&block)
+        elsif block && args.length == 1
+          super(args[0], &block)
+        elsif args.length == 1
+          @_relation.find(args[0])
+        else
+          @_relation.find(args)
+        end
+      end
+
+      def count(*args, &block)
+        if args.empty? && !block
+          @_relation.count
+        elsif args.length == 1 && !block && (args[0].is_a?(Symbol) || args[0].is_a?(String))
+          @_relation.count_of(args[0])
+        else
+          super(*args, &block)
+        end
+      end
+
+      def sum(*args, &block)
+        return super(&block) if block
+        return super() if args.empty?
+        return @_relation.sum(*args) if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
+        super(*args)
+      end
+
+      def take(limit = nil)
+        return self[0] if limit.nil?
+        super(limit)
+      end
+
+      def as_json(options = nil)
+        map { |rec| rec.as_json(options) }
+      end
+
+      def to_json(*args)
+        map { |rec| rec.as_json }.to_json(*args)
+      end
+
+      def build(conditions = {}, &block)
+        rec = @_relation.build(conditions, &block)
+        Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
+        rec
+      end
+      alias_method :new, :build
+
+      def create(conditions = {}, &block)
+        begin
+          rec = @_relation.create(conditions, &block)
+        ensure
+          _reset_owner_cache!
+        end
+        if rec.respond_to?(:persisted?) && rec.persisted? && !any? { |r| r.equal?(rec) }
+          Array.instance_method(:push).bind_call(self, rec)
+        end
+        rec
+      end
+
+      def create!(conditions = {}, &block)
+        begin
+          rec = @_relation.create!(conditions, &block)
+        ensure
+          _reset_owner_cache!
+        end
+        Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
+        rec
+      end
+
+      def <<(*records)
+        flat = records.flatten
+        begin
+          @_relation.<<(*flat)
+        ensure
+          _reset_owner_cache!
+        end
+        flat.each do |rec|
+          Array.instance_method(:push).bind_call(self, rec) unless any? { |r| r.equal?(rec) }
+        end
+        self
+      end
+
+      def delete_all
+        begin
+          @_relation.delete_all
+        ensure
+          _reset_owner_cache!
+          Array.instance_method(:clear).bind_call(self)
+        end
+      end
+
+      def destroy_all
+        begin
+          @_relation.destroy_all
+        ensure
+          _reset_owner_cache!
+          Array.instance_method(:clear).bind_call(self)
+        end
+      end
+
+      def find_or_create_by(conditions = {}, &block)
+        begin
+          @_relation.find_or_create_by(conditions, &block)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def find_or_create_by!(conditions = {}, &block)
+        begin
+          @_relation.find_or_create_by!(conditions, &block)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def create_or_find_by(conditions = {}, &block)
+        begin
+          @_relation.create_or_find_by(conditions, &block)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def create_or_find_by!(conditions = {}, &block)
+        begin
+          @_relation.create_or_find_by!(conditions, &block)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def reload
+        _reset_owner_cache!
+        @_relation.unload_records
+        Array.instance_method(:replace).bind_call(self, @_relation.to_a)
+        self
+      end
+
+      def method_missing(method, *args, **kwargs, &block)
+        if @_relation.respond_to?(method)
+          if kwargs.empty?
+            @_relation.public_send(method, *args, &block)
+          else
+            @_relation.public_send(method, *args, **kwargs, &block)
+          end
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(method, include_private = false)
+        @_relation.respond_to?(method, include_private) || super
+      end
+
+      private
+
+      def _reset_owner_cache!
+        return if @_assoc_owner.nil? || @_assoc_name.nil?
+        loaded_ivar = :"@#{@_assoc_name}_loaded"
+        cache_ivar = :"@#{@_assoc_name}_cache"
+        @_assoc_owner.instance_variable_set(loaded_ivar, false) if @_assoc_owner.instance_variable_defined?(loaded_ivar)
+        @_assoc_owner.instance_variable_set(cache_ivar, nil) if @_assoc_owner.instance_variable_defined?(cache_ivar)
       end
     end
   end
