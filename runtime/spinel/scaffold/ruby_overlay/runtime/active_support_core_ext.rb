@@ -901,7 +901,6 @@ unless ERB::Util.respond_to?(:json_escape)
   end
 end
 
-<<<<<<< HEAD
 # I18n.transliterate backed by ActiveSupport::Inflector.transliterate
 # (accepting the I18n gem's keyword arguments such as `replacement:` and `locale:`),
 # plus `I18n.exists?(key, locale = nil, **options)`.
@@ -1166,18 +1165,21 @@ if defined?(ActiveSupport::Notifications)
         end
       end
 
-      def self.sql(statement)
+      def self.sql(statement, spent = 0.0)
         return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
         return nil if Thread.current[:active_support_publishing_sql] == true
+        elapsed = spent.to_f
         stack = Thread.current[:active_support_process_stack]
         frame = stack && !stack.empty? ? stack.last : nil
-        frame[:queries] += 1 if frame
+        if frame
+          frame[:queries] += 1
+          frame[:db_ms] += elapsed * 1000.0
+        end
         if @sql_listening || listening?("sql.active_record")
           Thread.current[:active_support_publishing_sql] = true
           begin
-            start = monotonic_now
             finish = monotonic_now
-            frame[:db_ms] += (finish - start) * 1000.0 if frame
+            start = finish - elapsed
             publish("sql.active_record", start, finish, { sql: statement, name: "SQL" })
           ensure
             Thread.current[:active_support_publishing_sql] = false
@@ -1690,7 +1692,9 @@ module Params
       end
       out
     end
-=======
+  end
+end
+
 # On CRuby, `caller_locations` carries absolute paths rooted at `Dir.pwd`;
 # returning `Dir.pwd` from `Rails.root` (instead of shared `"."`) matches
 # Rails' `Pathname` so `location.path.start_with?(Rails.root.join("app").to_s)`
@@ -1702,6 +1706,5 @@ module Rails
 
   def self.public_path
     AppPath.new(File.join(Dir.pwd, "public"))
->>>>>>> 421841fa2 (Propagate concern layout, time CRuby SQL notifications, stage pending blobs, and support file-bearing params delete & qualified extreme)
   end
 end
