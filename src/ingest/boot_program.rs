@@ -116,6 +116,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
                 && !written_constants(&node).iter().any(|name| class_body_reads.contains(name))
                 && let Some((starts, exprs)) = yielded_self_setup(&node, app, &file_name, &wanted)
                     .or_else(|| rails_encryption_configure(&node, &file_name, &wanted))
+                    .or_else(|| config_to_prepare(&node, &file_name, &wanted, app_namespaces, &defined))
             {
                 app.boot_program.extend(exprs);
                 taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
@@ -397,6 +398,112 @@ fn rails_encryption_configure(
         _ => vec![rewritten],
     };
     Some((starts, exprs))
+}
+
+/// `Rails.application.config.to_prepare { AppClass.boot_hook }` — app-defined
+/// setup callbacks inside `to_prepare`. Unlike `rails_encryption_configure`,
+/// only statements naming an actual constant from `app_namespaces` (not
+/// undeclared constants or framework mixins) are lifted into `boot_program`,
+/// so `config/initializers.rb` runs them after all classes load.
+fn config_to_prepare(
+    node: &ruby_prism::Node<'_>,
+    file: &str,
+    wanted: &[(String, u32)],
+    app_namespaces: &crate::det::HashSet<String>,
+    defined: &crate::det::HashSet<String>,
+) -> Option<(Vec<u32>, Vec<crate::expr::Expr>)> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"to_prepare" || call.arguments().is_some() {
+        return None;
+    }
+    let recv = call.receiver()?;
+    let is_config_to_prepare = if let Some(cfg_call) = recv.as_call_node() {
+        if cfg_call.arguments().is_some() {
+            false
+        } else if cfg_call.name().as_slice() == b"config" {
+            cfg_call.receiver().and_then(|r| r.as_call_node()).is_some_and(|app_call| {
+                app_call.name().as_slice() == b"application"
+                    && app_call.arguments().is_none()
+                    && app_call.receiver().and_then(|r| super::util::constant_path_of(&r)).is_some_and(|p| {
+                        p.as_slice() == ["Rails"] || p.as_slice() == ["", "Rails"]
+                    })
+            })
+        } else if cfg_call.name().as_slice() == b"configuration" {
+            cfg_call.receiver().and_then(|r| super::util::constant_path_of(&r)).is_some_and(|p| {
+                p.as_slice() == ["Rails"] || p.as_slice() == ["", "Rails"]
+            })
+        } else {
+            false
+        }
+    } else {
+        super::util::constant_path_of(&recv).is_some_and(|p| {
+            p.as_slice() == ["ActiveSupport", "Reloader"]
+                || p.as_slice() == ["", "ActiveSupport", "Reloader"]
+        })
+    };
+    if !is_config_to_prepare {
+        return None;
+    }
+    let block = call.block()?.as_block_node()?;
+    if block.parameters().is_some() {
+        return None;
+    }
+    let body = block.body()?.as_statements_node()?;
+    let mut starts = Vec::new();
+    let mut exprs = Vec::new();
+    for stmt in body.body().iter() {
+        let start = stmt.location().start_offset() as u32;
+        if !wanted.iter().any(|(_, s)| *s == start)
+            || stmt.as_def_node().is_some()
+            || is_hook(&stmt)
+            || reshapes_the_program(&stmt, defined)
+        {
+            continue;
+        }
+        let roots = constant_roots(&stmt);
+        let has_app_const = roots.iter().any(|r| app_namespaces.contains(r));
+        let all_known = !roots.is_empty()
+            && roots.iter().all(|r| {
+                app_namespaces.contains(r)
+                    || defined.contains(r)
+                    || matches!(r.as_str(), "Rails" | "ENV" | "Time" | "Date" | "DateTime")
+            });
+        if !has_app_const || !all_known {
+            continue;
+        }
+        let (read, _) = super::prism::scope(|| {
+            super::survey::without_recording(|| super::expr::ingest_expr(&stmt, file))
+        });
+        let Ok(expr) = read else { continue };
+        if leaves_or_needs_application_self(&expr, true) {
+            continue;
+        }
+        starts.push(start);
+        exprs.push(expr);
+    }
+    if exprs.is_empty() {
+        None
+    } else {
+        Some((starts, exprs))
+    }
+}
+
+fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {
+    let here = match &*expr.node {
+        // Not `return` by the block or loop it sits in: it leaves the method, which the unwrapped file has none of.
+        ExprNode::Return { .. } => true,
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry => outside_blocks,
+        ExprNode::Send { recv: None, method, .. } => !matches!(method.as_str(), "config" | "raise" | "require" | "lambda" | "proc"),
+        _ => false,
+    };
+    let outside_blocks = outside_blocks && !matches!(&*expr.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
+    let mut found = here;
+    expr.node.for_each_child(&mut |c| {
+        if !found && leaves_or_needs_application_self(c, outside_blocks) {
+            found = true;
+        }
+    });
+    found
 }
 
 fn is_rails_application_expr(expr: &Expr) -> bool {

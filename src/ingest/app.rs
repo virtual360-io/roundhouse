@@ -15849,14 +15849,24 @@ fn content_helper_attribute_additions<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app:
 /// Sanitize-on-render consults this list, so the additions must land in
 /// the emitted runtime (unlike the prior storage-only path).
 fn content_helper_tag_additions<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &App) -> Vec<String> {
-    content_helper_allow_list_additions(
+    let mut out = content_helper_allow_list_additions(
         vfs,
         dir,
         app,
         "allowed_tags=",
         &["allowed_tags", "sanitizer_allowed_tags"],
         "allowed_tags",
-    )
+    );
+    // The `lexxy` gem's `lexxy.sanitization` initializer (engine.rb) appends
+    // these tags alongside `content_helper_attribute_additions`'s attributes.
+    if app.gem_lock.as_ref().is_some_and(|l| l.has("lexxy")) {
+        for n in ["video", "audio", "source", "embed", "table", "tbody", "tr", "th", "td"] {
+            if !out.iter().any(|x| x == n) {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn append_marker_concerns(

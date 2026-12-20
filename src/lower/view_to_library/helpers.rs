@@ -159,21 +159,38 @@ pub(super) fn emit_turbo_stream_fragment(
         {
             rewrite_helpers_in_expr(content, ctx)
         }
+        Some(content)
+            if matches!(content.ty, Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool)) =>
+        {
+            send(Some(rewrite_helpers_in_expr(content, ctx)), "to_s", Vec::new(), None, false)
+        }
         Some(content) => {
-            // Only the render-this-record form. Anything else (a literal
-            // string, a nested call) would need the partial machinery a
-            // `render` call site gets, so decline and leave the source
-            // shape for the residue ledger.
-            // turbo-rails renders it `formats: :html` (`render_record`),
+            // Only the render-this-record form when the record's partial
+            // actually exists; otherwise Rails writes non-record scalars
+            // (e.g. `@active_count`) directly as text via `to_s`.
+            // turbo-rails renders records `formats: :html` (`render_record`),
             // whatever template the builder is written in.
             let name = record_name(content)?;
-            let partial = format!("{}/{}", pluralize_snake(&name), name);
-            super::partial::named_partial_call(
-                &partial,
-                Some(&rewrite_helpers_in_expr(content, ctx)),
-                None,
-                &ctx.in_formats(&["html"]),
-            )?
+            let dir = pluralize_snake(&name);
+            let module_camel = crate::naming::camelize_path(&crate::naming::snake_case(&dir));
+            let method_sym = ctx.partial_stems.stem(&module_camel, &name);
+            let partial_exists = ctx.view_formats.is_empty()
+                || ctx.view_formats.contains(&(
+                    (module_camel, method_sym),
+                    super::ViewKind::Partial,
+                    "html".to_string(),
+                ));
+            if !partial_exists {
+                send(Some(rewrite_helpers_in_expr(content, ctx)), "to_s", Vec::new(), None, false)
+            } else {
+                let partial = format!("{dir}/{name}");
+                super::partial::named_partial_call(
+                    &partial,
+                    Some(&rewrite_helpers_in_expr(content, ctx)),
+                    None,
+                    &ctx.in_formats(&["html"]),
+                )?
+            }
         }
     };
 
@@ -1060,7 +1077,13 @@ fn button_to_wrapper_parts(
     string_ok: bool,
     bind_params_before_block: bool,
 ) -> Option<(Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>)> {
-    let url_expr = emit_url_arg(url, ctx, string_ok)?;
+    let url_expr = match emit_url_arg(url, ctx, string_ok) {
+        Some(u) => u,
+        None if ctx.form_with_entry => {
+            view_helpers_call("url_for", vec![rewrite_helpers_in_expr(url, ctx)])
+        }
+        None => return None,
+    };
     Some(button_to_wrapper_markup(url_expr, hash_entries(opts), bind_params_before_block))
 }
 
@@ -1395,12 +1418,19 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
                     return Some(call);
                 }
             }
-            if let Some(target) = ctx.reference_targets.get(method.as_str()) {
-                return Some(super::member_path_call(
-                    ctx,
-                    &format!("{target}_path"),
-                    url.clone(),
-                ));
+            if !matches!(url.ty, Some(crate::ty::Ty::Str))
+                && let Some(target) = ctx.reference_targets.get(method.as_str())
+            {
+                let helper = format!("{target}_path");
+                if ctx.route_helper_arity.is_empty()
+                    || ctx.route_helper_arity.get(helper.as_str()).copied() == Some(1)
+                {
+                    return Some(super::member_path_call(
+                        ctx,
+                        &helper,
+                        url.clone(),
+                    ));
+                }
             }
         }
     }
@@ -1422,7 +1452,10 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
         && !ctx.reads_local(url)
     {
         if let Some(stem) = method.as_str().strip_suffix("_url") {
-            return Some(super::absolute_url_interp(stem, args.clone()));
+            let path_helper = format!("{stem}_path");
+            if ctx.route_helper_names.is_empty() || ctx.route_helper_names.contains(&path_helper) {
+                return Some(super::absolute_url_interp(stem, args.clone()));
+            }
         }
     }
     // A url the template computes as a String (`"/x" + "y"`, a String
@@ -1449,6 +1482,9 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
         // The local already holds the url — read it.
         ViewUrlArg::LocalUrl { name } => Some(var_ref(Symbol::from(name))),
         ViewUrlArg::PathHelper { name, args } => {
+            if !ctx.route_helper_names.is_empty() && !ctx.route_helper_names.contains(name) {
+                return Some(rewrite_helpers_in_expr(url, ctx));
+            }
             Some(emit_route_helper_path_call(name, args, ctx))
         }
         ViewUrlArg::RecordRef { name } => {

@@ -892,7 +892,7 @@ fn emit_select_reading(
     };
     let needs_binds = opts.iter().any(|(k, v)| {
         bindable(k, v)
-            && matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "required" | "disabled" | "prompt"))
+            && matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "required" | "disabled" | "prompt" | "include_blank"))
     });
     let mut binds: Vec<Expr> = Vec::new();
     let bound_opts: Vec<(Expr, Expr)> = opts
@@ -922,6 +922,17 @@ fn emit_select_reading(
     let include_blank_text = opts.iter().find_map(|(k, v)| match (&*k.node, &*v.node) {
         (ExprNode::Lit { value: Literal::Sym { value: key } }, ExprNode::Lit { value: Literal::Str { value } })
             if key.as_str() == "include_blank" => Some(value.clone()),
+        _ => None,
+    });
+    // Dynamic `include_blank:` expression (e.g. `include_blank: @default ? "Default" : "None"` or boolean local):
+    // evaluated once via `binds` above, then rendered Rails' way (`true` → `label=" "`, truthy → escaped text, falsy → none).
+    let include_blank_dynamic = opts.iter().find_map(|(k, v)| match (&*k.node, &*v.node) {
+        (ExprNode::Lit { value: Literal::Sym { value: key } }, node)
+            if key.as_str() == "include_blank"
+                && !matches!(node, ExprNode::Lit { value: Literal::Bool { .. } | Literal::Nil | Literal::Str { .. } }) =>
+        {
+            Some(v.clone())
+        }
         _ => None,
     });
     let required_blank = placeholder_required(opts);
@@ -1046,7 +1057,39 @@ fn emit_select_reading(
     if let Some(text) = &include_blank_text {
         blank.push(InterpPart::Text { value: format!("<option value=\"\">{}</option>", html_escape_static(text)) });
     }
-    blank.extend(match (include_blank || include_blank_text.is_some(), required_blank) {
+    if let Some(val) = &include_blank_dynamic {
+        let is_true = send(
+            Some(val.clone()),
+            "==",
+            vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } })],
+            None,
+            false,
+        );
+        let text_option = string_interp(vec![
+            InterpPart::Text { value: "<option value=\"\">".to_string() },
+            InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(val.clone())]) },
+            InterpPart::Text { value: "</option>".to_string() },
+        ]);
+        let truthy_branch = Expr::new(
+            Span::synthetic(),
+            ExprNode::If {
+                cond: is_true,
+                then_branch: lit_str("<option value=\"\" label=\" \"></option>".to_string()),
+                else_branch: text_option,
+            },
+        );
+        blank.push(InterpPart::Expr {
+            expr: Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: val.clone(),
+                    then_branch: truthy_branch,
+                    else_branch: lit_str(String::new()),
+                },
+            ),
+        });
+    }
+    blank.extend(match (include_blank || include_blank_text.is_some() || include_blank_dynamic.is_some(), required_blank) {
         (true, _) if !include_blank => Vec::new(),
         (true, _) | (false, Placeholder::Always) => blank_option_prefix(true),
         // `required: flag`: Rails adds the blank on the renders where the flag holds.
@@ -1070,7 +1113,10 @@ fn emit_select_reading(
             None => {
                 let mut options = blank.clone();
                 options.push(InterpPart::Expr {
-                    expr: view_helpers_call("select_options_for", vec![choices.clone(), value_read]),
+                    expr: view_helpers_call(
+                        "select_options_for",
+                        vec![super::walker::rewrite_helpers_in_expr(choices, ctx), value_read],
+                    ),
                 });
                 (Vec::new(), string_interp(options))
             }
@@ -1286,9 +1332,29 @@ fn emit_select_options(
             }
             Some(scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx))
         }
-        // Any other container expr — flat scalar loop (the corpus:
-        // `@moderators`, `Category.pluck(:category)` — plain strings).
-        _ => Some(scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx)),
+        // Any other container expr: flat scalar loop when proven scalar (or on
+        // strict targets); on Ruby-family, an untyped/pair container (e.g.
+        // `form.memory_options`, `Agent.kind_options`, `CONSTANT_PAIRS`) falls
+        // through to `select_options_for` so `[label, value]` pairs unpack.
+        _ => {
+            let proven_scalar_array = matches!(
+                &container.ty,
+                Some(crate::ty::Ty::Array { elem })
+                    if matches!(
+                        &**elem,
+                        crate::ty::Ty::Str
+                            | crate::ty::Ty::Int
+                            | crate::ty::Ty::Float
+                            | crate::ty::Ty::Sym
+                            | crate::ty::Ty::Bool
+                    )
+            );
+            if ctx.form_with_entry && !proven_scalar_array {
+                None
+            } else {
+                Some(scalar_select_loop(&container, selected.as_ref(), multiple, field_str, blank, ctx))
+            }
+        }
     }
 }
 

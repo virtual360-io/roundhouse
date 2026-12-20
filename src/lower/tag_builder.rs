@@ -545,6 +545,39 @@ fn rewrite_tag_send(
     if !is_tag_helper(recv) {
         return;
     }
+    if matches!(method.as_str(), "public_send" | "send" | "__send__") {
+        let Some(name_expr) = args.first().cloned() else {
+            return;
+        };
+        let rest = &args[1..];
+        let (content, opts) = match rest.last() {
+            Some(last)
+                if matches!(&*last.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. })
+                    || (last.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0)
+                    || is_kwsplat_merge_chain(last) =>
+            {
+                let mut opt_expr = match &*last.node {
+                    ExprNode::KeywordSplat { value } => value.clone(),
+                    _ => last.clone(),
+                };
+                opt_expr.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                (rest[..rest.len() - 1].first().cloned(), Some(opt_expr))
+            }
+            Some(first) => (Some(first.clone()), None),
+            None => (None, None),
+        };
+        let block = block.clone();
+        *expr = content_tag_fallback_expr(
+            name_expr,
+            content,
+            opts,
+            block,
+            expr.span,
+            qualify_capture,
+            mark_html_safe,
+        );
+        return;
+    }
     let name = match method.as_str() {
         n if is_html_element(n) => n.to_string(),
         n if is_custom_element(n) => n.replace('_', "-"),
@@ -1369,6 +1402,19 @@ fn content_tag_fallback(
         ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } },
     );
     sym.ty = Some(crate::ty::Ty::Sym);
+    content_tag_fallback_expr(sym, content, opts, block, span, qualify_capture, mark_html_safe)
+}
+
+fn content_tag_fallback_expr(
+    name_expr: Expr,
+    content: Option<Expr>,
+    opts: Option<Expr>,
+    block: Option<Expr>,
+    span: crate::span::Span,
+    qualify_capture: bool,
+    mark_html_safe: bool,
+) -> Expr {
+    let use_html = block.is_some();
     let body = match (block, content) {
         (Some(block), Some(content)) if matches!(&*block.node, ExprNode::Var { .. }) => {
             let given = Expr::new(span, ExprNode::Send { recv: Some(block.clone()), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false });
@@ -1386,11 +1432,12 @@ fn content_tag_fallback(
         (Some(block), _) => capture_call_with(block, span, qualify_capture),
         (None, content) => content.unwrap_or_else(|| lit_str(String::new())),
     };
-    let mut args = vec![sym, body];
+    let mut args = vec![name_expr, body];
     if let Some(opts) = opts {
         args.push(opts);
     }
-    let call = view_helpers_call("content_tag", args);
+    let helper = if use_html { "content_tag_html" } else { "content_tag" };
+    let call = view_helpers_call(helper, args);
     let mut built = if mark_html_safe { html_safe(call, span) } else { call };
     // QUALIFY HERE, not at the call sites. `view_helpers_call` builds a bare
     // `ViewHelpers.<m>`, and the emitted tree defines the module only as

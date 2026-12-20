@@ -1722,6 +1722,109 @@ pub fn synthesize_implicit_render_with_html(
     html_exists: bool,
     negotiate: bool,
 ) -> Expr {
+    synthesize_implicit_render_inner(
+        body,
+        action_name,
+        variants,
+        html_template_exists,
+        html_exists,
+        negotiate,
+        false,
+    )
+}
+
+/// Like [`synthesize_implicit_render_with_html`], but always guards the
+/// synthesized default render on `performed?` (for actions that may respond
+/// through a private helper and are not split into the dispatcher).
+pub fn synthesize_guarded_implicit_render(
+    body: &Expr,
+    action_name: &str,
+    variants: &[&str],
+    html_template_exists: bool,
+    html_exists: bool,
+    negotiate: bool,
+) -> Expr {
+    synthesize_implicit_render_inner(
+        body,
+        action_name,
+        variants,
+        html_template_exists,
+        html_exists,
+        negotiate,
+        true,
+    )
+}
+
+fn synthesize_implicit_render_inner(
+    body: &Expr,
+    action_name: &str,
+    variants: &[&str],
+    html_template_exists: bool,
+    html_exists: bool,
+    negotiate: bool,
+    always_guard: bool,
+) -> Expr {
+    if returns_early(body) && returns_inside_ensure(body) {
+        let span = body.span;
+        let terminal = implicit_terminal(
+            action_name, span, variants, html_template_exists, html_exists, negotiate,
+        );
+        let raised_sym = Symbol::from("__rh_action_raised");
+        let raised_var = || {
+            Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: raised_sym.clone() })
+        };
+        let init_raised = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: raised_sym.clone() },
+                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        );
+        let set_raised = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: raised_sym.clone() },
+                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+            },
+        );
+        let reraise = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("raise"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let rescue_clause = crate::expr::RescueClause {
+            classes: vec![Expr::new(
+                span,
+                ExprNode::Const { path: vec![Symbol::from("Exception")] },
+            )],
+            binding: None,
+            body: Expr::new(span, ExprNode::Seq { exprs: vec![set_raised, reraise] }),
+        };
+        let ensure_body = Expr::new(
+            span,
+            ExprNode::If {
+                cond: raised_var(),
+                then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                else_branch: performed_guard(span, terminal),
+            },
+        );
+        let wrapped = Expr::new(
+            span,
+            ExprNode::BeginRescue {
+                body: body.clone(),
+                rescues: vec![rescue_clause],
+                else_branch: None,
+                ensure: Some(Box::new(ensure_body)),
+                implicit: false,
+            },
+        );
+        return Expr::new(span, ExprNode::Seq { exprs: vec![init_raised, wrapped] });
+    }
     let routed;
     let body = if returns_early(body) {
         let terminal = implicit_terminal(action_name, body.span, variants, html_template_exists, html_exists, negotiate);
@@ -1733,7 +1836,7 @@ pub fn synthesize_implicit_render_with_html(
     if has_toplevel_terminal(body) {
         return body.clone();
     }
-    let mut terminal = implicit_terminal(
+    let terminal = implicit_terminal(
         action_name, body.span, variants, html_template_exists, html_exists, negotiate,
     );
     // A body with SOME response terminal that isn't guaranteed at top
@@ -1742,25 +1845,10 @@ pub fn synthesize_implicit_render_with_html(
     // synthesized default runs — Rails' own default-render check is
     // `performed?`, not syntax. Guard the synthesized render the same
     // way. Bodies with no terminal at all (the common case — every
-    // conventional index/show) keep the bare unguarded shape.
-    let terminal = if contains_terminal(body) {
-        Expr::new(
-            body.span,
-            ExprNode::If {
-                cond: Expr::new(
-                    body.span,
-                    ExprNode::Send {
-                        recv: None,
-                        method: Symbol::from("performed?"),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                ),
-                then_branch: Expr::new(body.span, ExprNode::Lit { value: Literal::Nil }),
-                else_branch: terminal,
-            },
-        )
+    // conventional index/show) keep the bare unguarded shape unless a
+    // helper may respond (`always_guard`).
+    let terminal = if always_guard || contains_terminal(body) {
+        performed_guard(body.span, terminal)
     } else {
         terminal
     };
@@ -1943,178 +2031,8 @@ pub fn synthesize_deferred_implicit_render(
     }
 }
 
-/// Like [`synthesize_deferred_implicit_render`], but for an action whose
-/// implicit render stays inside the method body (not split into the
-/// dispatcher) while still needing a `performed?` guard because a private
-/// helper may respond. An early `return` inside the action must therefore run
-/// the `performed?`-guarded default render before returning, matching
-/// [`synthesize_implicit_render_with_html`].
-pub fn synthesize_guarded_implicit_render(
-    body: &Expr,
-    action_name: &str,
-    variants: &[&str],
-    html_template_exists: bool,
-    html_exists: bool,
-    negotiate: bool,
-) -> Expr {
-    if has_toplevel_terminal(body) {
-        return body.clone();
-    }
-    if returns_inside_ensure(body) {
-        // When an early `return` unwinds an inner `ensure` block (e.g.
-        // `begin; return; ensure; head :ok; end`), inserting the default render
-        // before `return` would respond before `ensure` runs and cause a double
-        // render. Wrap the action body so the guarded default runs in an outer
-        // `ensure` only after inner `ensure` blocks finish and only when no
-        // exception escaped.
-        let span = body.span;
-        let terminal = implicit_terminal(
-            action_name,
-            span,
-            variants,
-            html_template_exists,
-            html_exists,
-            negotiate,
-        );
-        let raised_sym = Symbol::from("__rh_action_raised");
-        let raised_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: raised_sym.clone() });
-        let init_raised = Expr::new(
-            span,
-            ExprNode::Assign {
-                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: raised_sym.clone() },
-                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
-            },
-        );
-        let set_raised = Expr::new(
-            span,
-            ExprNode::Assign {
-                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: raised_sym.clone() },
-                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
-            },
-        );
-        let reraise = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: None,
-                method: Symbol::from("raise"),
-                args: Vec::new(),
-                block: None,
-                parenthesized: false,
-            },
-        );
-        let rescue_clause = crate::expr::RescueClause {
-            classes: vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Exception")] })],
-            binding: None,
-            body: Expr::new(span, ExprNode::Seq { exprs: vec![set_raised, reraise] }),
-        };
-        let performed_call = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: None,
-                method: Symbol::from("performed?"),
-                args: Vec::new(),
-                block: None,
-                parenthesized: false,
-            },
-        );
-        let skip_cond = Expr::new(
-            span,
-            ExprNode::BoolOp {
-                op: crate::expr::BoolOpKind::Or,
-                surface: crate::expr::BoolOpSurface::Symbol,
-                left: raised_var(),
-                right: performed_call,
-            },
-        );
-        let guarded = Expr::new(
-            span,
-            ExprNode::If {
-                cond: skip_cond,
-                then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
-                else_branch: terminal,
-            },
-        );
-        let wrapped = Expr::new(
-            span,
-            ExprNode::BeginRescue {
-                body: body.clone(),
-                rescues: vec![rescue_clause],
-                else_branch: None,
-                ensure: Some(Box::new(guarded)),
-                implicit: false,
-            },
-        );
-        return Expr::new(span, ExprNode::Seq { exprs: vec![init_raised, wrapped] });
-    }
-    let routed;
-    let body = if returns_early(body) {
-        let terminal = implicit_terminal(
-            action_name,
-            body.span,
-            variants,
-            html_template_exists,
-            html_exists,
-            negotiate,
-        );
-        routed = render_before_returns(body, &performed_guard(body.span, terminal));
-        &routed
-    } else {
-        body
-    };
-    synthesize_deferred_implicit_render(
-        body,
-        action_name,
-        variants,
-        html_template_exists,
-        html_exists,
-        negotiate,
-    )
-}
-
-fn is_performed_call(e: &Expr) -> bool {
-    matches!(
-        &*e.node,
-        ExprNode::Send { recv, method, args, block: None, .. }
-            if method.as_str() == "performed?"
-                && args.is_empty()
-                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
-    )
-}
-
-/// True when a non-terminal `return` occurs inside a `begin ... ensure ... end`
-/// protected body (where running the default render before `return` would
-/// execute ahead of the `ensure` clause).
-fn returns_inside_ensure(body: &Expr) -> bool {
-    fn walk(e: &Expr, in_ensure_body: bool) -> bool {
-        match &*e.node {
-            ExprNode::Lambda { .. } => false,
-            ExprNode::Return { value } => in_ensure_body && !contains_terminal(value),
-            ExprNode::If { cond, else_branch, .. } if is_performed_call(cond) => {
-                walk(else_branch, in_ensure_body)
-            }
-            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
-                let protected = in_ensure_body || ensure.is_some();
-                if walk(body, protected) {
-                    return true;
-                }
-                if rescues.iter().any(|r| walk(&r.body, protected)) {
-                    return true;
-                }
-                if else_branch.as_deref().is_some_and(|eb| walk(eb, protected)) {
-                    return true;
-                }
-                ensure.as_deref().is_some_and(|en| walk(en, in_ensure_body))
-            }
-            _ => {
-                let mut found = false;
-                e.node.for_each_child(&mut |c| found = found || walk(c, in_ensure_body));
-                found
-            }
-        }
-    }
-    walk(body, false)
-}
-
+/// `implicit_render_statement` returns `None` only when a top-level terminal
+/// always responds without an early return bypassing it.
 pub fn implicit_render_statement(
     body: &Expr,
     action_name: &str,
@@ -2123,7 +2041,7 @@ pub fn implicit_render_statement(
     html_exists: bool,
     negotiate: bool,
 ) -> Option<Expr> {
-    if has_toplevel_terminal(body) {
+    if has_toplevel_terminal(body) && !returns_early(body) {
         return None;
     }
     let terminal = implicit_terminal(
@@ -2162,12 +2080,51 @@ fn performed_guard(span: crate::span::Span, terminal: Expr) -> Expr {
     )
 }
 
+/// `if performed?; return; end` — the halt guard an inlined filter emits.
+/// Its bare `return nil` runs only when a filter has already responded, so it
+/// must not count as an unrendered early return.
+fn is_performed_halt(cond: &Expr, then_branch: &Expr) -> bool {
+    let is_performed = matches!(
+        &*cond.node,
+        ExprNode::Send { recv, method, args, block: None, .. }
+            if method.as_str() == "performed?"
+                && args.is_empty()
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    );
+    let is_bare_return = matches!(
+        &*then_branch.node,
+        ExprNode::Return { value } if matches!(&*value.node, ExprNode::Lit { value: Literal::Nil })
+    );
+    is_performed && is_bare_return
+}
+
+/// True when `body` contains an early non-terminal `return` inside the
+/// protected region of a `begin ... ensure ... end` block.
+fn returns_inside_ensure(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::Lambda { .. } => false,
+        ExprNode::If { cond, then_branch, else_branch } if is_performed_halt(cond, then_branch) => {
+            returns_inside_ensure(else_branch)
+        }
+        ExprNode::BeginRescue { body: inner, rescues, else_branch, ensure: Some(_), .. } => {
+            returns_early(inner)
+                || rescues.iter().any(|r| returns_early(&r.body))
+                || else_branch.as_ref().is_some_and(|e| returns_early(e))
+        }
+        _ => {
+            let mut found = false;
+            body.node.for_each_child(&mut |c| found = found || returns_inside_ensure(c));
+            found
+        }
+    }
+}
+
 /// A `return` the action makes without responding, outside any block: Rails' `default_render` still runs after it.
 fn returns_early(body: &Expr) -> bool {
     match &*body.node {
         ExprNode::Return { value } => !contains_terminal(value),
         ExprNode::Lambda { .. } => false,
-        ExprNode::If { cond, else_branch, .. } if is_performed_call(cond) => {
+        ExprNode::If { cond, then_branch, else_branch } if is_performed_halt(cond, then_branch) => {
             returns_early(else_branch)
         }
         _ => {
@@ -2182,11 +2139,14 @@ fn returns_early(body: &Expr) -> bool {
 fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
     let mut out = body.clone();
     fn walk(e: &mut Expr, guarded: &Expr) {
-        match &mut *e.node {
+        if let ExprNode::If { cond, then_branch, else_branch } = &mut *e.node
+            && is_performed_halt(cond, then_branch)
+        {
+            walk(else_branch, guarded);
+            return;
+        }
+        match &*e.node {
             ExprNode::Lambda { .. } => {}
-            ExprNode::If { cond, else_branch, .. } if is_performed_call(cond) => {
-                walk(else_branch, guarded);
-            }
             ExprNode::Return { value } if !contains_terminal(value) => {
                 let mut stmts = Vec::new();
                 if !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) {

@@ -577,7 +577,8 @@ fn restore_kwrest_splat(args: &mut Vec<Expr>, params: &[Param]) {
     // merge chain ingest desugared it into did (`**payload, badge: b` →
     // `payload.merge({ badge: b })`). Only EXPANSION restates the hash
     // per keyword and needs a pure read.
-    let hash = args.pop().expect("checked above");
+    let mut hash = args.pop().expect("checked above");
+    hash.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
     args.push(Expr::new(
         hash.span,
         ExprNode::KeywordSplat { value: hash },
