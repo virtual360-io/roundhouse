@@ -870,7 +870,11 @@ module ActionController
       end
       proxy
     end
+  end
+end
 
+module ActionView
+  module ViewHelpers
     def self.form_input_tag(ty, name, id, value_attr, opts)
       out = {}
       if opts.is_a?(Hash)
