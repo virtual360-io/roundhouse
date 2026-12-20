@@ -50,6 +50,26 @@ module ActiveStorage
     end
   end
 
+  class Service
+    # Accept either an IO (matching Rails' `service.upload(key, io, checksum:)`)
+    # or a raw String, and instrument `service_upload.active_storage` so tests
+    # subscribing to ActiveStorage upload notifications see each stored key.
+    def upload(key, io, checksum: nil, **_options)
+      payload = { key: key, checksum: checksum, service: "Disk" }
+      write_bytes = lambda do
+        bytes = io.respond_to?(:read) ? io.read : io.to_s
+        ensure_dir(root + "/" + key[0, 2].to_s + "/" + key[2, 2].to_s)
+        File.binwrite(path_for(key), bytes)
+      end
+      if defined?(ActiveSupport::Notifications)
+        ActiveSupport::Notifications.instrument("service_upload.active_storage", payload) { write_bytes.call }
+      else
+        write_bytes.call
+      end
+      nil
+    end
+  end
+
   class Blob
     COLUMNS_BY_ALIAS = {} # rubocop:disable Style/MutableConstant -- a memo, filled once per alias
     BLOB_COLUMNS = %w[id key filename content_type metadata service_name byte_size checksum created_at].freeze
@@ -241,10 +261,66 @@ module ActiveStorage
       alias_method :columns_uncached, :columns
       alias_method :_shared_create_and_upload!, :create_and_upload!
 
+      # Memoize the disk service instance on CRuby so `ActiveStorage::Blob.service.stub(...)`
+      # intercepts uploads through the same object returned to callers.
+      def service
+        @service ||= Service.new
+      end
+
       # The projection depends only on the alias (`"b"`, `"blob"`): built
       # once per alias, and frozen.
       def columns(alias_prefix)
         COLUMNS_BY_ALIAS[alias_prefix] ||= columns_uncached(alias_prefix).freeze
+      end
+
+      # Pass a StringIO and `checksum:` to `service.upload` on CRuby so Rails
+      # service stubs (`service.stub(:upload, ->(key, io, **) { io.read })`)
+      # and `service_upload.active_storage` subscribers match Rails.
+      def create_and_upload!(*args, **kwargs)
+        if args.length == 3 && kwargs.empty?
+          source = args[0]
+          fname = args[1].to_s
+          ctype = args[2]
+        else
+          opts = args.first.is_a?(Hash) ? args.first.merge(kwargs) : kwargs
+          source = opts[:io] || opts["io"]
+          fname = (opts[:filename] || opts["filename"]).to_s
+          ctype = opts[:content_type] || opts["content_type"]
+        end
+        ctype = ActiveStorage.content_type_for_filename(fname) if ctype.nil?
+        bytes = if source.is_a?(String)
+          source
+        elsif source.respond_to?(:read)
+          source.rewind if source.respond_to?(:rewind)
+          source.read.to_s
+        else
+          source.to_s
+        end
+        key = generate_key(fname, bytes.bytesize)
+        dims = ImageAnalyzer.dimensions(bytes, ctype.to_s)
+        metadata = BlobMetadata.new(dims[0], dims[1])
+        checksum = compute_checksum(bytes)
+        service.upload(key, StringIO.new(bytes), checksum: checksum)
+        begin
+          id = ActiveRecord.adapter.insert("active_storage_blobs", {
+            "key" => key,
+            "filename" => fname,
+            "content_type" => ctype.to_s,
+            "metadata" => metadata.to_json,
+            "service_name" => "local",
+            "byte_size" => bytes.bytesize,
+            "checksum" => checksum,
+            "created_at" => ActiveSupport.db_now,
+          })
+        rescue StandardError
+          begin
+            service.delete(key)
+          rescue StandardError
+            nil
+          end
+          raise
+        end
+        Blob.new(id, key, fname, ctype.to_s, bytes.bytesize, metadata, checksum)
       end
 
       # ActiveRecord-compatible `Blob.find_by(id: ...)` / `find_by(key: ...)`
@@ -314,25 +390,6 @@ module ActiveStorage
         ActiveRecord::Base.transaction(isolation: isolation, requires_new: requires_new, joinable: joinable, &block)
       end
 
-      def create_and_upload!(*args, **kwargs)
-        if args.length == 3 && kwargs.empty?
-          _shared_create_and_upload!(args[0], args[1], args[2])
-        else
-          opts = args.first.is_a?(Hash) ? args.first.merge(kwargs) : kwargs
-          io = opts[:io] || opts["io"]
-          filename = (opts[:filename] || opts["filename"]).to_s
-          raw_type = opts[:content_type] || opts["content_type"]
-          content_type = raw_type.nil? ? ActiveStorage.content_type_for_filename(filename) : raw_type.to_s
-          data = if io.is_a?(String)
-            io
-          else
-            io.rewind if io.respond_to?(:rewind)
-            io.read.to_s
-          end
-          _shared_create_and_upload!(data, filename, content_type)
-        end
-      end
-
       def build_after_unfurling(io:, filename:, content_type: nil, identify: true, metadata: nil, record: nil)
         _ = identify
         _ = record
@@ -394,7 +451,7 @@ module ActiveStorage
       io.rewind if io.respond_to?(:rewind)
       data = io.is_a?(String) ? io : io.read.to_s
       @key = Blob.generate_key(@filename, data.bytesize) if @key.nil? || @key.empty?
-      Blob.service.upload(@key, data)
+      Blob.service.upload(@key, StringIO.new(data), checksum: @checksum)
       self
     end
 

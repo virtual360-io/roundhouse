@@ -334,3 +334,30 @@ class Time
     end
   end
 end
+
+class Date
+  class << self
+    unless method_defined?(:current)
+      def current
+        if defined?(Time) && Time.respond_to?(:zone) && (z = Time.zone)
+          t = z.now
+          Date.new(t.year, t.month, t.day)
+        else
+          today
+        end
+      end
+    end
+
+    unless method_defined?(:tomorrow)
+      def tomorrow
+        current + 1
+      end
+    end
+
+    unless method_defined?(:yesterday)
+      def yesterday
+        current - 1
+      end
+    end
+  end
+end

@@ -1263,8 +1263,27 @@ end
 if defined?(ActiveSupport::Notifications)
   module ActiveSupport
     module Notifications
+      SqlBind = Struct.new(:name, :value) unless const_defined?(:SqlBind, false)
+
+      def self.sql_binds_for(sql)
+        return [] unless sql.is_a?(String)
+        stripped = sql.gsub(/'(?:''|[^'])*'/, "''")
+        binds = []
+        stripped.scan(/\bIN\s*\(\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\)|=\s*(-?\d+)\b/i) do |in_list, eq_val|
+          if in_list
+            in_list.split(",").each { |n| binds << SqlBind.new(nil, n.strip.to_i) }
+          elsif eq_val
+            binds << SqlBind.new(nil, eq_val.to_i)
+          end
+        end
+        binds
+      end
+
       class Subscriber
         def notify(name, start, finish, wall, payload)
+          if name == "sql.active_record" && payload.is_a?(Hash) && payload[:binds].nil?
+            payload[:binds] = ActiveSupport::Notifications.sql_binds_for(payload[:sql])
+          end
           if @monotonic
             @listener.call(name, start, finish, nil, payload)
           elsif @listener.arity == 1

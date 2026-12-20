@@ -3872,6 +3872,12 @@ pub(crate) fn read_of(a: &Expr, method: &str) -> Expr {
 /// shape heuristic already covers for the ivar and `Model.find(…)`
 /// forms it can see.
 fn records_a_model(arg: &Expr) -> bool {
+    // A bare constant (`TagCards::PAGE_SIZE`, `Board::VISIBILITIES`, a class
+    // name) is never a record instance, even if its inferred type carries a
+    // class placeholder.
+    if matches!(&*arg.node, ExprNode::Const { .. }) {
+        return false;
+    }
     fn is_record(t: &crate::ty::Ty) -> bool {
         match t {
             crate::ty::Ty::Class { .. } => true,

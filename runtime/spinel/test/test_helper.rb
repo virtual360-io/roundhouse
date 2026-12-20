@@ -2997,7 +2997,22 @@ module RequestDispatch
       matched = RouteTable.match_asking(
         method, match_path, [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table, asked
       )
-      raise "No route matches #{method} #{path}" if matched.nil?
+      if matched.nil?
+        if Rails.application.config_test_show_exceptions == "rescuable"
+          @__response = ActionResponse.new(
+            status: 404,
+            body: "<h1>404 Not Found</h1>",
+            location: nil,
+            flash: ActionDispatch::Flash.new,
+            cookies: ActionController::CookieJar.new({}),
+            content_type: "text/html; charset=utf-8",
+            headers: {},
+          )
+          @response = @__response
+          return [404, { "Content-Type" => "text/html; charset=utf-8" }, [@__response.body]]
+        end
+        raise "No route matches #{method} #{path}"
+      end
       controller = case matched.controller
                    when :articles then ArticlesController.new
                    when :comments then CommentsController.new
@@ -3187,6 +3202,12 @@ module RequestDispatch
     # REMOTE_ADDR / HTTP_USER_AGENT) but under the four keys the
     # dispatch itself owns.
     request_path, _, request_query = path.partition("?")
+    if (wire_method == "GET" || wire_method == "HEAD") && params.is_a?(Hash) && !params.empty?
+      extra_query = ActiveSupport.to_query(params)
+      if !extra_query.empty?
+        request_query = request_query.empty? ? extra_query : request_query + "&" + extra_query
+      end
+    end
     env = {
       "HTTP_HOST"       => host,
       "REMOTE_ADDR"     => "127.0.0.1",

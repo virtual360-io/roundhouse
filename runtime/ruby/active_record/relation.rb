@@ -3812,9 +3812,44 @@ module ActiveRecord
       return [] if @null
       return pluck_sql(cols) if cols.any? { |col| col.is_a?(Arel::Nodes::SqlLiteral) }
       columns = cols.length == 0 ? @model.schema_columns : cols
+      # Plain distinct column names need no `AS v0` alias: SQLite/PG row keys
+      # are the column names themselves, matching Rails' `SELECT "t"."c1", "t"."c2"`.
+      raw_projections = columns.map { |col| pluck_column_sql(col) }
+      table_prefix = "#{quoted_table}."
+      plain_keys = raw_projections.map do |col_sql|
+        if col_sql.start_with?(table_prefix)
+          rest = col_sql[table_prefix.length, col_sql.length - table_prefix.length].to_s
+          if rest.start_with?("\"") && rest.end_with?("\"") && rest.length >= 2
+            rest[1, rest.length - 2].to_s.gsub("\"\"", "\"")
+          else
+            ""
+          end
+        else
+          ""
+        end
+      end
+      unambiguous = true
+      seen_idx = 0
+      while seen_idx < plain_keys.length
+        k = plain_keys[seen_idx].to_s
+        if k.empty?
+          unambiguous = false
+          break
+        end
+        j = 0
+        while j < seen_idx
+          if plain_keys[j].to_s == k
+            unambiguous = false
+            break
+          end
+          j += 1
+        end
+        break unless unambiguous
+        seen_idx += 1
+      end
       projections = []
-      columns.each_with_index do |col, index|
-        projections << "#{pluck_column_sql(col)} AS v#{index}"
+      raw_projections.each_with_index do |col_sql, index|
+        projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
       prior = @select_sql
       begin
@@ -3826,12 +3861,16 @@ module ActiveRecord
       if columns.length == 1
         col0 = columns[0]
         cast0 = schema_group_column(col0.to_s)
-        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row["v0"]), cast0) }
+        first_key = unambiguous ? plain_keys[0].to_s : "v0"
+        return rows.map { |row| cast_schema_value(@model.decode_plucked(col0, row[first_key]), cast0) }
       end
       casts = columns.map { |col| schema_group_column(col.to_s) }
       rows.map do |row|
         values = []
-        columns.each_with_index { |col, index| values << cast_schema_value(@model.decode_plucked(col, row["v#{index}"]), casts[index]) }
+        columns.each_with_index do |col, index|
+          row_key = unambiguous ? plain_keys[index].to_s : "v#{index}"
+          values << cast_schema_value(@model.decode_plucked(col, row[row_key]), casts[index])
+        end
         values
       end
     end
@@ -3847,13 +3886,12 @@ module ActiveRecord
         name = @model.primary_key.to_s
       end
       # `sql_ident` accepts a reserved word. Quote after substitution,
-      # each part of a qualified name on its own. `@table` is already
-      # `_table_sql`.
+      # each part of a qualified name on its own.
       if name.include?(".")
         table, column = name.split(".", 2)
         "#{ActiveRecord.adapter.quote_column_name(table)}.#{ActiveRecord.adapter.quote_column_name(column)}"
       else
-        "#{@table}.#{ActiveRecord.adapter.quote_column_name(name)}"
+        "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(name)}"
       end
     end
 
