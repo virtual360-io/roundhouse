@@ -318,6 +318,9 @@ pub struct LowerControllerOptions<'a> {
     pub concern_spliced_actions: Option<
         &'a crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, ClassId>>,
     >,
+    /// Callee parameter slots whose bodies refine their argument as a
+    /// relation (see [`crate::lower::arel::RelationArgCalleeSlots`]).
+    pub(crate) relation_arg_slots: Option<&'a crate::lower::arel::RelationArgCalleeSlots>,
 }
 
 /// The ivars the controller lowering itself writes for the runtime's own
@@ -349,6 +352,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
         wrap_parameters_by_default,
         concern_spliced_actions,
         jbuilder_loaded,
+        relation_arg_slots,
     } = opts;
     // `None` (every wrapper's default) means the projection stays
     // purely shape-directed — what it was before this table existed.
@@ -636,9 +640,12 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             let refined_across_methods = refined_result_methods.contains(&method.name);
             if let Some(schema) = schema {
                 if !refined_across_methods {
-                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                    let default_slots = crate::lower::arel::RelationArgCalleeSlots::default();
+                    let arg_slots = relation_arg_slots.unwrap_or(&default_slots);
+                    rewritten |= crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                         &mut method.body, schema, &classes, assocs, ruby_read_values.then_some(&string_enums),
                         &relation_scope_names,
+                        arg_slots,
                         crate::lower::arel::SqliteVisitor { param_binds },
                     );
                 }

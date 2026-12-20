@@ -1036,8 +1036,10 @@ pub(super) fn emit_tag_builder_inline(
                 opts.push((arg.clone(), super::nil_lit()));
             }
             _ if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                let mut value = arg.clone();
+                value.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
                 opts.push((
-                    Expr::new(arg.span, ExprNode::KeywordSplat { value: arg.clone() }),
+                    Expr::new(arg.span, ExprNode::KeywordSplat { value }),
                     super::nil_lit(),
                 ));
             }
@@ -1078,8 +1080,10 @@ pub(super) fn emit_tag_builder_void_or_content(
                 opts.push((arg.clone(), super::nil_lit()));
             }
             _ if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                let mut value = arg.clone();
+                value.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
                 opts.push((
-                    Expr::new(arg.span, ExprNode::KeywordSplat { value: arg.clone() }),
+                    Expr::new(arg.span, ExprNode::KeywordSplat { value }),
                     super::nil_lit(),
                 ));
             }
@@ -1176,9 +1180,17 @@ fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) 
     if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*url.node {
         let m = method.as_str();
         // A view local variable (`type_path`) or app helper (`memory_tab_path`)
-        // shadows `RouteHelpers`: leave it for normal local / helper resolution.
-        if (args.is_empty() && (ctx.locals.iter().any(|l| l == m) || ctx.assigned_locals.iter().any(|l| l == m)))
-            || ctx.app_helper_names.contains(m)
+        // shadows `RouteHelpers` for `*_path`/`*_url`: leave it for normal
+        // local / helper resolution, while letting record locals (`url: comment`,
+        // `url: new_message`) fall through to the record-path resolver below.
+        let is_route_name = m.ends_with("_path") || m.ends_with("_url");
+        if is_route_name
+            && !ctx.model_singulars.contains(m)
+            && !ctx.ivar_models.contains_key(m)
+            && ((args.is_empty()
+                && (ctx.locals.iter().any(|l| l == m)
+                    || ctx.assigned_locals.iter().any(|l| l == m)))
+                || ctx.app_helper_names.contains(m))
         {
             return rewrite_helpers_in_expr(&url, ctx);
         }

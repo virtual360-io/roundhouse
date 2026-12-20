@@ -81,7 +81,9 @@ const FORM_TEST_VIEW: &str = r##"<% type_path = "/custom/local/path" %>
   <span class="err-count"><%= @form.errors.count %></span>
 <% end %>
 <% extra_attrs = { class: "splat-btn", data: { role: "action" } } %>
+<% empty_attrs = {} %>
 <%= tag.div(**extra_attrs) do %>splat-div<% end %>
+<%= tag.span(**empty_attrs) do %>empty-splat<% end %>
 <%= button_tag "Go", **extra_attrs %>
 "##;
 
@@ -112,7 +114,23 @@ const WAVE18B_CONTROLLER: &str = r##"class Wave18bController < ApplicationContro
     render plain: "#{p[:tag].inspect}|#{merged.inspect}|#{article.title.inspect}|#{article.body.inspect}"
   end
 
+  def arel_arg_relation_and_counted
+    rel_ids = ArticleRelationFilter.new.apply(Article.all, "keep-rel").pluck(:id)
+    top_titles = take_two_records(Article.all).map(&:title)
+    mixed_a = take_two_mixed(Article.all).size
+    mixed_b = take_two_mixed([1, 2, 3]).size
+    render plain: "#{rel_ids.inspect}|#{top_titles.size}|#{mixed_a}|#{mixed_b}"
+  end
+
   private
+
+  def take_two_records(rows)
+    rows.first(2)
+  end
+
+  def take_two_mixed(rows)
+    rows.first(2)
+  end
 
   def article_params
     params.expect(article: [:title, :body, :tag, tag: []])
@@ -170,7 +188,7 @@ fn cruby_wave18b_compiler_and_lowering_parity() {
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
-            "Rails.application.routes.draw do\n  get \"/wave18b\", to: \"wave18b#show\"\n  get \"/wave18b/dyn\", to: \"wave18b#dyn_render\"\n  post \"/wave18b/dual\", to: \"wave18b#dual_params\"\n  post \"/wave18b/typed\", to: \"wave18b#typed_params_slice\"\n  get \"/other_area\", to: \"other_area#show\"\n  get \"/legacy/*rest\", to: redirect { |_params, request| \"/new/#{request.path}\" }\n",
+            "Rails.application.routes.draw do\n  get \"/wave18b\", to: \"wave18b#show\"\n  get \"/wave18b/dyn\", to: \"wave18b#dyn_render\"\n  get \"/wave18b/arel_args\", to: \"wave18b#arel_arg_relation_and_counted\"\n  post \"/wave18b/dual\", to: \"wave18b#dual_params\"\n  post \"/wave18b/typed\", to: \"wave18b#typed_params_slice\"\n  get \"/other_area\", to: \"other_area#show\"\n  get \"/legacy/*rest\", to: redirect { |_params, request| \"/new/#{request.path}\" }\n  get \"/rebound\", to: redirect { |_| \"/#{[1].map { |_| _ }.join}\" }\n",
         )
         .run_ruby(
             r##"
@@ -204,7 +222,14 @@ raise "local type_path rewritten: #{html}" unless html.include?('action="/custom
 raise "layout __form_object failed: #{html}" unless html.include?('data-persisted="true"') && html.include?("<em>inner</em>")
 raise "parameterless form_with shadowed @form: #{html}" unless html.include?('<span class="err-count">0</span>')
 raise "tag.div **attrs splat failed: #{html}" unless html.include?('<div class="splat-btn" data-role="action">splat-div</div>')
+raise "tag.span **empty_attrs splat failed: #{html}" unless html.include?('<span>empty-splat</span>')
 raise "button_tag **attrs splat failed: #{html}" unless html.include?('<button name="button" type="submit" class="splat-btn" data-role="action">Go</button>')
+
+# 5b. Controller Arel lowering preserves Relation arg for refining callees AND Array for counted first(2) callees
+ctrl_arel = Wave18bController.new
+ActionController::Current.controller = ctrl_arel
+ctrl_arel.arel_arg_relation_and_counted
+raise "controller arel arg lowering failed: #{ctrl_arel.response_body}" unless ctrl_arel.response_body.to_s == "[#{a1.id}]|2|2|2"
 
 # 6. Dynamic positional `render template, status:` AND polymorphic overridden `helper_method :area_flag?`
 ctrl2 = Wave18bController.new

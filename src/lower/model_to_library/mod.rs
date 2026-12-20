@@ -269,6 +269,7 @@ pub fn lower_models_with_registry_params_and_views(
         &crate::lower::view_to_library::PartialStems::of(views),
         &Default::default(),
         false,
+        &Default::default(),
     )
 }
 
@@ -469,6 +470,7 @@ pub(crate) fn lower_models_inner(
         &Default::default(),
         &Default::default(),
         false,
+        &Default::default(),
     )
 }
 
@@ -487,6 +489,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
     has_many_relation: bool,
+    relation_arg_slots: &crate::lower::arel::RelationArgCalleeSlots,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
@@ -768,9 +771,10 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                 || (method.receiver == crate::dialect::MethodReceiver::Class
                     && (unfolded.contains(&key) || relation_returns.contains_key(&key)));
             if !unfold {
-                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                     &mut method.body, schema, &classes, &[], ruby_read_values.then_some(&string_enums),
                     &relation_class_methods,
+                    relation_arg_slots,
                     crate::lower::arel::SqliteVisitor { param_binds },
                 );
             }

@@ -2870,7 +2870,7 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
 fn expr_references_any(expr: &crate::expr::Expr, names: &[&str]) -> bool {
     let mut found = false;
     fn walk(e: &crate::expr::Expr, names: &[&str], found: &mut bool) {
-        if *found {
+        if *found || names.is_empty() {
             return;
         }
         match &*e.node {
@@ -2882,6 +2882,40 @@ fn expr_references_any(expr: &crate::expr::Expr, names: &[&str]) -> bool {
                 if args.is_empty() && names.contains(&method.as_str()) =>
             {
                 *found = true;
+                return;
+            }
+            crate::expr::ExprNode::Let { name, value, body, .. } => {
+                walk(value, names, found);
+                let inner: Vec<&str> = names.iter().copied().filter(|n| *n != name.as_str()).collect();
+                walk(body, &inner, found);
+                return;
+            }
+            crate::expr::ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                body,
+                ..
+            } => {
+                for p in extra_params {
+                    if let Some(d) = &p.default {
+                        walk(d, names, found);
+                    }
+                }
+                let inner: Vec<&str> = names
+                    .iter()
+                    .copied()
+                    .filter(|n| {
+                        !params.iter().any(|p| p.as_str() == *n)
+                            && rest_param.as_ref().map(|p| p.as_str()) != Some(*n)
+                            && !extra_params.iter().any(|p| p.name.as_str() == *n)
+                            && block_param.as_ref().map(|p| p.as_str()) != Some(*n)
+                            && !block_locals.iter().any(|p| p.as_str() == *n)
+                    })
+                    .collect();
+                walk(body, &inner, found);
                 return;
             }
             _ => {}

@@ -329,6 +329,7 @@ mod tests {
             &crate::lower::view_to_library::PartialStems::of(&app.views),
             &super::super::hydration_keeps_defaults(app),
             false,
+            &crate::lower::arel::collect_relation_arg_callee_slots(app),
         )
         .0
     }

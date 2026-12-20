@@ -273,6 +273,7 @@ fn materialize_models_with_param_binds(
         )
         .0,
     );
+    let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
     let lcs = crate::lower::model_to_library::lower_models_inner_with_ruby_values(
         &app.models,
         &app.schema,
@@ -288,6 +289,7 @@ fn materialize_models_with_param_binds(
         &crate::lower::view_to_library::PartialStems::of(&app.views),
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
         has_many_relation,
+        &relation_arg_slots,
     ).0;
     (lcs, params_specs)
 }
@@ -733,6 +735,7 @@ fn lower_controllers_for_spinel(
         routed.entry(r.controller).or_default().insert(r.action);
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
+    let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
     crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
         &app.controllers,
         model_extras,
@@ -753,6 +756,7 @@ fn lower_controllers_for_spinel(
             models: &app.models,
             wrap_parameters_by_default: app.wrap_parameters_by_default,
             concern_spliced_actions: Some(&app.concern_spliced_actions),
+            relation_arg_slots: Some(&relation_arg_slots),
             // `require: false` (an empty require list) keeps Bundler from loading it, and its railtie with it.
             jbuilder_loaded: app.gem_lock.as_ref().map(|lock| {
                 lock.has("jbuilder") && !lock.gemfile_requires.get("jbuilder").is_some_and(|features| features.is_empty())

@@ -17287,44 +17287,72 @@ fn walk_lib_files_into(
             .any(|word| lower.contains(word))
             || lower.ends_with(".key")
     }
+    fn canonical_target_allowed(canonical_root: Option<&Path>, target: &Path) -> bool {
+        let Some(inside) = canonical_root.and_then(|r| target.strip_prefix(r).ok()) else {
+            return false;
+        };
+        let parts: Vec<String> = inside
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let excluded = parts.iter().enumerate().any(|(i, part)| {
+            part.starts_with('.')
+                || secret(part)
+                || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
+                || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
+        });
+        !excluded && parts.join("/") != "config/database.yml"
+    }
+    let root_meta = match fs::symlink_metadata(lib_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", lib_root.display())),
+    };
     let canonical_root = fs::canonicalize(app_root).ok();
+    if root_meta.file_type().is_symlink() {
+        let Ok(canonical_lib) = fs::canonicalize(lib_root) else {
+            return Ok(());
+        };
+        if !canonical_target_allowed(canonical_root.as_deref(), &canonical_lib) {
+            return Ok(());
+        }
+        if !fs::metadata(&canonical_lib).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+    } else if !root_meta.file_type().is_dir() {
+        return Ok(());
+    }
     let mut stack = vec![(lib_root.to_path_buf(), "lib/".to_string())];
     while let Some((dir, prefix)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        let read_dir = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            entries.push(entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?);
+        }
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || secret(&name) {
                 continue;
             }
-            let Ok(ty) = entry.file_type() else { continue };
+            let ty = entry
+                .file_type()
+                .map_err(|e| format!("failed to read file type for {}: {e}", entry.path().display()))?;
             let rel = format!("{prefix}{name}");
             let linked_file = ty.is_symlink()
                 && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
-                && fs::canonicalize(entry.path()).is_ok_and(|target| {
-                    let Some(inside) = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok()) else {
-                        return false;
-                    };
-                    let parts: Vec<String> = inside
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect();
-                    let excluded = parts.iter().enumerate().any(|(i, part)| {
-                        part.starts_with('.')
-                            || secret(part)
-                            || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
-                            || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
-                    });
-                    !excluded && parts.join("/") != "config/database.yml"
-                });
+                && fs::canonicalize(entry.path())
+                    .is_ok_and(|target| canonical_target_allowed(canonical_root.as_deref(), &target));
             if ty.is_dir() {
                 if !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push((entry.path(), format!("{rel}/")));
                 }
             } else if ty.is_file() || linked_file {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    out.push((rel, content));
+                match fs::read_to_string(entry.path()) {
+                    Ok(content) => out.push((rel, content)),
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                    Err(e) => return Err(format!("failed to read {}: {e}", entry.path().display())),
                 }
             }
         }
