@@ -277,6 +277,21 @@ module ActionDispatch
       Mime::Type.new("text/html", :html)
     end
 
+    # Rack's `request.media_type`: the Content-Type without parameters, downcased, or nil when absent.
+    def media_type
+      raw = @env["CONTENT_TYPE"]
+      return nil if raw.nil?
+      mt = raw.to_s.split(";", 2)[0].to_s.strip.downcase
+      mt.empty? ? nil : mt
+    end
+
+    # Rails' `request.content_mime_type`: `Mime::Type` for `media_type`, or nil when absent.
+    def content_mime_type
+      mt = media_type
+      return nil if mt.nil?
+      Mime::Type.lookup(mt)
+    end
+
     # The body the transport (or the test harness) hands over is a
     # String; what a controller reads back is the IO over it. A fresh
     # write drops the old cursor, so a body assigned twice — the

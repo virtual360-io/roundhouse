@@ -1200,6 +1200,14 @@ class ActionResponse
     @status >= 200 && @status < 300
   end
 
+  def successful?
+    success?
+  end
+
+  def ok?
+    @status == 200
+  end
+
   def unprocessable?
     @status == 422
   end
@@ -1528,6 +1536,7 @@ class TestBase
     return unless value =~ matcher
     raise(msg || "assert_no_match failed: expected #{value.inspect} not to match #{pattern.inspect}")
   end
+  alias_method :refute_match, :assert_no_match
 
   def assert_in_delta(exp, act, delta = 0.001, msg = nil)
     n = (exp - act).abs
@@ -2729,15 +2738,15 @@ module RequestDispatch
   # `as: :turbo_stream` is turbo-rails' encoder: params unchanged, the
   # Accept header naming a stream then HTML (`dispatch_request`).
   def get(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("GET", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("GET", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def post(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("POST", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("POST", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def patch(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("PATCH", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("PATCH", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   # Rails' integration tests define all five verbs plus `head`; the four
@@ -2745,15 +2754,15 @@ module RequestDispatch
   # `put account_user_url(...)` is the first `put` in the corpus, and it
   # failed as a missing METHOD rather than as an unrouted request.
   def put(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("PUT", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("PUT", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def delete(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("DELETE", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("DELETE", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   def head(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
-    dispatch_request("HEAD", path, params, xhr_headers(headers.merge(env), xhr), as)
+    dispatch_request("HEAD", path, params, xhr_headers(headers, xhr), as, env)
   end
 
   # Rails' `xhr: true` on an integration verb (`Integration::Session#
@@ -2792,11 +2801,11 @@ module RequestDispatch
   # both are Rails' own contract, not a subset: `follow_redirect!` is
   # defined as "the browser follows a 3xx", and a browser follows one
   # with a GET.
-  def follow_redirect!
+  def follow_redirect!(params: {}, headers: {}, env: {}, xhr: false, as: nil)
     unless @__response.redirect?
       raise "follow_redirect! called at a non-redirect response (status=#{@__response.status})"
     end
-    get(@__response.location)
+    get(@__response.location, params: params, headers: headers, env: env, xhr: xhr, as: as)
   end
 
   # The browser. An integration test's requests share cookie state the
@@ -2913,7 +2922,7 @@ module RequestDispatch
     media == "application/json" || media.end_with?("+json")
   end
 
-  def dispatch_request(method, path, params, headers = {}, as = nil)
+  def dispatch_request(method, path, params, headers = {}, as = nil, raw_env = {})
     path = integration_request_path(path)
     # turbo-rails' `as: :turbo_stream` encoder: the params travel as
     # they are, and the request accepts a stream first, then HTML,
@@ -2958,7 +2967,7 @@ module RequestDispatch
     if method == "POST" && params.is_a?(Hash)
       override = (params[:_method] || params["_method"]).to_s.upcase
       method = override if override == "PUT" || override == "PATCH" || override == "DELETE"
-    elsif method == "POST" && params.is_a?(String) && form_body?(headers)
+    elsif method == "POST" && params.is_a?(String) && (form_body?(headers) || form_body?(raw_env))
       # The same override read from a form-encoded String body.
       body_params = stringify_keys({})
       CgiIo.parse_form_into(params.to_s, body_params)
@@ -2968,6 +2977,7 @@ module RequestDispatch
     # What a request constraint asks before its route is chosen (`RouteTable.match_asking`).
     asked_env = { "HTTP_HOST" => host, "REMOTE_ADDR" => "127.0.0.1" }
     headers.each { |k, v| asked_env[env_key(k.to_s)] = v.to_s }
+    raw_env.each { |k, v| asked_env[k.to_s] = v }
     asked_env["HTTPS"] = "on" if https?
     asked = ActionDispatch::Request.for(asked_env, {})
     last_segment = match_path.split("/").last.to_s
@@ -3018,7 +3028,7 @@ module RequestDispatch
                    when :comments then CommentsController.new
                    else ActiveStorage::Routes.instantiate_controller(matched.controller)
                    end
-      run_controller(controller, matched.action, matched.path_params, matched.req_format, method, wire_method, path, query, params, headers, as, matched.defaults)
+      run_controller(controller, matched.action, matched.path_params, matched.req_format, method, wire_method, path, query, params, headers, as, matched.defaults, raw_env)
       [@__response.status, @__response.headers, [@__response.body.to_s]]
     end
     return @__response if @__routed
@@ -3044,7 +3054,7 @@ module RequestDispatch
   # the action run inside a connection lease, and the response kept.
   # `dispatch_request` comes here after the router matched the path;
   # ActionController::TestCase#process with the controller it holds.
-  def run_controller(controller, action, path_params, req_format, method, wire_method, path, query, params, headers, as, defaults = -1)
+  def run_controller(controller, action, path_params, req_format, method, wire_method, path, query, params, headers, as, defaults = -1, raw_env = {})
     # A route's own format is `params[:format]` too when the path carried none, as both dispatchers write it (main.rb).
     path_params["format"] = req_format.to_s if path_params.fetch("format", "").empty? && !req_format.nil?
     # Test fixtures pass Symbol-keyed nested hashes (`{article: {title:
@@ -3081,9 +3091,9 @@ module RequestDispatch
       # Rack parses a form-urlencoded String body into the params, as
       # it does a browser's form post: auction-rails' `submit_form`
       # posts `URI.encode_www_form(pairs)` under that content type.
-      if form_body?(headers)
+      if form_body?(headers) || form_body?(raw_env)
         CgiIo.parse_form_into(request_body, from_caller)
-      elsif (as == :json || json_body?(headers)) && !request_body.strip.empty?
+      elsif (as == :json || json_body?(headers) || json_body?(raw_env)) && !request_body.strip.empty?
         # Rails parses a JSON String body (`params: payload.to_json,
         # headers: { "Content-Type" => "application/json" }`) into params
         # just like `as: :json` with a Hash.
@@ -3179,6 +3189,7 @@ module RequestDispatch
     # URL pinned a format, and `respond_to` / an implicit render
     # negotiate over the header's formats, the path's extension first.
     accept = ""
+    raw_env.each { |k, v| accept = v.to_s if k.to_s == "HTTP_ACCEPT" }
     headers.each { |k, v| accept = v.to_s if env_key(k.to_s) == "HTTP_ACCEPT" }
     controller.request_format = :turbo_stream if path_format.empty? && controller.request_format == :html && accept.include?("text/vnd.turbo-stream.html")
     controller.accepts_any_format = !accept.include?(",") && accept.split(";", 2)[0].to_s.strip == "*/*"
@@ -3214,12 +3225,14 @@ module RequestDispatch
       "HTTP_USER_AGENT" => "Roundhouse Test",
     }
     headers.each { |k, v| env[env_key(k.to_s)] = v.to_s }
+    raw_env.each { |k, v| env[k.to_s] = v }
     env["HTTPS"] = "on" if https?
     env["CONTENT_TYPE"] = "application/json" if as == :json
     env["REQUEST_METHOD"] = method
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
     controller.request = ActionDispatch::Request.for(env, merged)
+    controller.request.path_parameters = path_params
     req_ext = if !path_format.empty?
       path_format
     elsif !req_format.nil?
@@ -3262,6 +3275,8 @@ module RequestDispatch
       params.each do |k, v|
         if v.is_a?(Hash)
           body_params[k.to_s] = stringify_keys(v)
+        elsif v.is_a?(Array)
+          body_params[k.to_s] = stringify_list(v)
         else
           body_params[k.to_s] = v
         end

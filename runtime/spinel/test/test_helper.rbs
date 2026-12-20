@@ -178,6 +178,8 @@ class ActionResponse
 
   def redirect?: () -> bool
   def success?: () -> bool
+  def successful?: () -> bool
+  def ok?: () -> bool
   def unprocessable?: () -> bool
 end
 
@@ -234,6 +236,7 @@ class TestBase
   def assert_not_empty: (untyped obj, ?String? msg) -> void
   def assert_not_includes: (untyped collection, untyped obj, ?String? msg) -> void
   def assert_not_same: (untyped exp, untyped act, ?String? msg) -> void
+  def refute_match: (Regexp pattern, String? value, ?String? msg) -> void
 
   # ---- Declared because an UNDECLARED body is not a free pass -----
   #
@@ -382,7 +385,7 @@ module RequestDispatch
   def patch: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def put: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def head: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
-  def follow_redirect!: () -> ActionResponse
+  def follow_redirect!: (?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def delete: (String path, ?params: Hash[untyped, untyped], ?headers: Hash[untyped, untyped], ?env: Hash[untyped, untyped], ?xhr: bool, ?as: Symbol?) -> ActionResponse
   def xhr_headers: (Hash[untyped, untyped] headers, bool xhr) -> Hash[untyped, untyped]
 
@@ -395,7 +398,8 @@ module RequestDispatch
     String path,
     Hash[untyped, untyped] params,
     ?Hash[untyped, untyped] headers,
-    ?Symbol? as
+    ?Symbol? as,
+    ?Hash[untyped, untyped] raw_env
   ) -> ActionResponse
 
   def run_controller: (
@@ -410,7 +414,8 @@ module RequestDispatch
     untyped params,
     Hash[untyped, untyped] headers,
     Symbol? as,
-    ?Integer defaults
+    ?Integer defaults,
+    ?Hash[untyped, untyped] raw_env
   ) -> ActionResponse
 
   # Recursive Hash-keys-to-strings. Strictly `(Hash) -> Hash`; non-

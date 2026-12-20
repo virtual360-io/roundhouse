@@ -575,6 +575,34 @@ module ActiveStorage
         tmp
       end
     end
+    def update(attrs)
+      return true unless attrs.is_a?(Hash) && !attrs.empty?
+      adapter = ActiveRecord.adapter
+      assignments = []
+      attrs.each do |k, v|
+        col = k.to_s
+        raise ArgumentError, "Unknown ActiveStorage::Blob column: #{col}" unless BLOB_COLUMNS.include?(col) && col != "id"
+        db_val = if col == "metadata" && !v.is_a?(String)
+          v.nil? ? "{}" : JSON.generate(v)
+        else
+          v
+        end
+        assignments << "#{adapter.quote_column_name(col)} = #{adapter.escape_value(db_val)}"
+        case col
+        when "key" then @key = db_val.to_s
+        when "filename" then @filename = db_val.to_s
+        when "content_type" then @content_type = db_val&.to_s
+        when "byte_size" then @byte_size = db_val.to_i
+        when "metadata" then @metadata = db_val.to_s
+        when "checksum" then @checksum = db_val&.to_s
+        end
+      end
+      return true if assignments.empty?
+      sql = "UPDATE active_storage_blobs SET #{assignments.join(", ")} WHERE id = #{adapter.escape_value(@id)}"
+      ActiveRecord::Base.connection.execute(sql)
+      true
+    end
+    alias_method :update!, :update
   end
 
   class BlobMetadata
@@ -725,6 +753,48 @@ end
 module ActionText
   module Attachable
     LOCATOR_NAME = "attachable" unless const_defined?(:LOCATOR_NAME)
+
+    # Rails' `ActionText::Attachable.from_attachable_sgid(sgid, options = {})`:
+    # resolves a signed attachable SGID to its record (including
+    # `ActiveStorage::Blob` and app models via `Attachable.locate`).
+    def self.from_attachable_sgid(sgid, options = {})
+      token = sgid.to_s
+      return nil if token.empty?
+      model_name = ActionText::SignedGlobalId.model_of(token)
+      id = ActionText::SignedGlobalId.id_of(token)
+      return nil if model_name.empty? || id == 0
+      return ActiveStorage::Blob.find_by(id: id) if model_name == "ActiveStorage::Blob"
+      located = ActionText::Attachable.locate(model_name, id)
+      return located unless located.nil?
+      klass = begin
+        Object.const_get(model_name)
+      rescue NameError
+        nil
+      end
+      klass && klass.respond_to?(:find_by) ? klass.find_by(id: id) : nil
+    end
+
+    # Rails' `ActionText::Attachable.from_node(node)`: resolves an
+    # `<action-text-attachment>` DOM node (Nokogiri or `ActionText::Node`) to
+    # its attachable record, falling back to `Attachment#attachable`.
+    def self.from_node(node)
+      sgid = if node.respond_to?(:[])
+        node["sgid"]
+      elsif node.respond_to?(:attributes)
+        attr = node.attributes["sgid"]
+        attr.respond_to?(:value) ? attr.value : attr
+      end
+      if sgid && !sgid.to_s.empty?
+        found = from_attachable_sgid(sgid.to_s)
+        return found unless found.nil?
+      end
+      attrs = if node.respond_to?(:attributes) && node.attributes.is_a?(Hash)
+        node.attributes.transform_values { |v| v.respond_to?(:value) ? v.value : v.to_s }
+      else
+        { "sgid" => sgid.to_s }
+      end
+      ActionText::Attachment.new(attrs).attachable
+    end
   end
 end
 

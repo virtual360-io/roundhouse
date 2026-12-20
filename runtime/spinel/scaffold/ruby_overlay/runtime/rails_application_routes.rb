@@ -86,6 +86,34 @@ module Rails
         UrlHelpers
       end
 
+      RoutePathSpec = Struct.new(:spec)
+      RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)
+
+      # Rails' `Rails.application.routes.routes` enumerable of route objects
+      # exposing `verb`, `path.spec.to_s`, `defaults` (`{ controller:, action: }`),
+      # `name`, and `internal`.
+      def self.routes
+        (drawn_table + ActiveStorage::Routes.table).map do |route|
+          ctrl = CONTROLLER_PATHS[route.controller] ||
+                 (defined?(::RouteTable) && ::RouteTable.const_defined?(:CONTROLLER_PATHS) ? ::RouteTable::CONTROLLER_PATHS[route.controller] : nil) ||
+                 route.controller.to_s
+          defaults = if route.controller == :roundhouse_redirects
+            {}
+          else
+            { controller: ctrl, action: route.action.to_s }
+          end
+          spec_str = route.pattern.to_s
+          spec_str = "#{spec_str}(.:format)" unless spec_str.include?("(.:format)")
+          RouteDescriptor.new(
+            route.verb.to_s,
+            RoutePathSpec.new(spec_str),
+            defaults,
+            nil,
+            route.controller.to_s.start_with?("active_storage_")
+          )
+        end
+      end
+
       # Rails' `recognize_path` for one path. The result has Symbol
       # keys and String values: `:controller`, `:action`, each dynamic
       # segment, and `:format` last. `:controller` is the Rails path of

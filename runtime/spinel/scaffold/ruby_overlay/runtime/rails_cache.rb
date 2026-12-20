@@ -44,6 +44,10 @@ module Rails
     @cache_store ||= MemoryStore.new
   end
 
+  def self.cache=(store)
+    @cache_store = store
+  end
+
   class MemoryStore
     # Match Spinel's fragment store: more shards than typical Puma
     # threads, same hash so a room page's keys spread the same way.
@@ -286,6 +290,183 @@ module Rails
     # test time helpers (`travel`, `travel_to`) expire cached entries.
     def monotonic_now
       Time.now.to_f
+    end
+  end
+end
+
+# CRuby overlay extensions for `ActiveSupport::Cache`:
+# 1. Allow `MemoryStore.copy_within` to safely duplicate arbitrary marshalable
+#    Ruby objects (e.g. `Time`, `Date`, `Data`, `Struct`, records) while still
+#    rejecting cycles, identity hashes, and default-proc hashes.
+# 2. Provide `ActiveSupport::Cache::FileStore` with Rails-compatible file-based
+#    expiry (`Time.now`) and `unless_exist:` behavior.
+require "digest"
+require "fileutils"
+
+module ActiveSupport
+  module Cache
+    if defined?(ActiveSupport::Cache::MemoryStore)
+      class MemoryStore
+        class << self
+          alias_method :_rh_shared_copy_within, :copy_within
+
+          def copy_within(value, ancestors)
+            return value.dup if value.is_a?(String)
+            if value.instance_of?(Array)
+              raise ArgumentError, "MemoryStore cannot safely copy a recursive value" if ancestors.any? { |ancestor| ancestor.equal?(value) }
+              ancestors << value
+              out = value.map { |item| MemoryStore.copy_within(item, ancestors) }
+              ancestors.pop
+              return out
+            end
+            if value.instance_of?(Hash)
+              raise ArgumentError, "MemoryStore cannot safely copy a recursive value" if ancestors.any? { |ancestor| ancestor.equal?(value) }
+              raise ArgumentError, "MemoryStore cannot safely copy an identity Hash" if value.compare_by_identity?
+              raise ArgumentError, "MemoryStore cannot safely copy a Hash with a default proc" if value.default_proc
+              ancestors << value
+              out = Hash.new(MemoryStore.copy_within(value.default, ancestors))
+              value.each do |key, item|
+                out[MemoryStore.copy_within(key, ancestors)] = MemoryStore.copy_within(item, ancestors)
+              end
+              ancestors.pop
+              return out
+            end
+            return value if value.nil? || value.equal?(true) || value.equal?(false)
+            return value if value.instance_of?(Integer) || value.instance_of?(Float) || value.instance_of?(Symbol)
+            return value if value.frozen? && !value.is_a?(Array) && !value.is_a?(Hash)
+            begin
+              Marshal.load(Marshal.dump(value))
+            rescue TypeError
+              value.dup
+            end
+          end
+        end
+      end
+    end
+
+    unless defined?(ActiveSupport::Cache::FileStore)
+      class FileStore
+        attr_reader :cache_path
+
+        def initialize(cache_path, options = nil)
+          @cache_path = cache_path.to_s
+          @options = options.is_a?(Hash) ? options : {}
+          FileUtils.mkdir_p(@cache_path)
+        end
+
+        def read(name, options = nil)
+          path = entry_path(name)
+          return nil unless File.file?(path)
+          raw = File.binread(path)
+          payload = Marshal.load(raw)
+          expires_at = payload[:expires_at]
+          if !expires_at.nil? && Time.now.to_f >= expires_at
+            delete_file(path)
+            return nil
+          end
+          payload[:value]
+        rescue Errno::ENOENT, ArgumentError, TypeError
+          nil
+        end
+
+        def write(name, value, options = nil)
+          opts = options.is_a?(Hash) ? options : {}
+          path = entry_path(name)
+          FileUtils.mkdir_p(File.dirname(path))
+          ttl = opts[:expires_in] || opts["expires_in"]
+          expires_at = ttl ? (Time.now.to_f + ttl.to_f) : nil
+          data = Marshal.dump({ value: value, expires_at: expires_at })
+          if opts[:unless_exist] || opts["unless_exist"]
+            # Mirrors Rails' FileStore `unless_exist:` check: if a cache file is
+            # still present on disk (even expired, until read/deleted), the
+            # exclusive write refuses and returns false.
+            begin
+              File.open(path, File::WRONLY | File::CREAT | File::EXCL | File::BINARY) do |f|
+                f.write(data)
+              end
+              return true
+            rescue Errno::EEXIST
+              return false
+            end
+          end
+          tmp = "#{path}.#{Process.pid}.#{Thread.current.object_id}.tmp"
+          begin
+            File.binwrite(tmp, data)
+            File.rename(tmp, path)
+          ensure
+            File.delete(tmp) if File.exist?(tmp)
+          end
+          true
+        end
+
+        def fetch(name, options = nil, &block)
+          existing = read(name, options)
+          return existing unless existing.nil?
+          return nil unless block_given?
+          val = yield
+          write(name, val, options)
+          val
+        end
+
+        def delete(name, _options = nil)
+          delete_file(entry_path(name))
+        end
+
+        def exist?(name, options = nil)
+          !read(name, options).nil?
+        end
+
+        def clear(_options = nil)
+          return unless Dir.exist?(@cache_path)
+          Dir.glob(File.join(@cache_path, "**", "*")).sort.reverse_each do |entry|
+            if File.file?(entry)
+              File.delete(entry) rescue nil
+            elsif Dir.exist?(entry) && entry != @cache_path
+              Dir.rmdir(entry) rescue nil
+            end
+          end
+          nil
+        end
+
+        def read_str(key)
+          val = read(key)
+          val.is_a?(String) ? val : nil
+        end
+
+        def write_str(key, value, ttl)
+          s = value.to_s
+          write(key, s, ttl.to_i > 0 ? { expires_in: ttl.to_i } : {})
+          s
+        end
+
+        def fetch_str(key, ttl, &block)
+          fetch(key, ttl.to_i > 0 ? { expires_in: ttl.to_i } : {}, &block)
+        end
+
+        def increment(name, amount = 1, options = nil)
+          cur = read(name, options).to_i + amount.to_i
+          write(name, cur, options)
+          cur
+        end
+
+        def increment_str(key, amount, ttl)
+          increment(key, amount, ttl.to_i > 0 ? { expires_in: ttl.to_i } : {})
+        end
+
+        private
+
+        def entry_path(name)
+          digest = Digest::SHA256.hexdigest(name.to_s)
+          File.join(@cache_path, digest[0, 2], digest[2, 2], digest)
+        end
+
+        def delete_file(path)
+          File.delete(path)
+          true
+        rescue Errno::ENOENT
+          false
+        end
+      end
     end
   end
 end

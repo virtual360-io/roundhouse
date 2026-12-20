@@ -66,6 +66,8 @@ module ActionDispatch
     def trusted_forwarded_peer?: () -> bool
     def host_authority?: (String value) -> bool
     def format: () -> Mime::Type
+    def media_type: () -> String?
+    def content_mime_type: () -> Mime::Type?
     def domain: () -> String?
     def subdomains: () -> Array[String]
     def subdomain: () -> String
