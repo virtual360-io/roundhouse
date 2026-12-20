@@ -444,12 +444,6 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
 
     let mut classes: crate::det::HashMap<ClassId, crate::analyze::ClassInfo> =
         crate::det::HashMap::default();
-    // Register synthesized Params classes so dispatch on
-    // `<Resource>Params.from_raw(@params)` and the typed factory
-    // accessors resolves through the body-typer.
-    for params_lc in &params_lcs {
-        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
-    }
     // Framework runtime stubs (ViewHelpers, RouteHelpers, Inflector,
     // String, Broadcasts, FormBuilder, ErrorCollection). Same set
     // the view lowerer registers — controller actions call into the
@@ -489,6 +483,12 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     }
     for (id, info) in extras {
         classes.insert(id, info);
+    }
+    // Register synthesized Params classes AFTER `extras` so the full
+    // synthesized surface (`from_raw`, `to_h`, `to_hash`, `slice`, …) wins
+    // over any minimal `<Resource>Params` stub carried from `model_registry`.
+    for params_lc in &params_lcs {
+        classes.insert(params_lc.name.clone(), self::params::params_class_info(params_lc));
     }
 
     // Jbuilder LCs (`Views::Articles.<action>_json`). The
