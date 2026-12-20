@@ -343,11 +343,13 @@ module ActionView
     # (`text_field_tag`, `number_field_tag`, `search_field_tag`, `date_field_tag`,
     # etc.), matching `hidden_field_tag`'s attribute order and id derivation.
     def self.input_field_tag(type, name, value = nil, opts = {})
-      name_s = name.to_s
       attrs = {}
       attrs[:type] = type
-      attrs[:name] = name_s
-      attrs[:id] = sanitize_to_id(name_s)
+      unless name.nil?
+        name_s = name.to_s
+        attrs[:name] = name_s
+        attrs[:id] = sanitize_to_id(name_s)
+      end
       attrs[:value] = value.to_s unless value.nil?
       opts.to_h.each do |k, v|
         attrs[k] = v
