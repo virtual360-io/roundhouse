@@ -16887,7 +16887,6 @@ fn preloadable_assoc_scope(scope: &Expr, target: &crate::dialect::Model) -> Opti
         "left_outer_joins",
         "includes",
         "preload",
-        "select",
     ];
     fn arg_is_pure(e: &Expr) -> bool {
         match &*e.node {
@@ -17881,6 +17880,15 @@ end
     }
     bt_groups.retain(|(_, _, _, members)| members.len() >= 2);
     for (idx, (target, table, key_list, members)) in bt_groups.iter().enumerate() {
+        let raw_table = app
+            .models
+            .iter()
+            .find(|m| m.name.0.as_str() == target)
+            .map_or_else(
+                || table.replace("\\\"", ""),
+                |m| m.table.0.as_str().to_string(),
+            );
+        let quoted_table = format!("\\\"{}\\\"", raw_table.replace('"', "\"\""));
         let mut collect_arms = String::new();
         let mut seat_arms = String::new();
         for (name, fk) in members {
@@ -17907,7 +17915,9 @@ def self._preload_batch_bt_group_{idx}(records, names)
   ids.uniq!
   by_id = {{}}
   if ids.length > 0
-    {target}._hydrate_all("SELECT " + {target}._columns_sql + " FROM {table} WHERE {table}.id IN (" + Db.{key_list}(ids) + ")").each do |rec|
+    adapter = ActiveRecord.adapter
+    adapter.each_row("SELECT {quoted_table}.* FROM {quoted_table} WHERE {quoted_table}.\"id\" IN (" + Db.{key_list}(ids) + ")") do |row|
+      rec = {target}.instantiate(row)
       by_id[rec.id] = rec
     end
   end

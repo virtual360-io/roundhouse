@@ -260,6 +260,7 @@ class Wave15Test < ActionDispatch::IntegrationTest
       ).call
     end
     assert_equal 1, sqls.size
+    assert sqls.first[:sql].start_with?('SELECT "connectors".* FROM "connectors"'), sqls.first[:sql]
     after = collect_sqls do
       assert_equal "gh", fresh.github_connector.name
       assert_equal "sl", fresh.slack_connector.name
