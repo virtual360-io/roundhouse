@@ -796,7 +796,14 @@ class Hash
             if val.is_a?(Array)
               out[key] = val.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec[0], strict: strict) }
             elsif val.is_a?(Hash) && !val.empty? && val.keys.all? { |rk| rk.to_s.match?(/\A\d+\z/) }
-              out[key] = val.values.select { |el| el.is_a?(Hash) }.map { |el| rh_permit_filters(el, spec[0], strict: strict) }
+              # Rails 8 `params.expect(steps: [[...]])` preserves numeric-keyed
+              # form hashes (`{"0" => {...}, "1" => {...}}`) as a keyed Hash
+              # rather than flattening them into an Array.
+              nested = ActiveSupport::HashWithIndifferentAccess.new
+              val.each do |rk, el|
+                nested[rk.to_s] = rh_permit_filters(el, spec[0], strict: strict) if el.is_a?(Hash)
+              end
+              out[key] = nested
             end
           elsif spec.is_a?(Array)
             if val.is_a?(Hash)
