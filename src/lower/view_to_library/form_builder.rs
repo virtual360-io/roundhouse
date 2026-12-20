@@ -4525,6 +4525,7 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
         FormBuilderMethod::TelephoneField => Some("telephone_field"),
         FormBuilderMethod::ColorField => Some("color_field"),
         FormBuilderMethod::DatetimeLocalField => Some("datetime_local_field"),
+        FormBuilderMethod::DateField => Some("date_field"),
         FormBuilderMethod::RichTextArea
         | FormBuilderMethod::Submit
         | FormBuilderMethod::Button

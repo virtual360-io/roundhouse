@@ -499,6 +499,7 @@ module ActionView
       "telephone_field" => "tel",
       "color_field" => "color",
       "datetime_local_field" => "datetime-local",
+      "date_field" => "date",
       "hidden_field" => "hidden",
       "password_field" => "password",
       "file_field" => "file"
