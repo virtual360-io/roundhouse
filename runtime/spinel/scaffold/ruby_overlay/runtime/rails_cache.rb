@@ -355,28 +355,18 @@ module ActiveSupport
         end
 
         def read(name, options = nil)
-          path = entry_path(name)
-          return nil unless File.file?(path)
-          raw = File.binread(path)
-          payload = Marshal.load(raw)
-          expires_at = payload[:expires_at]
-          if !expires_at.nil? && Time.now.to_f >= expires_at
-            delete_file(path)
-            return nil
-          end
-          payload[:value]
-        rescue Errno::ENOENT, ArgumentError, TypeError
-          nil
+          entry = read_entry(entry_path(name))
+          entry.nil? ? nil : entry[:value]
         end
 
         def write(name, value, options = nil)
           opts = options.is_a?(Hash) ? options : {}
           path = entry_path(name)
-          FileUtils.mkdir_p(File.dirname(path))
           ttl = opts[:expires_in] || opts["expires_in"]
           expires_at = ttl ? (Time.now.to_f + ttl.to_f) : nil
-          data = Marshal.dump({ value: value, expires_at: expires_at })
           if opts[:unless_exist] || opts["unless_exist"]
+            FileUtils.mkdir_p(File.dirname(path))
+            data = Marshal.dump({ value: value, expires_at: expires_at })
             # Mirrors Rails' FileStore `unless_exist:` check: if a cache file is
             # still present on disk (even expired, until read/deleted), the
             # exclusive write refuses and returns false.
@@ -389,14 +379,7 @@ module ActiveSupport
               return false
             end
           end
-          tmp = "#{path}.#{Process.pid}.#{Thread.current.object_id}.tmp"
-          begin
-            File.binwrite(tmp, data)
-            File.rename(tmp, path)
-          ensure
-            File.delete(tmp) if File.exist?(tmp)
-          end
-          true
+          write_entry(path, value, expires_at)
         end
 
         def fetch(name, options = nil, &block)
@@ -444,9 +427,23 @@ module ActiveSupport
         end
 
         def increment(name, amount = 1, options = nil)
-          cur = read(name, options).to_i + amount.to_i
-          write(name, cur, options)
+          path = entry_path(name)
+          entry = read_entry(path)
+          if entry
+            cur = entry[:value].to_i + amount.to_i
+            write_entry(path, cur, entry[:expires_at])
+          else
+            opts = options.is_a?(Hash) ? options : {}
+            ttl = opts[:expires_in] || opts["expires_in"]
+            expires_at = ttl ? (Time.now.to_f + ttl.to_f) : nil
+            cur = amount.to_i
+            write_entry(path, cur, expires_at)
+          end
           cur
+        end
+
+        def decrement(name, amount = 1, options = nil)
+          increment(name, -amount.to_i, options)
         end
 
         def increment_str(key, amount, ttl)
@@ -454,6 +451,33 @@ module ActiveSupport
         end
 
         private
+
+        def read_entry(path)
+          return nil unless File.file?(path)
+          raw = File.binread(path)
+          payload = Marshal.load(raw)
+          expires_at = payload[:expires_at]
+          if !expires_at.nil? && Time.now.to_f >= expires_at
+            delete_file(path)
+            return nil
+          end
+          payload
+        rescue Errno::ENOENT, ArgumentError, TypeError
+          nil
+        end
+
+        def write_entry(path, value, expires_at)
+          FileUtils.mkdir_p(File.dirname(path))
+          data = Marshal.dump({ value: value, expires_at: expires_at })
+          tmp = "#{path}.#{Process.pid}.#{Thread.current.object_id}.tmp"
+          begin
+            File.binwrite(tmp, data)
+            File.rename(tmp, path)
+          ensure
+            File.delete(tmp) if File.exist?(tmp)
+          end
+          true
+        end
 
         def entry_path(name)
           digest = Digest::SHA256.hexdigest(name.to_s)

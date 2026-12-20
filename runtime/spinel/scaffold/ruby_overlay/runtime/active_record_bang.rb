@@ -908,11 +908,26 @@ module ActiveRecord
     # freshly initialized record. Un-defaulted NOT NULL string/timestamp columns
     # initialized to `""` stay unreported while `""` and report `[nil, value]`
     # once assigned a non-empty value.
+    #
+    # Never run `after_initialize` or a custom user `initialize` on the phantom
+    # snapshot record: synthesized constructors with `after_initialize` accept
+    # `(EMPTY_ATTRS, true)` (`defer_initialize_callbacks`) to populate schema and
+    # `attribute` defaults while skipping initialization callbacks.
     def self._new_record_defaults_snapshot
       @_new_record_defaults_snapshot ||= begin
-        obj = allocate
-        obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS)
-        obj.attributes.freeze
+        init_params = instance_method(:initialize).parameters
+        if init_params.length >= 2 && init_params[1][1] == :defer_initialize_callbacks
+          obj = allocate
+          obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS, true)
+          obj.attributes.freeze
+        elsif init_params == [[:opt, :attrs]]
+          obj = allocate
+          obj.define_singleton_method(:after_initialize) { nil }
+          obj.send(:initialize, ActiveRecord::Base::EMPTY_ATTRS)
+          obj.attributes.freeze
+        else
+          ActiveRecord::Base::EMPTY_ATTRS
+        end
       rescue StandardError
         ActiveRecord::Base::EMPTY_ATTRS
       end

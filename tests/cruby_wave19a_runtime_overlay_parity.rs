@@ -93,7 +93,12 @@ fn cruby_wave19a_runtime_and_overlay_parity() {
         .edit(
             "db/schema.rb",
             "t.string \"title\"\n",
-            "t.string \"title\"\n    t.boolean \"featured\", default: false, null: false\n",
+            "t.string \"title\"\n    t.string \"tag\"\n    t.boolean \"featured\", default: false, null: false\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "class Article < ApplicationRecord\n",
+            "class Article < ApplicationRecord\n  after_initialize :seed_tag\n  def self.init_hook_count\n    @init_hook_count ||= 0\n  end\n  def self.bump_init_hook_count!\n    @init_hook_count = init_hook_count + 1\n  end\n  def seed_tag\n    self.class.bump_init_hook_count!\n    self.tag = \"init\" if tag.nil?\n  end\n",
         )
         .write("app/controllers/wave19a_controller.rb", WAVE19A_CONTROLLER)
         .edit(
@@ -113,9 +118,13 @@ raise "sanitize_sql named failed: #{sql1.inspect}" unless sql1 == "email = 'ana@
 sql2 = ActiveRecord::Base.sanitize_sql(["title = ? AND note = 'it''s ? literal'", "café"])
 raise "sanitize_sql positional UTF-8 failed: #{sql2.inspect}" unless sql2 == "title = 'café' AND note = 'it''s ? literal'"
 
-# 2. New-record dirty tracking compares against schema defaults
+# 2. New-record dirty tracking compares against schema defaults without running after_initialize on phantom baseline
+before_count = Article.init_hook_count
 fresh = Article.new
+raise "after_initialize should run once for Article.new: #{Article.init_hook_count - before_count}" unless Article.init_hook_count - before_count == 1
 raise "new record featured_changed? should be false: #{fresh.changes_to_save.inspect}" if fresh.changes_to_save.key?("featured")
+raise "after_initialize did not stay single-run on first dirty read: #{Article.init_hook_count - before_count}" unless Article.init_hook_count - before_count == 1
+raise "after_initialize assignment to nil-default column must appear in changes_to_save: #{fresh.changes_to_save.inspect}" unless fresh.changes_to_save["tag"] == [nil, "init"]
 changed = Article.new(title: "Hello", featured: true)
 raise "assigned featured should be changed from false to true: #{changed.changes_to_save.inspect}" unless changed.changes_to_save["featured"] == [false, true]
 raise "attribute_was(:featured) failed" unless changed.attribute_was(:featured) == false
@@ -202,6 +211,13 @@ begin
   raise "FileStore expired read should return nil" unless Rails.cache.read("k1").nil?
   raise "FileStore write after expired read should succeed" unless Rails.cache.write("k1", "ok", unless_exist: true, expires_in: 60)
   raise "FileStore read failed" unless Rails.cache.read("k1") == "ok"
+  # FileStore#increment and #increment_str preserve an existing live counter's original expiry
+  raise "FileStore increment create failed" unless Rails.cache.increment("rate:1", 1, expires_in: 0.08) == 1
+  sleep 0.04
+  raise "FileStore increment update failed" unless Rails.cache.increment("rate:1", 1, expires_in: 60) == 2
+  raise "FileStore increment_str update failed" unless Rails.cache.increment_str("rate:1", 1, 60) == 3
+  sleep 0.06
+  raise "FileStore increment should preserve original expiry, not extend it: #{Rails.cache.read('rate:1').inspect}" unless Rails.cache.read("rate:1").nil?
   Rails.cache = prev_cache
 ensure
   FileUtils.remove_entry(dir)
