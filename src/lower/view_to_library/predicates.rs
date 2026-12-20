@@ -135,23 +135,27 @@ pub(super) fn rewrite_predicates(
                                 )
                     );
                     if known_string {
-                        let mut call = Expr::new(
-                            cond.span,
-                            ExprNode::Send {
-                                recv: Some(Expr::new(
-                                    cond.span,
-                                    ExprNode::Const {
-                                        path: vec![crate::ident::Symbol::from("ActiveSupport")],
-                                    },
-                                )),
-                                method: method.clone(),
-                                args: vec![rewritten_recv],
-                                block: None,
-                                parenthesized: true,
-                            },
+                        // `(recv || "").strip.empty?` — portable across all
+                        // targets (including strict targets like Rust that do
+                        // not ship `ActiveSupport.present?`), while treating
+                        // whitespace-only captured strings as blank.
+                        let span = rewritten_recv.span;
+                        let guarded = crate::lower::blank::or_empty_string(
+                            span,
+                            rewritten_recv,
+                            crate::ty::Ty::Str,
                         );
-                        call.ty = Some(crate::ty::Ty::Bool);
-                        return call;
+                        let mut stripped = send(Some(guarded), "strip", Vec::new(), None, false);
+                        stripped.ty = Some(crate::ty::Ty::Str);
+                        let mut empty_call = send(Some(stripped), "empty?", Vec::new(), None, false);
+                        empty_call.ty = Some(crate::ty::Ty::Bool);
+                        return if method.as_str() == "present?" {
+                            let mut not_empty = send(None, "!", vec![empty_call], None, false);
+                            not_empty.ty = Some(crate::ty::Ty::Bool);
+                            not_empty
+                        } else {
+                            empty_call
+                        };
                     }
                     // Nil guard in the IR, no `strip`: the receiver is untyped.
                     let span = rewritten_recv.span;

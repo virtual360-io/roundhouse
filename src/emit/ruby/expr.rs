@@ -736,7 +736,11 @@ fn emit_node(n: &ExprNode) -> String {
             let rhs = emit_expr(value);
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
-            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
                 format!("({rhs})")
             } else {
                 rhs
@@ -750,7 +754,15 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) || is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.

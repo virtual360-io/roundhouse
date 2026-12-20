@@ -3200,12 +3200,52 @@ pub(crate) fn render_locals_keys(
         )
     }
 
+    fn collect_partial_referenced_names(e: &Expr, out: &mut crate::det::HashSet<String>) {
+        match &*e.node {
+            ExprNode::Var { name, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                out.insert(method.as_str().to_string());
+            }
+            ExprNode::Send { recv: Some(r), method, args, .. }
+                if matches!(method.as_str(), "[]" | "fetch" | "key?" | "has_key?" | "include?")
+                    && matches!(
+                        &*r.node,
+                        ExprNode::Var { name, .. } if name.as_str() == "local_assigns"
+                    )
+                    || (matches!(method.as_str(), "[]" | "fetch" | "key?" | "has_key?" | "include?")
+                        && matches!(
+                            &*r.node,
+                            ExprNode::Send { recv: None, method: rm, args: ra, block: None, .. }
+                                if rm.as_str() == "local_assigns" && ra.is_empty()
+                        )) =>
+            {
+                if let Some(first) = args.first() {
+                    match &*first.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => {
+                            out.insert(value.as_str().to_string());
+                        }
+                        ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => {
+                            out.insert(value.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| collect_partial_referenced_names(c, out));
+    }
+
     fn record_partial_hash_locals(
         entries: &[(Expr, Expr)],
         allow_layout: bool,
+        only_referenced: bool,
         own_dir: Option<&str>,
         lookup_dirs: &[String],
         existing: &crate::det::HashSet<(String, String)>,
+        partial_reads: &crate::det::HashMap<(String, String), crate::det::HashSet<String>>,
         stems: &PartialStems,
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
@@ -3258,7 +3298,17 @@ pub(crate) fn render_locals_keys(
             };
             if let Some((d, n)) = resolved {
                 let key = stems.key(&camelize_path(&snake_case(&d)), &n);
-                acc.entry(key).or_default().extend(keys);
+                if only_referenced {
+                    if let Some(reads) = partial_reads.get(&key) {
+                        let used: Vec<String> =
+                            keys.into_iter().filter(|k| reads.contains(k)).collect();
+                        if !used.is_empty() {
+                            acc.entry(key).or_default().extend(used);
+                        }
+                    }
+                } else {
+                    acc.entry(key).or_default().extend(keys);
+                }
             }
         }
     }
@@ -3270,6 +3320,7 @@ pub(crate) fn render_locals_keys(
         // in, own first then each ancestor's, and the partials that exist.
         lookup_dirs: &[String],
         existing: &crate::det::HashSet<(String, String)>,
+        partial_reads: &crate::det::HashMap<(String, String), crate::det::HashSet<String>>,
         stems: &PartialStems,
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
@@ -3293,17 +3344,20 @@ pub(crate) fn render_locals_keys(
                         "append" | "prepend" | "replace" | "update" | "before" | "after"
                     )
             });
+            let is_broadcast = is_turbo_broadcast_render(method.as_str());
             let is_receiver_render = recv.is_some()
                 && matches!(method.as_str(), "render" | "render_to_string");
-            if is_turbo_builder || is_turbo_broadcast_render(method.as_str()) || is_receiver_render {
+            if is_turbo_builder || is_broadcast || is_receiver_render {
                 for a in args.iter() {
                     if let ExprNode::Hash { entries, .. } = &*a.node {
                         record_partial_hash_locals(
                             entries,
                             is_receiver_render,
+                            !is_turbo_builder,
                             own_dir,
                             lookup_dirs,
                             existing,
+                            partial_reads,
                             stems,
                             acc,
                         );
@@ -3412,7 +3466,7 @@ pub(crate) fn render_locals_keys(
                 }
             }
         }
-        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, stems, acc));
+        e.node.for_each_child(&mut |c| scan(c, own_dir, lookup_dirs, existing, partial_reads, stems, acc));
     }
 
     let stems = PartialStems::of(views);
@@ -3425,11 +3479,21 @@ pub(crate) fn render_locals_keys(
             })
         })
         .collect();
+    let mut partial_reads: HashMap<(String, String), crate::det::HashSet<String>> = HashMap::default();
+    for v in views {
+        let (dir, base) = split_view_name(v.name.as_str());
+        if !dir.is_empty() && base.starts_with('_') {
+            let key = stems.key(&camelize_path(&snake_case(dir)), base);
+            let mut names = crate::det::HashSet::default();
+            collect_partial_referenced_names(&v.body, &mut names);
+            partial_reads.insert(key, names);
+        }
+    }
     for v in views {
         let (dir, _) = split_view_name(v.name.as_str());
         let own = (!dir.is_empty()).then_some(dir);
         let dirs: Vec<String> = own.map(str::to_string).into_iter().collect();
-        scan(&v.body, own, &dirs, &existing, &stems, &mut acc);
+        scan(&v.body, own, &dirs, &existing, &partial_reads, &stems, &mut acc);
     }
     // A controller's BARE partial name in a turbo_stream builder is looked
     // up in its own view directory, then each ancestor's, as Rails does.
@@ -3451,24 +3515,24 @@ pub(crate) fn render_locals_keys(
                 .filter(|_| hops < 8);
         }
         for a in c.actions() {
-            scan(&a.body, None, &dirs, &existing, &stems, &mut acc);
+            scan(&a.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
         }
         for m in c.class_methods() {
-            scan(&m.body, None, &dirs, &existing, &stems, &mut acc);
+            scan(&m.body, None, &dirs, &existing, &partial_reads, &stems, &mut acc);
         }
     }
     for lc in library_classes {
         for m in &lc.methods {
-            scan(&m.body, None, &[], &existing, &stems, &mut acc);
+            scan(&m.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
         }
     }
     for m in models {
         for method in m.methods() {
-            scan(&method.body, None, &[], &existing, &stems, &mut acc);
+            scan(&method.body, None, &[], &existing, &partial_reads, &stems, &mut acc);
         }
         for item in &m.body {
             if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
-                scan(expr, None, &[], &existing, &stems, &mut acc);
+                scan(expr, None, &[], &existing, &partial_reads, &stems, &mut acc);
             }
         }
     }

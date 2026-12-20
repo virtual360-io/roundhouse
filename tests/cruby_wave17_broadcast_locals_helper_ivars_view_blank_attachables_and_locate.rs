@@ -60,11 +60,12 @@ const WIDGET_MODEL: &str = r##"class Article < ApplicationRecord
     broadcast_replace_later_to [self, :heartbeat],
       target: "signal_#{id}",
       partial: "articles/signal",
-      locals: { container: self }
+      locals: { container: self, unused_broadcast_local: 1 }
   end
 
   def ordered_comment_bodies
-    content.body.attachables.grep(Comment).map { |c| c.body.to_s }
+    comments = content.body.attachables.grep(Comment)
+    comments.map { |c| c.body.to_s }
   end
 end
 "##;
@@ -134,6 +135,7 @@ require_relative "app/controllers/wave17_pages_controller"
 a1 = Article.create!(title: "Alpha", body: "long enough body 1")
 sig_params = Views::Articles.method(:signal).parameters.map(&:last)
 raise "expected :container in Views::Articles.signal params, got: #{sig_params.inspect}" unless sig_params.include?(:container) && sig_params.include?(:row)
+raise "unused broadcast local should not pollute Views::Articles.signal params: #{sig_params.inspect}" if sig_params.include?(:unused_broadcast_local)
 call_with = ->(locals) {
   args = sig_params.map { |p| locals[p] }
   Views::Articles.signal(*args)

@@ -5909,6 +5909,91 @@ fn rewrite_helper_ivars(
             };
             return;
         }
+        // The other compound writes go through the same storage: a `+=` left on the helper's own ivar read nil.
+        ExprNode::OpAssign { target: crate::expr::LValue::Ivar { name }, op, value } if names.contains(name) => {
+            let (name, op, value) = (name.clone(), *op, value.clone());
+            let get = || {
+                Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(current_controller()),
+                        method: Symbol::from("instance_variable_get"),
+                        args: vec![ivar_sym(&name)],
+                        block: None,
+                        parenthesized: true,
+                    },
+                )
+            };
+            let set = |v: Expr| {
+                Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(current_controller()),
+                        method: Symbol::from("instance_variable_set"),
+                        args: vec![ivar_sym(&name), v],
+                        block: None,
+                        parenthesized: true,
+                    },
+                )
+            };
+            if op == crate::expr::OpAssignOp::AndAnd {
+                *e.node = ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::And,
+                    surface: crate::expr::BoolOpSurface::Symbol,
+                    left: get(),
+                    right: set(value),
+                };
+            } else if let Some(bin) = op.binary_op() {
+                let combined = Expr::new(
+                    span,
+                    ExprNode::Send { recv: Some(get()), method: Symbol::from(bin), args: vec![value], block: None, parenthesized: true },
+                );
+                *e.node = *set(combined).node;
+            }
+            return;
+        }
+        ExprNode::MultiAssign { targets, .. }
+            if targets.iter().any(|t| matches!(t, crate::expr::LValue::Ivar { name } if names.contains(name))) =>
+        {
+            let ExprNode::MultiAssign { targets, value } = std::mem::replace(&mut *e.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) else {
+                unreachable!()
+            };
+            let mut sets = Vec::new();
+            let targets = targets
+                .into_iter()
+                .map(|t| match t {
+                    crate::expr::LValue::Ivar { name } if names.contains(&name) => {
+                        let temp = Symbol::from(format!("__rh_helper_{}_{}", name.as_str(), span.start));
+                        sets.push(Expr::new(
+                            span,
+                            ExprNode::Send {
+                                recv: Some(current_controller()),
+                                method: Symbol::from("instance_variable_set"),
+                                args: vec![ivar_sym(&name), Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: temp.clone() })],
+                                block: None,
+                                parenthesized: true,
+                            },
+                        ));
+                        crate::expr::LValue::Var { id: crate::ident::VarId(0), name: temp }
+                    }
+                    other => other,
+                })
+                .collect();
+            // Not the bare multiple assignment first: the Seq then answers the last write, where Ruby answers the right side.
+            let saved = Symbol::from(format!("__rh_masgn_value_{}", span.start));
+            let saved_read = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: saved.clone() });
+            let mut exprs = vec![
+                Expr::new(
+                    span,
+                    ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: saved.clone() }, value },
+                ),
+                Expr::new(span, ExprNode::MultiAssign { targets, value: saved_read() }),
+            ];
+            exprs.extend(sets);
+            exprs.push(Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: saved }));
+            *e.node = ExprNode::Seq { exprs };
+            return;
+        }
         _ => {}
     }
     let name = match &*e.node {
