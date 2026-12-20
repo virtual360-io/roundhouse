@@ -3231,14 +3231,18 @@ module RequestDispatch
     else
       ""
     end
-    negotiated_format = ActionDispatch::MimeNegotiation.format_name(
-      req_ext,
-      env.fetch("HTTP_ACCEPT", "").to_s,
-      env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
-      env.fetch("CONTENT_TYPE", "").to_s
-    )
+    xhr = env.fetch("HTTP_X_REQUESTED_WITH", "").to_s
+    req_ct = env.fetch("CONTENT_TYPE", "").to_s
+    accept_hdr = env.fetch("HTTP_ACCEPT", "").to_s
+    negotiated_format = if req_ext.empty? && accept_hdr.empty? && xhr.empty? && req_ct.empty?
+      "html"
+    else
+      ActionDispatch::MimeNegotiation.format_name(req_ext, accept_hdr, xhr, req_ct)
+    end
     controller.request.format = negotiated_format
-    if path_format.empty? && req_format.nil? && as.nil? && controller.request_format == :html
+    if path_format.empty? && req_format.nil? && as.nil? && negotiated_format != "html" &&
+       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
+       controller.request_format == :html
       controller.request_format = :json if negotiated_format == "json"
       controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
       controller.request_format = :rss if negotiated_format == "rss"

@@ -237,6 +237,14 @@ module ActionDispatch
     end
 
     def format
+      if @format.nil?
+        @format = ActionDispatch::MimeNegotiation.format_name(
+          @params["format"].to_s,
+          @env["HTTP_ACCEPT"].to_s,
+          @env["HTTP_X_REQUESTED_WITH"].to_s,
+          @env["CONTENT_TYPE"].to_s
+        )
+      end
       Mime::Type.lookup_by_extension(@format.to_s) || Mime::Type.new("text/html", :html)
     end
 
