@@ -117,11 +117,7 @@ fn column_default_option(options: &Expr) -> Option<Option<Expr>> {
     if !matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "default") {
         return None;
     }
-    if matches!(&*value.node, ExprNode::Const { .. }) {
-        Some(Some(value.clone()))
-    } else {
-        None
-    }
+    Some(Some(value.clone()))
 }
 
 /// If `name` is assigned a literal (optionally `.freeze`) directly in the model

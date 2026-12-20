@@ -2765,6 +2765,72 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
             },
         ));
     }
+    if spec.preserve_nil_index || spec.wants_except {
+        let mp_fields = multiparameter_fields_field();
+        let mp_unsup = multiparameter_unsupported_field();
+        let fields_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let copy_mp = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(with_ty(Expr::new(span, ExprNode::Ivar { name: mp_fields.clone() }), fields_ty.clone())),
+                method: Symbol::from("reject"),
+                args: Vec::new(),
+                block: Some(Expr::new(
+                    span,
+                    ExprNode::Lambda {
+                        params: vec![Symbol::from("__k")],
+                        rest_param: None,
+                        extra_params: Vec::new(),
+                        block_param: None,
+                        block_locals: Vec::new(),
+                        body: Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::Or,
+                                surface: Default::default(),
+                                left: Expr::new(
+                                    span,
+                                    ExprNode::Send {
+                                        recv: Some(keys_read()),
+                                        method: Symbol::from("include?"),
+                                        args: vec![Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from("__k") })],
+                                        block: None,
+                                        parenthesized: true,
+                                    },
+                                ),
+                                right: Expr::new(
+                                    span,
+                                    ExprNode::Send {
+                                        recv: Some(keys_read()),
+                                        method: Symbol::from("include?"),
+                                        args: vec![Expr::new(
+                                            span,
+                                            ExprNode::Send {
+                                                recv: Some(Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from("__k") })),
+                                                method: Symbol::from("to_sym"),
+                                                args: Vec::new(),
+                                                block: None,
+                                                parenthesized: false,
+                                            },
+                                        )],
+                                        block: None,
+                                        parenthesized: true,
+                                    },
+                                ),
+                            },
+                        ),
+                        block_style: crate::expr::BlockStyle::Brace,
+                    },
+                )),
+                parenthesized: false,
+            },
+        );
+        stmts.push(setter(&mp_fields, copy_mp));
+        stmts.push(setter(
+            &mp_unsup,
+            with_ty(Expr::new(span, ExprNode::Ivar { name: mp_unsup.clone() }), Ty::Bool),
+        ));
+    }
     stmts.push(result_read());
     let body = with_ty(Expr::new(span, ExprNode::Seq { exprs: stmts }), owner_ty.clone());
     MethodDef {
@@ -3275,7 +3341,9 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
                 Pattern::Lit { value: Literal::Sym { value: field.clone() } }
             };
             let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
-            let body = if spec.preserve_nil_index {
+            let always_array = spec.file_array_fields.contains(field)
+                || spec.nested_fields.get(field).is_some_and(|n| n.mode == "scalars");
+            let body = if spec.preserve_nil_index && !always_array {
                 expr(
                     ExprNode::If {
                         cond: expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool)),
@@ -4265,7 +4333,7 @@ fn build_from_raw_call(class_id: &ClassId, span: Span, arg: Expr) -> Expr {
 pub fn rewrite_typed_bracket_to_field(expr: &Expr, specs: &ParamsSpecs) -> Expr {
     let permitted_fields = permitted_field_tys(specs);
     crate::lower::controller_to_library::util::map_expr(expr, &|e| {
-        try_rewrite_typed_bracket(e, &permitted_fields)
+        try_rewrite_typed_bracket(e, &permitted_fields, false, false)
     })
 }
 
@@ -4391,15 +4459,73 @@ fn value_map_scalar_read(
 pub(crate) fn rewrite_typed_bracket_to_field_in_place(
     expr: &mut Expr,
     permitted_fields: &crate::det::HashMap<ClassId, crate::det::HashMap<String, crate::ty::Ty>>,
+    preserve_nil_scalars: bool,
 ) -> bool {
-    crate::lower::controller_to_library::util::map_expr_mut(expr, &|e| {
-        try_rewrite_typed_bracket(e, permitted_fields)
-    })
+    rewrite_typed_bracket_walk(expr, permitted_fields, preserve_nil_scalars, false)
+}
+
+fn rewrite_typed_bracket_walk(
+    e: &mut Expr,
+    permitted_fields: &crate::det::HashMap<ClassId, crate::det::HashMap<String, crate::ty::Ty>>,
+    preserve_nil_scalars: bool,
+    is_string_method_recv: bool,
+) -> bool {
+    let mut changed = false;
+    if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node {
+        let string_op = matches!(
+            method.as_str(),
+            "humanize"
+                | "titleize"
+                | "underscore"
+                | "camelize"
+                | "classify"
+                | "dasherize"
+                | "demodulize"
+                | "foreign_key"
+                | "parameterize"
+                | "pluralize"
+                | "singularize"
+                | "squish"
+                | "tableize"
+                | "upcase_first"
+                | "downcase_first"
+                | "truncate"
+                | "truncate_words"
+                | "truncate_bytes"
+                | "remove"
+                | "indent"
+                | "upcase"
+                | "downcase"
+                | "strip"
+                | "chomp"
+                | "gsub"
+                | "sub"
+                | "split"
+        );
+        changed |= rewrite_typed_bracket_walk(recv, permitted_fields, preserve_nil_scalars, string_op);
+        for arg in args {
+            changed |= rewrite_typed_bracket_walk(arg, permitted_fields, preserve_nil_scalars, false);
+        }
+        if let Some(b) = block {
+            changed |= rewrite_typed_bracket_walk(b, permitted_fields, preserve_nil_scalars, false);
+        }
+    } else {
+        e.node.for_each_child_mut(&mut |c| {
+            changed |= rewrite_typed_bracket_walk(c, permitted_fields, preserve_nil_scalars, false);
+        });
+    }
+    if let Some(rewritten) = try_rewrite_typed_bracket(e, permitted_fields, preserve_nil_scalars, is_string_method_recv) {
+        *e = rewritten;
+        changed = true;
+    }
+    changed
 }
 
 fn try_rewrite_typed_bracket(
     e: &Expr,
     permitted_fields: &crate::det::HashMap<ClassId, crate::det::HashMap<String, crate::ty::Ty>>,
+    preserve_nil_scalars: bool,
+    is_string_method_recv: bool,
 ) -> Option<Expr> {
     use crate::ty::Ty;
     let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else {
@@ -4419,6 +4545,9 @@ fn try_rewrite_typed_bracket(
         _ => return None,
     };
     let slot_ty = fields.get(&key)?;
+    if preserve_nil_scalars && matches!(slot_ty, Ty::Str) && !is_string_method_recv {
+        return None;
+    }
     Some(Expr {
         span: e.span,
         node: Box::new(ExprNode::Send {

@@ -2512,33 +2512,20 @@ pub(super) fn emit_form_builder_block_inline(
                             kwargs: false,
                         },
                     );
-                    let opts_expr = if let Some(dyn_opts) = positional.get(1).copied() {
-                        if opts.is_empty() {
-                            rw(dyn_opts)
-                        } else {
-                            Expr::new(
-                                Span::synthetic(),
-                                ExprNode::Send {
-                                    recv: Some(rw(dyn_opts)),
-                                    method: Symbol::from("merge"),
-                                    args: vec![literal_opts],
-                                    block: None,
-                                    parenthesized: true,
-                                },
-                            )
+                    let mut open_args = vec![
+                        lit_str(binding.model_name.clone()),
+                        lit_str(binding.id_prefix.clone()),
+                        rw(field),
+                    ];
+                    if let Some(dyn_opts) = positional.get(2).copied().or_else(|| positional.get(1).copied()) {
+                        open_args.push(rw(dyn_opts));
+                        if !opts.is_empty() {
+                            open_args.push(literal_opts);
                         }
                     } else {
-                        literal_opts
-                    };
-                    let open = view_helpers_call(
-                        "form_builder_label_open",
-                        vec![
-                            lit_str(binding.model_name.clone()),
-                            lit_str(binding.id_prefix.clone()),
-                            rw(field),
-                            opts_expr,
-                        ],
-                    );
+                        open_args.push(literal_opts);
+                    }
+                    let open = view_helpers_call("form_builder_label_open", open_args);
                     let mut out = vec![accumulator_append_call(open, ctx)];
                     let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
                     out.extend(walk_body(body, &inner));

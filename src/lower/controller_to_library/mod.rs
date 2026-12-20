@@ -624,15 +624,9 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             // Bracket, broadcast, and arel all need the first typing
             // pass and do not consume each other's newly-stamped types,
             // so they share one follow-up type when any of them fires.
-            // On CRuby/JRuby (`preserve_nil_params_index`), keep `p[:field]`
-            // so absent keys evaluate to `nil` via `[]` instead of `""` via `.field`.
-            let bracket_rewritten = if preserve_nil_params_index {
-                false
-            } else {
-                self::params::rewrite_typed_bracket_to_field_in_place(
-                    &mut method.body, &permitted_fields,
-                )
-            };
+            let bracket_rewritten = self::params::rewrite_typed_bracket_to_field_in_place(
+                &mut method.body, &permitted_fields, preserve_nil_params_index,
+            );
             let mut rewritten = bracket_rewritten;
             rewritten |= self::broadcasts::rewrite_broadcast_to_in_place(
                 &mut method.body,

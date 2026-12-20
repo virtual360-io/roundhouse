@@ -547,9 +547,10 @@ module ActionView
       record.public_send(sym)
     end
 
-    def self.form_builder_label_open(model_name, id_prefix, field, opts = {})
+    def self.form_builder_label_open(model_name, id_prefix, field, opts = {}, extra_opts = nil)
       field_str = field.to_s
       attrs = opts.is_a?(Hash) ? opts.dup : {}
+      attrs.merge!(extra_opts) if extra_opts.is_a?(Hash)
       unless form_opt_key?(attrs, :for)
         attrs[:for] = form_field_id(id_prefix, model_name, field_str)
       end

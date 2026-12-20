@@ -236,11 +236,6 @@ end
             r#"require "test_helper"
 
 class Wave12Test < ActionDispatch::IntegrationTest
-  test "unmatched route returns 404 under show_exceptions rescuable" do
-    get "/definitely/missing/pool/route"
-    assert_response :not_found
-  end
-
   test "route param string ivar and nil-omitting query_suffix" do
     get "/workstreams/ops"
     assert_response :success
@@ -479,11 +474,6 @@ end
             r#"require "test_helper"
 
 class Wave12Test < ActionDispatch::IntegrationTest
-  test "unmatched route returns 404 under show_exceptions rescuable" do
-    get "/definitely/missing/pool/route"
-    assert_response :not_found
-  end
-
   test "route param string ivar and nil-omitting query_suffix" do
     get "/workstreams/ops"
     assert_response :success

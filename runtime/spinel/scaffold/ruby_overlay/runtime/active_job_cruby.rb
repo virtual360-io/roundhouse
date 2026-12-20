@@ -153,7 +153,6 @@ module ActiveJob
   # regardless of which runner executes the proc (including test harnesses that
   # replace `ActiveJob.perform_held`).
   class << self
-    alias_method :drain_without_deserialization_flag, :drain
     alias_method :perform_held_without_deserialization_flag, :perform_held
     alias_method :hold_at_without_deserialization_flag, :hold_at
     alias_method :enqueue_on_without_deserialization_flag, :enqueue_on
@@ -175,10 +174,6 @@ module ActiveJob
   def self.enqueue_on(queue, work)
     wrapped = -> { with_enqueued_job_context { work.call } }
     enqueue_on_without_deserialization_flag(queue, wrapped)
-  end
-
-  def self.drain
-    with_enqueued_job_context { drain_without_deserialization_flag }
   end
 
   def self.perform_held(only)
@@ -245,23 +240,14 @@ module ActiveJob
     end
   end
 
-  class Base
-    attr_accessor :arguments, :executions, :exception_executions
-
-    def self.inherited(subclass)
-      super
-      unless subclass.ancestors.take_while { |a| a != subclass }.include?(ActiveJob::ErrorHandling)
-        subclass.prepend(ActiveJob::ErrorHandling)
-      end
-    end
-
-    def self.discard_on(*exceptions, report: false, &block)
+  module ClassErrorHandling
+    def discard_on(*exceptions, report: false, &block)
       @rh_job_handlers ||= []
       @rh_job_handlers << { kind: :discard, exceptions: exceptions, report: report, block: block }
       nil
     end
 
-    def self.retry_on(*exceptions, wait: 3, attempts: 5, queue: nil, priority: nil, jitter: nil, report: false, &block)
+    def retry_on(*exceptions, wait: 3, attempts: 5, queue: nil, priority: nil, jitter: nil, report: false, &block)
       @rh_job_handlers ||= []
       key = "[#{exceptions.map(&:to_s).join(',')}]"
       @rh_job_handlers << {
@@ -279,10 +265,10 @@ module ActiveJob
       nil
     end
 
-    def self.rh_all_handlers
+    def rh_all_handlers
       list = []
       klass = self
-      while klass && klass <= ActiveJob::Base
+      while klass && klass.respond_to?(:rh_all_handlers)
         own = klass.instance_variable_get(:@rh_job_handlers)
         list.concat(own.reverse) if own
         klass = klass.superclass
@@ -290,7 +276,7 @@ module ActiveJob
       list
     end
 
-    def self.rh_exception_matches?(spec, error)
+    def rh_exception_matches?(spec, error)
       case spec
       when Module
         error.is_a?(spec)
@@ -301,7 +287,7 @@ module ActiveJob
       end
     end
 
-    def self.rh_invoke_handler_block(block, job, error)
+    def rh_invoke_handler_block(block, job, error)
       return nil if block.nil?
       if block.arity == 0
         block.call
@@ -312,7 +298,7 @@ module ActiveJob
       end
     end
 
-    def self.rh_retry_delay(wait, executions)
+    def rh_retry_delay(wait, executions)
       case wait
       when :polynomially_longer
         (executions**4).to_f + 2.0
@@ -325,11 +311,11 @@ module ActiveJob
       end
     end
 
-    def self.rh_payload_method_name
+    def rh_payload_method_name
       :"payload_#{name.to_s.gsub('::', '__').gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase}"
     end
 
-    def self.rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs)
+    def rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs)
       return false unless defined?(SolidQueue::Job) && defined?(JobRegistry) && ActiveJob.respond_to?(:enqueue_payload_on)
       return false unless kwargs.empty?
       meth = rh_payload_method_name
@@ -344,7 +330,7 @@ module ActiveJob
       true
     end
 
-    def self.rh_handle_job_error(job, error, args, kwargs)
+    def rh_handle_job_error(job, error, args, kwargs)
       handler = rh_all_handlers.find do |h|
         h[:exceptions].any? { |spec| rh_exception_matches?(spec, error) }
       end
@@ -398,5 +384,25 @@ module ActiveJob
         raise error
       end
     end
+  end
+
+  class Base
+    attr_accessor :arguments, :executions, :exception_executions
+    singleton_class.prepend(ActiveJob::ClassErrorHandling)
+
+    def self.inherited(subclass)
+      super
+      unless subclass.ancestors.take_while { |a| a != subclass }.include?(ActiveJob::ErrorHandling)
+        subclass.prepend(ActiveJob::ErrorHandling)
+      end
+    end
+  end
+end
+
+if defined?(ActiveStorage::PurgeJob)
+  ActiveStorage::PurgeJob.class_eval do
+    attr_accessor :arguments, :executions, :exception_executions
+    singleton_class.prepend(ActiveJob::ClassErrorHandling)
+    prepend ActiveJob::ErrorHandling unless ancestors.take_while { |a| a != self }.include?(ActiveJob::ErrorHandling)
   end
 end
