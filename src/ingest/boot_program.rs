@@ -75,6 +75,10 @@ pub(super) fn build<V: Vfs + ?Sized>(
     let class_body_reads = class_body_constant_reads(vfs, dir, path_gems);
     // Top-level constants an earlier boot statement assigned: this program's own, free to fill.
     let mut defined: crate::det::HashSet<String> = crate::det::HashSet::default();
+    // Rails runs `config.to_prepare` callbacks after initializers complete, so
+    // lifted `to_prepare` statements are appended after all ordinary initializer
+    // statements across files while preserving callback registration order.
+    let mut deferred_to_prepare: Vec<Expr> = Vec::new();
     // Rails runs each engine's `load_config_initializers` before the
     // application's, so an engine's statements come first.
     let (host, engines): (Vec<_>, Vec<_>) = initializer_ledger::ledger(vfs, dir, path_gems, &no_engines)
@@ -114,13 +118,21 @@ pub(super) fn build<V: Vfs + ?Sized>(
             // Not past the class-body read check below: a constant the block assigns would run after app/ reads it.
             if !engine
                 && !written_constants(&node).iter().any(|name| class_body_reads.contains(name))
-                && let Some((starts, exprs)) = yielded_self_setup(&node, app, &file_name, &wanted)
-                    .or_else(|| rails_encryption_configure(&node, &file_name, &wanted))
-                    .or_else(|| config_to_prepare(&node, &file_name, &wanted, app_namespaces, &defined))
             {
-                app.boot_program.extend(exprs);
-                taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
-                continue;
+                if let Some((starts, exprs)) = yielded_self_setup(&node, app, &file_name, &wanted)
+                    .or_else(|| rails_encryption_configure(&node, &file_name, &wanted))
+                {
+                    app.boot_program.extend(exprs);
+                    taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
+                    continue;
+                }
+                if let Some((starts, exprs)) =
+                    config_to_prepare(&node, &file_name, &wanted, app_namespaces, &defined)
+                {
+                    deferred_to_prepare.extend(exprs);
+                    taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
+                    continue;
+                }
             }
             if !wanted.iter().any(|(_, s)| *s == start) || is_hook(&node) {
                 continue;
@@ -198,6 +210,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
             taken.insert((path.clone(), start));
         }
     }
+    app.boot_program.extend(deferred_to_prepare);
     if !module.methods.is_empty() {
         app.library_classes.push(module);
     }
@@ -451,6 +464,9 @@ fn config_to_prepare(
     let body = block.body()?.as_statements_node()?;
     let mut starts = Vec::new();
     let mut exprs = Vec::new();
+    // Lift a `to_prepare` block only when every statement inside it is
+    // eligible; skipping an earlier statement (for example a local-variable
+    // assignment) while lifting a later one would leave dangling reads.
     for stmt in body.body().iter() {
         let start = stmt.location().start_offset() as u32;
         if !wanted.iter().any(|(_, s)| *s == start)
@@ -458,7 +474,7 @@ fn config_to_prepare(
             || is_hook(&stmt)
             || reshapes_the_program(&stmt, defined)
         {
-            continue;
+            return None;
         }
         let roots = constant_roots(&stmt);
         let has_app_const = roots.iter().any(|r| app_namespaces.contains(r));
@@ -469,14 +485,14 @@ fn config_to_prepare(
                     || matches!(r.as_str(), "Rails" | "ENV" | "Time" | "Date" | "DateTime")
             });
         if !has_app_const || !all_known {
-            continue;
+            return None;
         }
         let (read, _) = super::prism::scope(|| {
             super::survey::without_recording(|| super::expr::ingest_expr(&stmt, file))
         });
-        let Ok(expr) = read else { continue };
+        let Ok(expr) = read else { return None };
         if leaves_or_needs_application_self(&expr, true) {
-            continue;
+            return None;
         }
         starts.push(start);
         exprs.push(expr);
