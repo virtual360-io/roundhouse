@@ -13142,10 +13142,11 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // Verbatim `lib/` source tree: `SOURCE_FILE_PATH` rewrites `__dir__` inside
     // transpiled `lib/*.rb` files back to `<out>/lib/...` so code that reads
     // sibling source or template files from disk (e.g. `File.read(File.expand_path("sub/file.rb", __dir__))`)
-    // finds the original files at the emitted root.
+    // finds the original files at the emitted root. Apply the same sensitive-file
+    // and symlink-containment rules as `walk_data_files_into`.
     let raw_lib = fixture.join("lib");
     if raw_lib.exists() {
-        walk_dir_into(&raw_lib, "lib/", &mut files)?;
+        walk_lib_files_into(fixture, &raw_lib, &mut files)?;
     }
     // importmap-rails' OTHER source root, and one the blog fixture does
     // not have — which is why it went missing until an app that uses it
@@ -17274,6 +17275,63 @@ fn walk_dir_into_skipping(
 /// `DatabaseYml`), and anything named for credentials, secrets, passwords
 /// or keys. Encrypted material (`*.ejson`, `credentials.yml.enc`,
 /// `master.key`) has no data extension and is never copied.
+fn walk_lib_files_into(
+    app_root: &Path,
+    lib_root: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    fn secret(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        ["credential", "secret", "password", "master.key"]
+            .iter()
+            .any(|word| lower.contains(word))
+            || lower.ends_with(".key")
+    }
+    let canonical_root = fs::canonicalize(app_root).ok();
+    let mut stack = vec![(lib_root.to_path_buf(), "lib/".to_string())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || secret(&name) {
+                continue;
+            }
+            let Ok(ty) = entry.file_type() else { continue };
+            let rel = format!("{prefix}{name}");
+            let linked_file = ty.is_symlink()
+                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
+                && fs::canonicalize(entry.path()).is_ok_and(|target| {
+                    let Some(inside) = canonical_root.as_ref().and_then(|r| target.strip_prefix(r).ok()) else {
+                        return false;
+                    };
+                    let parts: Vec<String> = inside
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    let excluded = parts.iter().enumerate().any(|(i, part)| {
+                        part.starts_with('.')
+                            || secret(part)
+                            || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
+                            || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
+                    });
+                    !excluded && parts.join("/") != "config/database.yml"
+                });
+            if ty.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push((entry.path(), format!("{rel}/")));
+                }
+            } else if ty.is_file() || linked_file {
+                if let Ok(content) = fs::read_to_string(entry.path()) {
+                    out.push((rel, content));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
     fn data_file(rel: &str, name: &str) -> bool {
         let stripped = name.strip_suffix(".erb").unwrap_or(name);

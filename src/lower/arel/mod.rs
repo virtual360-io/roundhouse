@@ -788,12 +788,15 @@ fn rewrite_arel_inner(
             return changed;
         }
     }
-    // Method-call argument slots: passing a liftable multi-row relation
-    // (e.g. `filter.apply(Connector.all, ...)` or `card.last_person_decision(Board.all)`)
-    // into a helper or model method must keep the argument as a Relation rather
+    // Method-call argument slots (Ruby-family targets with runtime Relation):
+    // passing a liftable multi-row relation (e.g. `filter.apply(Connector.all, ...)`)
+    // into a helper or model method keeps the argument as a Relation rather
     // than eagerly hydrating it into a bare `Array`, so callees can chain
-    // `.where(...)` / `.select(:id)` on it.
-    if let ExprNode::Send { recv, args, block, .. } = &mut *expr.node {
+    // `.where(...)` / `.select(:id)` on it. Strict targets (`ruby_read_values.is_none()`)
+    // have `RuntimeRelation::Absent` and keep compile-time folding.
+    if ruby_read_values.is_some()
+        && let ExprNode::Send { recv, args, block, .. } = &mut *expr.node
+    {
         let mut changed = normalized;
         if let Some(r) = recv {
             changed |= rewrite_arel_inner(r, schema, registry, assocs, refined, ruby_read_values, scopes, visitor);

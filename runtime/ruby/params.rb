@@ -391,24 +391,28 @@ module Params
   end
 
   # When a key is permitted as BOTH scalar and array (`permit(:k, k: [])`),
-  # accept either a scalar value or an array of scalars.
+  # accept either a scalar value or an array of scalars, preserving original
+  # value types (booleans, numbers, strings, and scalar array elements).
   def self.scalar_or_list(sub, key)
     return nil unless sub.key?(key)
     value = sub.fetch(key, nil)
     if value.is_a?(Array)
-      return nil unless Params.scalars_only(value)
-      Params.scalar_list(sub, key)
+      Params.scalars_only(value) ? value : nil
     elsif value.is_a?(Hash) || value.nil?
       nil
     else
-      value.to_s
+      value
     end
   end
 
   def self.scalar_or_list_provided(sub, key)
     return false unless sub.key?(key)
     value = sub.fetch(key, nil)
-    value.is_a?(Array) ? Params.scalars_only(value) : !value.is_a?(Hash)
+    if value.is_a?(Array)
+      Params.scalars_only(value)
+    else
+      !value.is_a?(Hash) && !value.nil?
+    end
   end
 
   def self.nested_provided(sub, key, allowed, mode)

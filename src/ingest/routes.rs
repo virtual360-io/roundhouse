@@ -2853,6 +2853,10 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
     }
     let body = block.body()?;
     let source = super::expr::ingest_expr(&body, "<redirect>").ok()?;
+    let unused_underscored: Vec<&str> = names.iter().filter(|n| n.starts_with('_')).map(String::as_str).collect();
+    if !unused_underscored.is_empty() && expr_references_any(&source, &unused_underscored) {
+        return None;
+    }
     if !redirect_expression_is_string(&source) {
         return None;
     }
@@ -2861,6 +2865,31 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
     // parameter named `req` is the same object.
     rendered = rendered.replace("req.", "request.");
     Some((format!("\u{0}{rendered}"), status))
+}
+
+fn expr_references_any(expr: &crate::expr::Expr, names: &[&str]) -> bool {
+    let mut found = false;
+    fn walk(e: &crate::expr::Expr, names: &[&str], found: &mut bool) {
+        if *found {
+            return;
+        }
+        match &*e.node {
+            crate::expr::ExprNode::Var { name, .. } if names.contains(&name.as_str()) => {
+                *found = true;
+                return;
+            }
+            crate::expr::ExprNode::Send { recv: None, method, args, block: None, .. }
+                if args.is_empty() && names.contains(&method.as_str()) =>
+            {
+                *found = true;
+                return;
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, names, found));
+    }
+    walk(expr, names, &mut found);
+    found
 }
 
 /// `status:` on `redirect`. An integer is the code. A symbol is read

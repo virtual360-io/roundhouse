@@ -290,19 +290,27 @@ fn emit_form_inline(
     }
     let form_param = params.first().cloned().unwrap_or_else(|| {
         // Parameterless `form_with ... do ... end` must not shadow an existing
-        // template local or `@ivar` parameter (e.g. `@form` -> `form`).
-        let collides = |cand: &str| {
+        // template local or `@ivar` parameter (e.g. `@form` -> `form`). Use a
+        // non-underscore-prefixed name so targets like Elixir (--warnings-as-errors)
+        // never warn on reads of generated `<name>_method`/`<name>_action` locals.
+        let taken = |cand: &str| {
             ctx.locals.iter().any(|l| l == cand)
                 || ctx.ivar_params.iter().any(|l| l == cand)
                 || ctx.assigned_locals.iter().any(|l| l == cand)
         };
+        let collides = |cand: &str| {
+            taken(cand)
+                || taken(&format!("{cand}_method"))
+                || taken(&format!("{cand}_action"))
+                || taken(&format!("{cand}_record"))
+        };
         if !collides("form") {
             Symbol::from("form")
         } else {
-            let mut name = "__rh_form".to_string();
+            let mut name = "rh_form".to_string();
             let mut n = 1usize;
             while collides(&name) {
-                name = format!("__rh_form_{n}");
+                name = format!("rh_form_{n}");
                 n += 1;
             }
             Symbol::from(name)

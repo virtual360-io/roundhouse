@@ -37,6 +37,10 @@ const RELATION_FILTER_CLASS: &str = r##"class ArticleRelationFilter
   def apply(relation, term)
     relation.where(title: term)
   end
+
+  def self.run_with_all(term)
+    new.apply(Article.all, term).pluck(:id)
+  end
 end
 "##;
 
@@ -47,6 +51,10 @@ const NON_AR_SHOWN_LIST: &str = r##"class ShownList
 
   def shown
     @items
+  end
+
+  def self.first_two(items)
+    new(items).shown.first(2)
   end
 end
 "##;
@@ -170,15 +178,14 @@ fn cruby_wave18b_compiler_and_lowering_parity() {
 src = RawLibLoader.source_text
 raise "raw lib missing: #{src.inspect}" unless src.include?("wave18b_raw_lib_ok")
 
-# 2. Model.all in method call argument stays Relation (does not hydrate to Array)
+# 2. Model.all in compiled method call argument stays Relation (does not hydrate to Array)
 a1 = Article.create!(title: "keep-rel", body: "body one longer")
 Article.create!(title: "other", body: "body two longer")
-found = ArticleRelationFilter.new.apply(Article.all, "keep-rel").pluck(:id)
+found = ArticleRelationFilter.run_with_all("keep-rel")
 raise "Model.all arg lost Relation: #{found.inspect}" unless found == [a1.id]
 
-# 3. Non-AR class method `shown` followed by `.first(2)` does not emit `.first_n(2)`
-list = ShownList.new([10, 20, 30])
-raise "ShownList#shown.first(2) failed" unless list.shown.first(2) == [10, 20]
+# 3. Compiled non-AR class method `shown` followed by `.first(2)` does not emit `.first_n(2)`
+raise "ShownList#shown.first(2) failed" unless ShownList.first_two([10, 20, 30]) == [10, 20]
 
 # 4. RouteHelpers.query_suffix lifts :anchor into #fragment
 q = ActionView::ViewHelpers.route_query_suffix({ page: 2, anchor: "list-more" })
@@ -197,7 +204,7 @@ raise "local type_path rewritten: #{html}" unless html.include?('action="/custom
 raise "layout __form_object failed: #{html}" unless html.include?('data-persisted="true"') && html.include?("<em>inner</em>")
 raise "parameterless form_with shadowed @form: #{html}" unless html.include?('<span class="err-count">0</span>')
 raise "tag.div **attrs splat failed: #{html}" unless html.include?('<div class="splat-btn" data-role="action">splat-div</div>')
-raise "button_tag **attrs splat failed: #{html}" unless html.include?('class="splat-btn" data-role="action"')
+raise "button_tag **attrs splat failed: #{html}" unless html.include?('<button name="button" type="submit" class="splat-btn" data-role="action">Go</button>')
 
 # 6. Dynamic positional `render template, status:` AND polymorphic overridden `helper_method :area_flag?`
 ctrl2 = Wave18bController.new
@@ -221,6 +228,11 @@ ctrl5 = Wave18bController.new
 ctrl5.params = { "tag" => ["a", "b"], "title" => "World" }
 ctrl5.dual_params
 raise "dual array failed: #{ctrl5.response_body}" unless ctrl5.response_body.to_s == '["a", "b"]|"World"'
+
+# Preserve scalar false and treat nil as not provided
+raise "scalar_or_list false failed" unless Params.scalar_or_list({ "tag" => false }, "tag") == false
+raise "scalar_or_list_provided false failed" unless Params.scalar_or_list_provided({ "tag" => false }, "tag") == true
+raise "scalar_or_list_provided nil failed" unless Params.scalar_or_list_provided({ "tag" => nil }, "tag") == false
 
 # 8. Synthesized *Params #slice, #to_hash (Hash#merge), assign_attributes(sliced), and dual scalar+array
 ctrl6 = Wave18bController.new
