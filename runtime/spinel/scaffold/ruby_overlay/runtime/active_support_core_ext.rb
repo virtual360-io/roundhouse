@@ -287,6 +287,17 @@ class String
     end
   end
 
+  # AS `String#first(limit = 1)` / `String#last(limit = 1)` (core_ext/string/access.rb)
+  # so Ruby-family targets can leave `.first` / `.last` as native dispatch without
+  # mis-rewriting dynamic/JSON Array values whose inferred type fell back to String.
+  def first(limit = 1)
+    ActiveSupport.string_first(self, limit)
+  end
+
+  def last(limit = 1)
+    ActiveSupport.string_last(self, limit)
+  end
+
   # AS `upcase_first` / `downcase_first` for receivers inference could not
   # prove a String; typed String calls lower directly to `ActiveSupport.upcase_first`.
   def upcase_first

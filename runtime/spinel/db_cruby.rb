@@ -751,10 +751,22 @@ module Db
 
   def self.exec(sql)
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    exec_conn = nil
+    rowid = nil
+    changed = nil
     begin
-      write(sql) { |conn, s| run_exec(conn, s) }
+      write(sql) do |conn, s|
+        run_exec(conn, s)
+        exec_conn = conn
+        rowid = conn.last_insert_row_id
+        changed = conn.changes
+      end
     ensure
       record_query(sql, t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0)
+      if exec_conn
+        Fiber[:rh_exec_rowid] = [exec_conn, rowid]
+        Fiber[:rh_exec_changes] = [exec_conn, changed]
+      end
     end
   end
 
@@ -861,6 +873,8 @@ module Db
 
   # exec's write path; the block runs the statement on the connection.
   def self.write(sql)
+    Fiber[:rh_exec_rowid] = nil
+    Fiber[:rh_exec_changes] = nil
     note_data_write(sql)
     # Any exec is (per the Db contract) DDL or a write — Rails
     # invalidates the whole query cache on write; so do we.
@@ -1450,6 +1464,10 @@ module Db
   # replays and marks the ones reading on from an open statement stale, as
   # `Db.write` does.
   def self.note_prepared_write(sql)
+    if write_sql?(sql)
+      Fiber[:rh_exec_rowid] = nil
+      Fiber[:rh_exec_changes] = nil
+    end
     partials = own_partials(false)
     return nil if partials.nil? || partials.empty? || !write_sql?(sql)
     # A ROLLBACK runs even when a completion fails, as through `Db.write`.
@@ -2057,11 +2075,17 @@ module Db
   end
 
   def self.last_insert_rowid
-    current_dbh.last_insert_row_id
+    conn = current_dbh
+    meta = Fiber[:rh_exec_rowid]
+    return meta[1] if meta && meta[0].equal?(conn)
+    conn.last_insert_row_id
   end
 
   def self.changes
-    current_dbh.changes
+    conn = current_dbh
+    meta = Fiber[:rh_exec_changes]
+    return meta[1] if meta && meta[0].equal?(conn)
+    conn.changes
   end
 
   # Query-log capture — the test-side analog of Rails'

@@ -192,6 +192,12 @@ class NewsControllerTest < ActionDispatch::IntegrationTest
   test "dynamic JSON Array#first and polymorphic as_json work on CRuby" do
     raw = JSON.generate({ "content" => [ { "type" => "text", "text" => "hello" } ] })
     assert_equal "hello", JsonHolder.extract_first_text(raw)
+    assert_equal "h", "hello".first
+    assert_equal "he", "hello".first(2)
+    assert_equal "o", "hello".last
+    assert_equal "lo", "hello".last(2)
+    assert_equal "", "hello".first(0)
+    assert_equal "", "".last
 
     b = Board.create!(name: "B1", visibility: "public")
     c = Comment.create!(board_id: b.id, body: "Hi", score: 7)
@@ -244,6 +250,24 @@ class NewsControllerTest < ActionDispatch::IntegrationTest
     end
     assert durations.any? { |d| d > 0.0 }, "expected positive SQL duration, got #{durations.inspect}"
     assert app_hits.any?, "expected Rails.root (#{app_prefix}) to match app caller_locations"
+  end
+
+  test "a nested INSERT inside a sql.active_record subscriber does not clobber outer last_insert_rowid" do
+    nested_board = nil
+    sub = ActiveSupport::Notifications.subscribe("sql.active_record") do |event|
+      if event.payload[:sql].to_s.include?("OuterRow") && nested_board.nil?
+        nested_board = Board.create!(name: "NestedFromSubscriber", visibility: "private")
+      end
+    end
+    begin
+      outer = Board.create!(name: "OuterRow", visibility: "public")
+    ensure
+      ActiveSupport::Notifications.unsubscribe(sub)
+    end
+    assert nested_board
+    refute_equal nested_board.id, outer.id
+    assert_equal "OuterRow", Board.find(outer.id).name
+    assert_equal "NestedFromSubscriber", Board.find(nested_board.id).name
   end
 end
 "##,
