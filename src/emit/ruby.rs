@@ -602,17 +602,18 @@ pub fn emit_lowered_controllers(app: &App) -> Vec<EmittedFile> {
     emit_lowered_controllers_with_param_binds(
         app,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
+        app.native_object_extend,
     )
 }
 
-fn emit_lowered_controllers_with_param_binds(app: &App, param_binds: bool) -> Vec<EmittedFile> {
+fn emit_lowered_controllers_with_param_binds(app: &App, param_binds: bool, cruby: bool) -> Vec<EmittedFile> {
     // RSS_ONLY: the spinel tree compiles these, so the inline-json arms
     // stay out — they reference the CRuby-overlay JsonRender and don't
     // type under the AOT compile (CI caught `render(JsonRender.encode
     // (...))` as sp_RbVal-vs-char* in articles_controller). The rss arm
     // reaches only the emitted `Views::<X>.rss` template and the shared
     // `Rails.cache.fetch_str`, both of which this tree already carries.
-    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::RSS_ONLY, param_binds);
+    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::RSS_ONLY, param_binds, cruby);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -674,7 +675,7 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
     // FULL: the CRuby/JRuby trees ship the overlay (JsonRender) so the
     // widened respond_to arms all resolve; these files dedupe last-wins
     // over the spinel-shape ones.
-    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::FULL, param_binds);
+    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::FULL, param_binds, true);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -699,7 +700,12 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
 /// controller lowerer's registry as extras — the Arel pass needs
 /// them to resolve `Article.includes(...).order(...)` chain
 /// receivers to a TableRef.
-fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_binds: bool) -> Vec<LibraryClass> {
+fn lower_controllers_for_spinel(
+    app: &App,
+    format_breadth: FormatBreadth,
+    param_binds: bool,
+    cruby: bool,
+) -> Vec<LibraryClass> {
     let resolver = app.const_resolver.for_sources(&app.sources);
     let finder_classes = crate::analyze::source_finder_classes(app, &resolver);
     // Use lower_models_with_registry (not lower_models_to_library_classes
@@ -733,6 +739,7 @@ fn lower_controllers_for_spinel(app: &App, format_breadth: FormatBreadth, param_
         crate::lower::controller_to_library::LowerControllerOptions {
             ruby_read_values: true,
             carry_nested_params: true,
+            preserve_nil_params_index: cruby || app.native_object_extend,
             param_binds,
             schema: Some(&app.schema),
             views: &app.views,
@@ -1249,7 +1256,7 @@ fn visit_view_literals(
 /// The html view classes `emit_lowered_views` writes, paired with their
 /// views, before rendering. Shared with `emit::futamura::routes`.
 pub(crate) fn lowered_view_lcs(app: &App) -> (Vec<&crate::dialect::View>, Vec<LibraryClass>) {
-    let (html_views, mut lcs) = lowered_view_lcs_pre_helper(app);
+    let (html_views, mut lcs) = lowered_view_lcs_pre_helper(app, app.native_object_extend);
     library::apply_helper_lowering(&mut lcs, app);
     finish_lowered_view_lcs(&mut lcs, app);
     (html_views, lcs)
@@ -1260,13 +1267,15 @@ pub(crate) fn lowered_view_lcs(app: &App) -> (Vec<&crate::dialect::View>, Vec<Li
 /// can run that one pass ONCE over the html AND jbuilder `LibraryClass`es
 /// together (see its doc comment) while every other pass — before and
 /// after — stays exactly where it was, per format.
-fn lowered_view_lcs_pre_helper(app: &App) -> (Vec<&crate::dialect::View>, Vec<LibraryClass>) {
+fn lowered_view_lcs_pre_helper(app: &App, cruby: bool) -> (Vec<&crate::dialect::View>, Vec<LibraryClass>) {
     // Lower every view through ONE per-app context, then run the
     // Ruby-family passes over the whole group at once — per-view pass
     // application rebuilt the scope/assoc/helper registries for every
     // template, which is quadratic in app size (the mastodon playground
     // transpile blew its budget on it).
-    let vctx = crate::lower::ViewLowerCtx::new(app).observe_form_with_entry();
+    let vctx = crate::lower::ViewLowerCtx::new(app)
+        .observe_form_with_entry()
+        .with_dynamic_form_fields(cruby || app.native_object_extend);
     let html_views: Vec<&crate::dialect::View> = app
         .views
         .iter()
@@ -1405,8 +1414,8 @@ fn emit_jbuilder_view_files(
 /// apart for each format's own remaining passes) gives the dedupe the
 /// cross-format visibility it needs, exactly as combining jbuilder's
 /// own per-view slices did for the jbuilder-jbuilder case.
-pub(crate) fn emit_lowered_views_and_jbuilder(app: &App) -> Vec<EmittedFile> {
-    let (html_views, mut html_lcs) = lowered_view_lcs_pre_helper(app);
+pub(crate) fn emit_lowered_views_and_jbuilder(app: &App, cruby: bool) -> Vec<EmittedFile> {
+    let (html_views, mut html_lcs) = lowered_view_lcs_pre_helper(app, cruby);
     // Not in `lowered_view_lcs_pre_helper`: the views-only entry points serve harnesses that load the views without ActiveSupport::Notifications, which only a whole tree ships.
     crate::lower::view_instrumentation::apply(&html_views, &mut html_lcs, app);
     let (jbuilder_views, jbuilder_lcs) = jbuilder_view_lcs_pre_helper(app);
@@ -1555,13 +1564,13 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     if let Some(f) = library::emit_relation_scope_delegates(app) {
         files.push(f);
     }
-    files.extend(emit_lowered_controllers_with_param_binds(app, param_binds));
+    files.extend(emit_lowered_controllers_with_param_binds(app, param_binds, cruby));
     // One combined call, not `emit_lowered_views` then
     // `emit_lowered_jbuilder_views` separately (roundhouse #1034,
     // CodeRabbit): see `emit_lowered_views_and_jbuilder`'s doc comment
     // for why the two formats' hoisted helper constants must share one
     // `apply_helper_lowering` pass when they land in the same app.
-    files.extend(emit_lowered_views_and_jbuilder(app));
+    files.extend(emit_lowered_views_and_jbuilder(app, cruby));
 
     // RouteHelpers — `app/route_helpers.rb` with `def self.<x>_path(args)`
     // per named route. Generated from `app.routes`; supersedes the

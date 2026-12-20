@@ -258,6 +258,10 @@ pub struct LowerControllerOptions<'a> {
     /// `Roundhouse::ParamValue` members read by `Params.nested` (ruby
     /// family); elsewhere they are dropped with a warning.
     pub carry_nested_params: bool,
+    /// On CRuby/JRuby, preserve `nil` for unprovided keys on typed `<X>Params`
+    /// classes (`[]`, `to_h`, `key?`/`has_key?`/`include?`, `empty?`) and keep
+    /// `params[:field]` bracket reads instead of rewriting them to `params.field`.
+    pub preserve_nil_params_index: bool,
     /// The selected Db shim supports typed positional binds for read predicates.
     pub param_binds: bool,
     /// App `Schema` — enables the Arel SQL-chain lowering pass.
@@ -330,6 +334,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     let LowerControllerOptions {
         ruby_read_values,
         carry_nested_params,
+        preserve_nil_params_index,
         param_binds,
         schema,
         views,
@@ -365,6 +370,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     let mut params_specs = self::params::collect_specs(controllers);
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
+    params_specs.set_preserve_nil_index(preserve_nil_params_index);
     self::typed_update::mark_model_resources(&mut params_specs, models, schema);
     let params_lcs = self::params::synthesize_params_classes(&params_specs);
     // What `@parent.<assoc>.build` / `.find` expand to: the same
@@ -618,9 +624,15 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
             // Bracket, broadcast, and arel all need the first typing
             // pass and do not consume each other's newly-stamped types,
             // so they share one follow-up type when any of them fires.
-            let bracket_rewritten = self::params::rewrite_typed_bracket_to_field_in_place(
-                &mut method.body, &permitted_fields,
-            );
+            // On CRuby/JRuby (`preserve_nil_params_index`), keep `p[:field]`
+            // so absent keys evaluate to `nil` via `[]` instead of `""` via `.field`.
+            let bracket_rewritten = if preserve_nil_params_index {
+                false
+            } else {
+                self::params::rewrite_typed_bracket_to_field_in_place(
+                    &mut method.body, &permitted_fields,
+                )
+            };
             let mut rewritten = bracket_rewritten;
             rewritten |= self::broadcasts::rewrite_broadcast_to_in_place(
                 &mut method.body,

@@ -112,6 +112,11 @@ pub struct ParamsSpec {
     /// Set by [`ParamsSpecs::carry_nested`]: the target carries nested
     /// params (ruby family), so the value map replaces the scalar helpers.
     pub(crate) ruby_values: bool,
+    /// Set by [`ParamsSpecs::set_preserve_nil_index`]: on CRuby/JRuby,
+    /// `[]`, `to_h`, `key?`/`has_key?`/`include?`, and `empty?` consult the
+    /// `_provided` companion flags so absent/excepted keys return `nil` and
+    /// are omitted from `to_h`.
+    pub(crate) preserve_nil_index: bool,
     /// Controllers whose bodies declared this exact permit list, in
     /// source order. Two controllers permitting the same fields share
     /// one class (campfire's `FirstRunsController` and `UsersController`
@@ -267,6 +272,12 @@ impl ParamsSpecs {
                     warn_nested_keys(&spec.resource, std::slice::from_ref(&candidate.name), &candidate.controller, candidate.span);
                 }
             }
+        }
+    }
+
+    pub fn set_preserve_nil_index(&mut self, on: bool) {
+        for spec in &mut self.specs {
+            spec.preserve_nil_index = on;
         }
     }
 }
@@ -1235,6 +1246,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 lookup_blocked: false,
                 delete_blocked: false,
                 ruby_values: false,
+                preserve_nil_index: false,
                 declaring: Vec::new(),
                 is_canonical: true,
                 file_fields: std::collections::BTreeSet::new(),
@@ -1298,6 +1310,7 @@ fn record(
                 lookup_blocked: false,
                 delete_blocked: false,
                 ruby_values: false,
+                preserve_nil_index: false,
                 declaring: vec![controller.clone()],
                 is_canonical: false,
                 file_fields: std::collections::BTreeSet::new(),
@@ -2413,19 +2426,33 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
             methods.push(synth_attr_writer(&spec.class_id, &values, params_hash_ty()));
             methods.push(synth_scalar_lookup(spec, "[]"));
             for method in ["key?", "has_key?", "include?"] {
-                if spec.lookup_methods.contains(&Symbol::from(method)) {
+                if spec.preserve_nil_index || spec.lookup_methods.contains(&Symbol::from(method)) {
                     methods.push(synth_scalar_lookup(spec, method));
                 }
             }
+            if spec.preserve_nil_index {
+                methods.push(synth_empty_p(spec));
+            }
         } else {
             methods.push(synth_index_read(spec));
+            if spec.preserve_nil_index {
+                for method in ["key?", "has_key?", "include?"] {
+                    methods.push(synth_params_key_p(spec, method));
+                }
+                methods.push(synth_empty_p(spec));
+            }
         }
-        let needs_map_lookup = ["key?", "include?"]
+        let needs_map_lookup = ["key?", "has_key?", "include?"]
             .iter()
             .any(|m| spec.lookup_methods.contains(&Symbol::from(*m)));
         let typed_delete = !spec.delete_blocked
             && spec.lookup_methods.contains(&Symbol::from("delete"));
-        if spec.value_demand() && !spec.scalar_lookup() && !(typed_delete && !needs_map_lookup) {
+        if spec.value_demand()
+            && !spec.scalar_lookup()
+            && !(typed_delete && !needs_map_lookup)
+            && (!spec.preserve_nil_index
+                || (spec.lookup_methods.contains(&Symbol::from("delete")) && !typed_delete))
+        {
             use crate::diagnostic::{Diagnostic, DiagnosticKind};
             let kind = DiagnosticKind::LowerResidue {
                 pass: Symbol::from("params_scalar_lookup"),
@@ -2444,8 +2471,10 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         }
         if typed_delete && !spec.scalar_lookup() {
             methods.push(synth_params_delete(spec));
-            methods.push(synth_params_key_p(spec, "key?"));
-            methods.push(synth_params_key_p(spec, "include?"));
+            if !spec.preserve_nil_index {
+                methods.push(synth_params_key_p(spec, "key?"));
+                methods.push(synth_params_key_p(spec, "include?"));
+            }
         }
         methods.push(synth_to_h(spec));
         if spec.lookup_methods.contains(&Symbol::from("require")) {
@@ -2457,7 +2486,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.wants_to_attrs {
             methods.push(synth_to_attrs(&spec.class_id, &spec.fields, &spec.nested_fields));
         }
-        if spec.wants_except {
+        if spec.wants_except || spec.preserve_nil_index {
             methods.push(synth_except(spec));
         }
     }
@@ -3211,10 +3240,26 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
     let arms: Vec<Arm> = spec
         .fields
         .iter()
-        .map(|field| Arm {
-            pattern: Pattern::Lit { value: Literal::Sym { value: field.clone() } },
-            guard: None,
-            body: expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field))),
+        .map(|field| {
+            let pattern = if spec.preserve_nil_index {
+                Pattern::Lit { value: Literal::Str { value: field.as_str().to_string() } }
+            } else {
+                Pattern::Lit { value: Literal::Sym { value: field.clone() } }
+            };
+            let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
+            let body = if spec.preserve_nil_index {
+                expr(
+                    ExprNode::If {
+                        cond: expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool)),
+                        then_branch: ivar,
+                        else_branch: expr(ExprNode::Lit { value: Literal::Nil }, Some(Ty::Nil)),
+                    },
+                    Some(Ty::Untyped),
+                )
+            } else {
+                ivar
+            };
+            Arm { pattern, guard: None, body }
         })
         .collect();
 
@@ -3227,16 +3272,38 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
     let body = if arms.is_empty() {
         expr(ExprNode::Lit { value: Literal::Nil }, Some(Ty::Untyped))
     } else {
+        let key_var = expr(
+            ExprNode::Var { id: VarId(0), name: key.clone() },
+            Some(if spec.preserve_nil_index {
+                Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() }
+            } else {
+                Ty::Sym
+            }),
+        );
+        let scrutinee = if spec.preserve_nil_index {
+            expr(
+                ExprNode::Send {
+                    recv: Some(key_var),
+                    method: Symbol::from("to_s"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+                Some(Ty::Str),
+            )
+        } else {
+            key_var
+        };
         expr(
-            ExprNode::Case {
-                scrutinee: expr(
-                    ExprNode::Var { id: VarId(0), name: key.clone() },
-                    Some(Ty::Sym),
-                ),
-                arms,
-            },
+            ExprNode::Case { scrutinee, arms },
             Some(Ty::Untyped),
         )
+    };
+
+    let param_ty = if spec.preserve_nil_index {
+        Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() }
+    } else {
+        Ty::Sym
     };
 
     MethodDef {
@@ -3250,7 +3317,7 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
         body,
         // Heterogeneous: the value when provided, nil when not.
         signature: Some(crate::lower::typing::fn_sig(
-            vec![(key, Ty::Sym)],
+            vec![(key, param_ty)],
             Ty::Untyped,
         )),
         effects: EffectSet::default(),
@@ -3389,67 +3456,100 @@ fn synth_params_delete(spec: &ParamsSpec) -> MethodDef {
     }
 }
 
-/// `def key?(key)` / `def include?(key)` on typed-field `<Resource>Params`
-/// when `delete` is synthesized without the scalar value map (so passing the
-/// mutated params to `record.update!(attrs)` checks `@<field>_provided`).
-fn synth_params_key_p(spec: &ParamsSpec, method_name: &str) -> MethodDef {
+/// `def key?(key)` / `def has_key?(key)` / `def include?(key)` on typed-field
+/// `<Resource>Params` when `delete` or `preserve_nil_index` is active without
+/// the scalar value map (checking `@<field>_provided`).
+fn synth_params_key_p(spec: &ParamsSpec, method: &str) -> MethodDef {
     let owner = &spec.class_id;
     let key = Symbol::from("key");
-    let k_var = Symbol::from("k");
-    let k_read = || expr(ExprNode::Var { id: VarId(1), name: k_var.clone() }, Some(Ty::Str));
-    let mut arms: Vec<Arm> = spec
-        .fields
-        .iter()
-        .map(|field| Arm {
-            pattern: Pattern::Lit { value: Literal::Str { value: field.as_str().into() } },
-            guard: None,
-            body: expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool)),
-        })
-        .collect();
-    let case_expr = if arms.is_empty() {
+    let key_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() };
+    let body = if spec.fields.is_empty() {
         expr(ExprNode::Lit { value: Literal::Bool { value: false } }, Some(Ty::Bool))
     } else {
+        let mut arms: Vec<Arm> = spec
+            .fields
+            .iter()
+            .map(|field| Arm {
+                pattern: Pattern::Lit { value: Literal::Str { value: field.as_str().to_string() } },
+                guard: None,
+                body: expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool)),
+            })
+            .collect();
         arms.push(Arm {
             pattern: Pattern::Wildcard,
             guard: None,
             body: expr(ExprNode::Lit { value: Literal::Bool { value: false } }, Some(Ty::Bool)),
         });
-        expr(ExprNode::Case { scrutinee: k_read(), arms }, Some(Ty::Bool))
+        let scrutinee = expr(
+            ExprNode::Send {
+                recv: Some(expr(ExprNode::Var { id: VarId(0), name: key.clone() }, Some(key_ty.clone()))),
+                method: Symbol::from("to_s"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+            Some(Ty::Str),
+        );
+        expr(ExprNode::Case { scrutinee, arms }, Some(Ty::Bool))
     };
-    let body = expr(
-        ExprNode::Seq {
-            exprs: vec![
-                expr(
-                    ExprNode::Assign {
-                        target: LValue::Var { id: VarId(1), name: k_var },
-                        value: expr(
-                            ExprNode::Send {
-                                recv: Some(expr(ExprNode::Var { id: VarId(0), name: key.clone() }, Some(Ty::Untyped))),
-                                method: Symbol::from("to_s"),
-                                args: vec![],
-                                block: None,
-                                parenthesized: false,
-                            },
-                            Some(Ty::Str),
-                        ),
-                    },
-                    Some(Ty::Str),
-                ),
-                case_expr,
-            ],
-        },
-        Some(Ty::Bool),
-    );
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: crate::span::Span::synthetic(),
-        name: Symbol::from(method_name),
+        name: Symbol::from(method),
         receiver: MethodReceiver::Instance,
         params: vec![Param::positional(key.clone())],
         body,
-        signature: Some(crate::lower::typing::fn_sig(vec![(key, Ty::Untyped)], Ty::Bool)),
+        signature: Some(fn_sig(vec![(key, key_ty)], Ty::Bool)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
+fn synth_empty_p(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let body = if spec.fields.is_empty() {
+        expr(ExprNode::Lit { value: Literal::Bool { value: true } }, Some(Ty::Bool))
+    } else {
+        let mut iter = spec.fields.iter().map(|field| {
+            expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool))
+        });
+        let first = iter.next().unwrap();
+        let any_provided = iter.fold(first, |acc, rhs| {
+            expr(
+                ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::Or,
+                    surface: Default::default(),
+                    left: acc,
+                    right: rhs,
+                },
+                Some(Ty::Bool),
+            )
+        });
+        expr(
+            ExprNode::If {
+                cond: any_provided,
+                then_branch: expr(ExprNode::Lit { value: Literal::Bool { value: false } }, Some(Ty::Bool)),
+                else_branch: expr(ExprNode::Lit { value: Literal::Bool { value: true } }, Some(Ty::Bool)),
+            },
+            Some(Ty::Bool),
+        )
+    };
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("empty?"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(vec![], Ty::Bool)),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,
@@ -3475,6 +3575,64 @@ pub(super) fn expr(node: ExprNode, ty: Option<Ty>) -> Expr {
 
 fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
     let owner = &spec.class_id;
+    if spec.preserve_nil_index {
+        let out = Symbol::from("out");
+        let hash_ty = Ty::Hash {
+            key: std::sync::Arc::new(Ty::Str),
+            value: std::sync::Arc::new(Ty::Untyped),
+        };
+        let out_var = || expr(ExprNode::Var { id: VarId(0), name: out.clone() }, Some(hash_ty.clone()));
+        let mut stmts: Vec<Expr> = vec![expr(
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: out.clone() },
+                value: expr(ExprNode::Hash { entries: Vec::new(), kwargs: false }, Some(hash_ty.clone())),
+            },
+            Some(hash_ty.clone()),
+        )];
+        for field in &spec.fields {
+            let key = expr(
+                ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
+                Some(Ty::Str),
+            );
+            let value = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
+            let write = expr(
+                ExprNode::Send {
+                    recv: Some(out_var()),
+                    method: Symbol::from("[]="),
+                    args: vec![key, value],
+                    block: None,
+                    parenthesized: false,
+                },
+                Some(Ty::Untyped),
+            );
+            stmts.push(expr(
+                ExprNode::If {
+                    cond: expr(ExprNode::Ivar { name: provided_field(field) }, Some(Ty::Bool)),
+                    then_branch: write,
+                    else_branch: expr(ExprNode::Lit { value: Literal::Nil }, Some(Ty::Nil)),
+                },
+                Some(Ty::Untyped),
+            ));
+        }
+        stmts.push(out_var());
+        return MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: crate::span::Span::synthetic(),
+            name: Symbol::from("to_h"),
+            receiver: MethodReceiver::Instance,
+            params: Vec::new(),
+            body: expr(ExprNode::Seq { exprs: stmts }, Some(hash_ty.clone())),
+            signature: Some(fn_sig(vec![], hash_ty)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(owner.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        };
+    }
     // A carried nested key, or a merged-only one typed by its merge, is no
     // String: the String-valued hash leaves it out, and the model reads it
     // through its own member.

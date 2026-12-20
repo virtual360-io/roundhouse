@@ -42,6 +42,17 @@ pub(super) fn emit_form_builder_inline(
     args: &[Expr],
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
+    // On CRuby/JRuby, a field method whose field name is computed at render time
+    // (`form.label "credentials_#{field.key}"`, `cred.text_field field.key.to_sym`)
+    // delegates to `ActionView::ViewHelpers.form_builder_field` instead of
+    // silently emitting an empty string.
+    if ctx.dynamic_form_fields
+        && let Some(field) = args.first()
+        && field_symbol(Some(field)).is_none()
+        && let Some(method_name) = dynamic_form_field_method(kind)
+    {
+        return emit_dynamic_form_field(method_name, field, &args[1..], binding, ctx);
+    }
     // Only where every option is an attribute: `select`'s `multiple:` / `include_blank:` take a literal `true`, so a
     // merged conditional one would be dropped silently there.
     let flatten = matches!(
@@ -2482,6 +2493,39 @@ pub(super) fn emit_form_builder_block_inline(
         }
         FormBuilderMethod::Label => {
             let Some(field_sym) = field_symbol(positional.first().copied()) else {
+                if ctx.dynamic_form_fields
+                    && let Some(field) = positional.first().copied()
+                {
+                    let rw = |e: &Expr| {
+                        super::predicates::rewrite_predicates(
+                            &super::walker::rewrite_helpers_in_expr(e, ctx),
+                            &ctx.nullable_locals,
+                            &ctx.reference_reads,
+                            &ctx.nilable_scalar_reads,
+                        )
+                    };
+                    let opts_expr = Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Hash {
+                            entries: opts.iter().map(|(k, v)| (k.clone(), rw(v))).collect(),
+                            kwargs: false,
+                        },
+                    );
+                    let open = view_helpers_call(
+                        "form_builder_label_open",
+                        vec![
+                            lit_str(binding.model_name.clone()),
+                            lit_str(binding.id_prefix.clone()),
+                            rw(field),
+                            opts_expr,
+                        ],
+                    );
+                    let mut out = vec![accumulator_append_call(open, ctx)];
+                    let inner = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
+                    out.extend(walk_body(body, &inner));
+                    out.push(accumulator_append_call(lit_str("</label>".to_string()), ctx));
+                    return Some(out);
+                }
                 return Some(vec![accumulator_append_call(lit_str(String::new()), ctx)]);
             };
             let mut parts = vec![InterpPart::Text { value: "<label".to_string() }];
@@ -4459,6 +4503,79 @@ fn field_symbol(field: Option<&Expr>) -> Option<Symbol> {
         ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
         _ => None,
     }
+}
+
+fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
+    match kind {
+        FormBuilderMethod::Label => Some("label"),
+        FormBuilderMethod::TextField => Some("text_field"),
+        FormBuilderMethod::TextArea => Some("text_area"),
+        FormBuilderMethod::PasswordField => Some("password_field"),
+        FormBuilderMethod::FileField => Some("file_field"),
+        FormBuilderMethod::HiddenField => Some("hidden_field"),
+        FormBuilderMethod::CheckBox => Some("check_box"),
+        FormBuilderMethod::RadioButton => Some("radio_button"),
+        FormBuilderMethod::Select => Some("select"),
+        FormBuilderMethod::UrlField => Some("url_field"),
+        FormBuilderMethod::EmailField => Some("email_field"),
+        FormBuilderMethod::NumberField => Some("number_field"),
+        FormBuilderMethod::RangeField => Some("range_field"),
+        FormBuilderMethod::SearchField => Some("search_field"),
+        FormBuilderMethod::TelephoneField => Some("telephone_field"),
+        FormBuilderMethod::ColorField => Some("color_field"),
+        FormBuilderMethod::DatetimeLocalField => Some("datetime_local_field"),
+        FormBuilderMethod::RichTextArea
+        | FormBuilderMethod::Submit
+        | FormBuilderMethod::Button
+        | FormBuilderMethod::FieldsFor
+        | FormBuilderMethod::CollectionSelect
+        | FormBuilderMethod::CollectionCheckBoxes
+        | FormBuilderMethod::TimeSelect => None,
+    }
+}
+
+fn emit_dynamic_form_field(
+    method_name: &str,
+    field: &Expr,
+    rest_args: &[Expr],
+    binding: &FormBuilderBinding,
+    ctx: &ViewCtx,
+) -> Vec<Expr> {
+    let rw = |e: &Expr| {
+        super::predicates::rewrite_predicates(
+            &super::walker::rewrite_helpers_in_expr(e, ctx),
+            &ctx.nullable_locals,
+            &ctx.reference_reads,
+            &ctx.nilable_scalar_reads,
+        )
+    };
+    let record_expr = if binding.model_name.is_empty() || binding.recordless {
+        Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+    } else {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: VarId(0), name: binding.record_var.clone() },
+        )
+    };
+    let rest_array = Expr::new(
+        Span::synthetic(),
+        ExprNode::Array {
+            elements: rest_args.iter().map(rw).collect(),
+            style: Default::default(),
+        },
+    );
+    let call = view_helpers_call(
+        "form_builder_field",
+        vec![
+            lit_str(method_name.to_string()),
+            lit_str(binding.model_name.clone()),
+            lit_str(binding.id_prefix.clone()),
+            record_expr,
+            rw(field),
+            rest_array,
+        ],
+    );
+    vec![accumulator_append_call(call, ctx)]
 }
 
 /// Build a `StringInterp` Expr node from the assembled parts.

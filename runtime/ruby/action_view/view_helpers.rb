@@ -432,10 +432,26 @@ module ActionView
     # an interpolation is a String to every one of them. The reopen
     # that renders nesting replaces this method whole.
     def self.to_query_pairs(params, namespace)
+      to_query_pairs_impl(params, namespace, false)
+    end
+
+    # Route-helper query rendering (`RouteHelpers.query_suffix`): like `to_query`
+    # except top-level `nil` entries are omitted, matching Rails' `url_for`
+    # (where `loops_path(filter: nil, modelo: "v360")` renders `"?modelo=v360"`
+    # rather than `"?filter&modelo=v360"`).
+    def self.to_route_query(params)
+      to_query_pairs_impl(params, "", true)
+    end
+
+    def self.to_query_pairs_impl(params, namespace, omit_nil)
       pairs = []
       params.each do |key, value|
         name = namespace.empty? ? key.to_s : "#{namespace}[#{key.to_s}]"
-        pairs << (value.nil? ? "#{url_encode(name)}" : "#{url_encode(name)}=#{url_encode(value.to_s)}")
+        if value.nil?
+          pairs << "#{url_encode(name)}" unless omit_nil
+        else
+          pairs << "#{url_encode(name)}=#{url_encode(value.to_s)}"
+        end
       end
       pairs.join("&")
     end

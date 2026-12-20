@@ -66,10 +66,13 @@ use crate::ty::Ty;
 /// the statement that would otherwise not compile.
 const ASSIGNERS: &[&str] = &["update", "update!", "assign_attributes"];
 
-/// belongs_to name -> (foreign-key column, nullable_fk), when every model
-/// declaring the name agrees on the foreign key. A disagreement removes the entry;
-/// `nullable_fk` is true only when every declaring model's fk column is nullable.
-type BelongsTo = HashMap<Symbol, (Symbol, bool)>;
+/// belongs_to name -> (foreign-key column, all_nullable_fk, any_nullable_fk),
+/// when every model declaring the name agrees on the foreign key. A disagreement
+/// removes the entry; `all_nullable_fk` is true only when every declaring model's
+/// fk column is non-polymorphic and nullable (for explicit `nil` rewrites), while
+/// `any_nullable_fk` is true when any model allows NULL (`optional: true` or
+/// nullable FK column, so untyped values on Ruby/Spinel get a nil guard).
+type BelongsTo = HashMap<Symbol, (Symbol, bool, bool)>;
 
 /// Class-level lookups that take a CONDITION hash. `where` is not here:
 /// `scope_chain` already translates its keys wherever it seeds a
@@ -79,25 +82,31 @@ type BelongsTo = HashMap<Symbol, (Symbol, bool)>;
 /// `WHERE user = '#<User…>'`.
 const FINDERS: &[&str] = &["find_by", "find_by!", "exists?"];
 
-/// Per-model belongs_to name -> (foreign key, nullable_fk), polymorphic ones left out
-/// (their condition needs the type column too).
-type ModelBelongsTo = HashMap<crate::ident::ClassId, HashMap<Symbol, (Symbol, bool)>>;
+/// Per-model belongs_to name -> (foreign key, all_nullable_fk, any_nullable_fk),
+/// polymorphic ones left out (their condition needs the type column too).
+type ModelBelongsTo = HashMap<crate::ident::ClassId, HashMap<Symbol, (Symbol, bool, bool)>>;
+
+fn fk_column_nullable(app: &App, model: &crate::dialect::Model, fk: &Symbol) -> bool {
+    app.schema
+        .tables
+        .get(&model.table.0)
+        .and_then(|t| t.columns.iter().find(|c| &c.name == fk))
+        .is_some_and(|c| c.nullable)
+}
 
 /// `bind_temps`: the target renders a temp bound inside an expression
 /// (`(t = v) && t.id`), as the Ruby family and Spinel do.
 pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Diagnostic> {
     let mut per_model: ModelBelongsTo = HashMap::default();
     for m in &app.models {
-        let model_table = app.schema.tables.get(&m.table.0);
         for a in m.associations() {
-            if let Association::BelongsTo { name, foreign_key, polymorphic: false, .. } = a {
-                let nullable = model_table
-                    .and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
-                    .is_some_and(|c| c.nullable);
+            if let Association::BelongsTo { name, foreign_key, polymorphic: false, optional, .. } = a {
+                let col_nullable = fk_column_nullable(app, m, foreign_key);
+                let any_nullable = *optional || col_nullable;
                 per_model
                     .entry(m.name.clone())
                     .or_default()
-                    .insert(name.clone(), (foreign_key.clone(), nullable));
+                    .insert(name.clone(), (foreign_key.clone(), col_nullable, any_nullable));
             }
         }
     }
@@ -108,22 +117,20 @@ pub fn apply_assoc_attr_key_lowering(app: &mut App, bind_temps: bool) -> Vec<Dia
     let mut table: BelongsTo = HashMap::default();
     let mut conflicted: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for m in &app.models {
-        let model_table = app.schema.tables.get(&m.table.0);
         for a in m.associations() {
-            if let Association::BelongsTo { name, foreign_key, polymorphic, .. } = a {
-                let nullable = !*polymorphic
-                    && model_table
-                        .and_then(|t| t.columns.iter().find(|c| c.name == *foreign_key))
-                        .is_some_and(|c| c.nullable);
+            if let Association::BelongsTo { name, foreign_key, polymorphic, optional, .. } = a {
+                let col_nullable = !*polymorphic && fk_column_nullable(app, m, foreign_key);
+                let any_nullable = *optional || fk_column_nullable(app, m, foreign_key);
                 match table.get_mut(name) {
-                    Some((existing, _)) if existing != foreign_key => {
+                    Some((existing, _, _)) if existing != foreign_key => {
                         conflicted.insert(name.clone());
                     }
-                    Some((_, all_nullable)) => {
-                        *all_nullable = *all_nullable && nullable;
+                    Some((_, all_nullable, existing_any_nullable)) => {
+                        *all_nullable = *all_nullable && col_nullable;
+                        *existing_any_nullable |= any_nullable;
                     }
                     None => {
-                        table.insert(name.clone(), (foreign_key.clone(), nullable));
+                        table.insert(name.clone(), (foreign_key.clone(), col_nullable, any_nullable));
                     }
                 }
             }
@@ -206,7 +213,7 @@ fn rewrite_conditions(expr: &mut Expr, per_model: &ModelBelongsTo) {
     let ExprNode::Hash { entries, .. } = &mut *args[0].node else { return };
     for (k, _) in entries.iter_mut() {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
-        let Some((fk, _)) = belongs.get(key) else { continue };
+        let Some((fk, _, _)) = belongs.get(key) else { continue };
         let mut new_key = Expr::new(k.span, ExprNode::Lit { value: Literal::Sym { value: fk.clone() } });
         new_key.ty = Some(Ty::Sym);
         *k = new_key;
@@ -238,9 +245,9 @@ fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&BelongsTo>, bin
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
             continue;
         };
-        let Some((fk, nullable_fk)) = table.get(key) else { continue };
+        let Some((fk, all_nullable_fk, any_nullable_fk)) = table.get(key) else { continue };
         if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
-            if *nullable_fk {
+            if *all_nullable_fk {
                 // `record.update!(parent: nil)` on a nullable foreign key writes
                 // SQL NULL directly: rewrite the key to `parent_id` and keep `nil`.
                 let mut new_key =
@@ -252,7 +259,8 @@ fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&BelongsTo>, bin
             }
             continue;
         }
-        let nilable = matches!(&v.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Nil)));
+        let nilable = matches!(&v.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Nil)))
+            || (bind_temps && *any_nullable_fk && matches!(&v.ty, None | Some(Ty::Untyped | Ty::Var { .. })));
         let plain = matches!(&*v.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
         // A nilable call is bound once to a temp inside the argument, which
         // a strict target's emitter does not render (Rust writes the

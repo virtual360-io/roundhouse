@@ -655,7 +655,7 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels) -> Vec<
     // `feedback_types_are_performance` says to keep out of a tree that
     // does not need it.
     if app_splats_into_a_route_helper(app) || app_merges_into_url_options(app) || (hash_query && !app.generated_route_helpers.is_empty()) {
-        funcs.push(build_query_suffix_helper(&module_path));
+        funcs.push(build_query_suffix_helper(&module_path, hash_query));
     }
     for m in app.generated_route_helpers.iter().filter(|_| hash_query) {
         funcs.push(LibraryFunction {
@@ -3015,7 +3015,7 @@ fn expr_splats_into_a_route_helper(
 /// over untyped values is Ruby's to write, and this function is only
 /// the `?` in front of it. A splatted key and a named one still render
 /// identically, because Rails runs both through the same method.
-fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
+fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> LibraryFunction {
     let params_ref = with_ty(
         Expr::new(
             Span::synthetic(),
@@ -3055,7 +3055,7 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
                 ],
             },
         )),
-        "to_query",
+        "to_route_query",
         vec![params_ref],
         Ty::Str,
     );
@@ -3083,6 +3083,12 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
         ),
         Ty::Str,
     );
+    let default = optional_default.then(|| {
+        with_ty(
+            Expr::new(Span::synthetic(), ExprNode::Hash { entries: Vec::new(), kwargs: false }),
+            Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
+        )
+    });
     LibraryFunction {
         module_path: module_path.to_vec(),
         name: Symbol::from("query_suffix"),
@@ -3090,7 +3096,7 @@ fn build_query_suffix_helper(module_path: &[Symbol]) -> LibraryFunction {
         has_anonymous_block: false,
         params: vec![Param {
             name: Symbol::from("params"),
-            default: None,
+            default,
             keyword: false,
             rest: false,
             forwarding: false,

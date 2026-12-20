@@ -3154,6 +3154,7 @@ mod tests {
             nested_attributes: Default::default(),
             form_with_entry: false,
             app_has_custom_any: false,
+            dynamic_form_fields: false,
             model_param_keys: Default::default(),
             stylesheets: Vec::new(),
             lexxy: false,

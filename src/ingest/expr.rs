@@ -4115,8 +4115,10 @@ fn ingest_call_block(
         });
     }
     // `define_method(name) { |*args, &block| … }`: the block becomes a method's own block parameter, which a `def` carries.
+    // `lambda`, `define_method`, and `define_singleton_method` enforce method arity on their block, so an anonymous
+    // rest (`|*|`) must be preserved as a rest parameter rather than dropped to 0-arg arity.
     let keeps_block = matches!(enclosing_method, "define_method" | "define_singleton_method");
-    let keeps_anonymous_rest = enclosing_method == "lambda";
+    let keeps_anonymous_rest = matches!(enclosing_method, "lambda" | "define_method" | "define_singleton_method");
     Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block, keeps_anonymous_rest)?))
 }
 

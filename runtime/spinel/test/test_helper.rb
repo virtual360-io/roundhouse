@@ -2990,7 +2990,25 @@ module RequestDispatch
       matched = RouteTable.match_asking(
         method, match_path, [RouteTable.root] + RouteTable.table + ActiveStorage::Routes.table, asked
       )
-      raise "No route matches #{method} #{path}" if matched.nil?
+      if matched.nil?
+        if Rails.application.config_test_show_exceptions == "rescuable"
+          is_json = asked.format == :json || as == :json
+          body = is_json ? %({"status":404,"error":"Not Found"}) : "<h1>404 Not Found</h1>"
+          ct = is_json ? "application/json; charset=UTF-8" : "text/html; charset=utf-8"
+          @__response = ActionResponse.new(
+            status: 404,
+            body: body,
+            location: nil,
+            flash: ActionDispatch::Flash.new,
+            cookies: ActionController::CookieJar.new({}),
+            content_type: ct,
+            headers: { "Content-Type" => ct },
+          )
+          @response = @__response
+          next [404, @__response.headers, [body]]
+        end
+        raise "No route matches #{method} #{path}"
+      end
       controller = case matched.controller
                    when :articles then ArticlesController.new
                    when :comments then CommentsController.new

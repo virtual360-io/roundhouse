@@ -35,6 +35,17 @@ module ActionView
       pairs.join("&")
     end
 
+    def self.to_route_query(params)
+      pairs = []
+      params.each do |key, value|
+        next if value.nil?
+        pair = to_query_value(key.to_s, value)
+        pairs << pair unless pair.empty?
+      end
+      pairs = pairs.sort
+      pairs.join("&")
+    end
+
     def self.to_query_value(name, value)
       case value
       when Hash

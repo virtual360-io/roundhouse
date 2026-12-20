@@ -488,6 +488,201 @@ module ActionView
       end
       out
     end
+
+    DYNAMIC_INPUT_TYPES = {
+      "text_field" => "text",
+      "url_field" => "url",
+      "email_field" => "email",
+      "number_field" => "number",
+      "range_field" => "range",
+      "search_field" => "search",
+      "telephone_field" => "tel",
+      "color_field" => "color",
+      "datetime_local_field" => "datetime-local",
+      "hidden_field" => "hidden",
+      "password_field" => "password",
+      "file_field" => "file"
+    }.freeze
+
+    def self.form_field_name(model_name, field_str, multiple: false)
+      base = model_name.empty? ? field_str : "#{model_name}[#{field_str}]"
+      multiple ? "#{base}[]" : base
+    end
+
+    def self.form_field_id(id_prefix, model_name, field_str)
+      sanitized_obj = model_name.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+      sanitized_field = field_str.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+      parts = []
+      parts << id_prefix unless id_prefix.empty?
+      parts << sanitized_obj unless sanitized_obj.empty?
+      parts << sanitized_field unless sanitized_field.empty?
+      parts.join("_")
+    end
+
+    def self.form_opt_key?(opts, sym_key)
+      opts.key?(sym_key) || opts.key?(sym_key.to_s)
+    end
+
+    def self.form_opt_pop(opts, sym_key)
+      return opts.delete(sym_key) if opts.key?(sym_key)
+      opts.delete(sym_key.to_s)
+    end
+
+    def self.form_read_record_value(record, field_str)
+      # Never read from a Hash (e.g. `fields_for :credentials` where the nested
+      # object is a stored credentials Hash — Rails keeps those fields write-only
+      # and Hash methods like `#key`/`#size` are not form attributes).
+      return nil if record.nil? || record.is_a?(Hash)
+      sym = field_str.to_sym
+      return nil unless record.respond_to?(sym)
+      m = record.method(sym)
+      return nil unless m.arity == 0 || m.arity == -1
+      record.public_send(sym)
+    end
+
+    def self.form_builder_label_open(model_name, id_prefix, field, opts = {})
+      field_str = field.to_s
+      attrs = opts.is_a?(Hash) ? opts.dup : {}
+      unless form_opt_key?(attrs, :for)
+        attrs[:for] = form_field_id(id_prefix, model_name, field_str)
+      end
+      "<label#{render_attrs(attrs)}>"
+    end
+
+    def self.form_builder_field(method_name, model_name, id_prefix, record, field, rest_args = [])
+      field_str = field.to_s
+      case method_name
+      when "label"
+        text = nil
+        opts = {}
+        if rest_args.length >= 2 && rest_args[1].is_a?(Hash)
+          text = rest_args[0]
+          opts = rest_args[1].dup
+        elsif rest_args.length == 1
+          if rest_args[0].is_a?(Hash)
+            opts = rest_args[0].dup
+          else
+            text = rest_args[0]
+          end
+        end
+        unless form_opt_key?(opts, :for)
+          opts[:for] = form_field_id(id_prefix, model_name, field_str)
+        end
+        label_text = text.nil? ? ActiveSupport.humanize(field_str) : text.to_s
+        rendered_text = html_safe_value?(text) ? label_text : html_escape(label_text)
+        "<label#{render_attrs(opts)}>#{rendered_text}</label>"
+      when "text_area"
+        opts = rest_args.last.is_a?(Hash) ? rest_args.last.dup : {}
+        has_val = form_opt_key?(opts, :value)
+        val = has_val ? form_opt_pop(opts, :value) : form_read_record_value(record, field_str)
+        opts[:name] = form_field_name(model_name, field_str) unless form_opt_key?(opts, :name)
+        opts[:id] = form_field_id(id_prefix, model_name, field_str) unless form_opt_key?(opts, :id)
+        body = val.nil? ? "" : html_escape(val.to_s)
+        "<textarea#{render_attrs(opts)}>\n#{body}</textarea>"
+      when "select"
+        choices = rest_args[0]
+        options = rest_args[1].is_a?(Hash) ? rest_args[1].dup : {}
+        html_opts = rest_args[2].is_a?(Hash) ? rest_args[2].dup : {}
+        selected = form_opt_key?(options, :selected) ? form_opt_pop(options, :selected) : form_read_record_value(record, field_str)
+        disabled_opt = form_opt_pop(options, :disabled)
+        include_blank = form_opt_pop(options, :include_blank)
+        prompt = form_opt_pop(options, :prompt)
+        include_hidden = form_opt_key?(options, :include_hidden) ? form_opt_pop(options, :include_hidden) : true
+        multiple = !!(html_opts[:multiple] || html_opts["multiple"])
+        html_opts[:name] = form_field_name(model_name, field_str, multiple: multiple) unless form_opt_key?(html_opts, :name)
+        html_opts[:id] = form_field_id(id_prefix, model_name, field_str) unless form_opt_key?(html_opts, :id)
+        out = +""
+        if multiple && include_hidden
+          name_val = html_opts[:name] || html_opts["name"]
+          out << "<input name=\"" << html_escape(name_val.to_s) << "\" type=\"hidden\" value=\"\" autocomplete=\"off\" />"
+        end
+        out << "<select" << render_attrs(html_opts) << ">"
+        if prompt && (selected.nil? || selected.to_s.empty?)
+          prompt_text = prompt == true ? "Please select" : prompt.to_s
+          out << "<option value=\"\">" << html_escape(prompt_text) << "</option>"
+        end
+        if include_blank
+          blank_text = include_blank == true ? "" : html_escape(include_blank.to_s)
+          out << "<option value=\"\" label=\" \">" << blank_text << "</option>"
+        end
+        if choices.is_a?(String)
+          out << choices
+        elsif choices.respond_to?(:each)
+          selected_list = selected.is_a?(Array) ? selected.map(&:to_s) : nil
+          disabled_list = disabled_opt.is_a?(Array) ? disabled_opt.map(&:to_s) : nil
+          choices.each do |item|
+            if item.is_a?(Array)
+              opt_text = item[0]
+              opt_val = item.length > 1 ? item[1] : item[0]
+              opt_attrs = item[2].is_a?(Hash) ? item[2].dup : {}
+            else
+              opt_text = item
+              opt_val = item
+              opt_attrs = {}
+            end
+            val_str = opt_val.to_s
+            is_selected = selected_list ? selected_list.include?(val_str) : (!selected.nil? && val_str == selected.to_s)
+            is_disabled = disabled_list ? disabled_list.include?(val_str) : (!disabled_opt.nil? && val_str == disabled_opt.to_s)
+            out << "<option"
+            out << " selected=\"selected\"" if is_selected
+            out << " disabled=\"disabled\"" if is_disabled
+            out << " value=\"" << html_escape(val_str) << "\""
+            out << render_attrs(opt_attrs) unless opt_attrs.empty?
+            out << ">" << html_escape(opt_text.to_s) << "</option>"
+          end
+        end
+        out << "</select>"
+        out
+      when "check_box"
+        opts = rest_args[0].is_a?(Hash) ? rest_args[0].dup : {}
+        checked_value = (rest_args.length > 1 ? rest_args[1] : "1").to_s
+        unchecked_value = rest_args.length > 2 ? rest_args[2] : "0"
+        include_hidden = form_opt_key?(opts, :include_hidden) ? form_opt_pop(opts, :include_hidden) : true
+        name = form_opt_key?(opts, :name) ? (opts[:name] || opts["name"]) : form_field_name(model_name, field_str)
+        opts[:name] = name unless form_opt_key?(opts, :name)
+        opts[:id] = form_field_id(id_prefix, model_name, field_str) unless form_opt_key?(opts, :id)
+        opts[:type] = "checkbox"
+        opts[:value] = checked_value
+        unless form_opt_key?(opts, :checked)
+          v = form_read_record_value(record, field_str)
+          opts[:checked] = "checked" if v == true || v.to_s == checked_value || (checked_value == "1" && v == 1)
+        end
+        out = +""
+        if include_hidden && !unchecked_value.nil?
+          out << "<input name=\"" << html_escape(name.to_s) << "\" type=\"hidden\" value=\"" << html_escape(unchecked_value.to_s) << "\" autocomplete=\"off\" />"
+        end
+        out << "<input" << render_attrs(opts) << " />"
+        out
+      when "radio_button"
+        tag_value = rest_args[0].to_s
+        opts = rest_args[1].is_a?(Hash) ? rest_args[1].dup : {}
+        opts[:type] = "radio"
+        opts[:value] = tag_value
+        opts[:name] = form_field_name(model_name, field_str) unless form_opt_key?(opts, :name)
+        unless form_opt_key?(opts, :id)
+          sanitized_val = tag_value.downcase.gsub(/\s/, "_").gsub(/[^-\w]/, "")
+          opts[:id] = "#{form_field_id(id_prefix, model_name, field_str)}_#{sanitized_val}"
+        end
+        unless form_opt_key?(opts, :checked)
+          v = form_read_record_value(record, field_str)
+          opts[:checked] = "checked" if !v.nil? && v.to_s == tag_value
+        end
+        "<input#{render_attrs(opts)} />"
+      else
+        input_type = DYNAMIC_INPUT_TYPES[method_name]
+        return "" unless input_type
+        opts = rest_args.last.is_a?(Hash) ? rest_args.last.dup : {}
+        valueless = (method_name == "password_field" || method_name == "file_field")
+        has_val = form_opt_key?(opts, :value)
+        val = has_val ? form_opt_pop(opts, :value) : (valueless ? nil : form_read_record_value(record, field_str))
+        opts[:type] = input_type unless form_opt_key?(opts, :type)
+        opts[:value] = val.to_s unless val.nil?
+        multiple = !!(opts[:multiple] || opts["multiple"]) && method_name == "file_field"
+        opts[:name] = form_field_name(model_name, field_str, multiple: multiple) unless form_opt_key?(opts, :name)
+        opts[:id] = form_field_id(id_prefix, model_name, field_str) unless form_opt_key?(opts, :id)
+        "<input#{render_attrs(opts)} />"
+      end
+    end
   end
 
   # Mixed into every `Views::*` module on CRuby so runtime `render(...)`

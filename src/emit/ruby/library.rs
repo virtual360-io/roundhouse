@@ -9532,6 +9532,39 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
         // This stayed invisible for as long as `@id` was boxed — a poly
         // interpolates into a path either way. Pinning it (da9c5d89) is
         // what made the contradiction reachable.
+        // When a text route segment (`wants_str_here`) matched a model ONLY by
+        // Signal (3)'s bare-name heuristic (`@tag` / `tag` matching a `Tag`
+        // model, with no positive model type or local-record provenance), a
+        // runtime String such as `@tag = Card.normalize_tag(params[:tag])` can
+        // occupy that name. Route it through `ActiveSupport.to_param(arg)` so
+        // records still answer `to_param` (`id.to_s` or custom slug) while
+        // plain Strings pass through without calling `.id`.
+        let is_bare_name_record_guess = |e: &Expr| -> bool {
+            !matches!(e.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if sig.all_models.contains(id.0.as_str()))
+                && match &*e.node {
+                    ExprNode::Ivar { .. } => true,
+                    ExprNode::Var { name, .. } => !sig.local_records.contains_key(name.as_str()),
+                    _ => false,
+                }
+        };
+        let name_guess_only = wants_str_here && is_bare_name_record_guess(arg);
+        if name_guess_only {
+            let span = arg.span;
+            let inner = std::mem::replace(arg, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+            let mut to_param = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+                    method: Symbol::from("to_param"),
+                    args: vec![inner],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            to_param.ty = Some(crate::ty::Ty::Str);
+            *arg = to_param;
+            continue;
+        }
         project_record_arg(arg, &model, sig, wants_str_here);
     }
     // A POSITIONAL empty hash (`new_mod_reparent_path({}, id: …)`) is
@@ -9557,7 +9590,49 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
             if let ExprNode::Hash { entries, kwargs: true } = &mut *last.node {
                 for (k, v) in entries.iter_mut() {
                     if let Some(model) = arg_record_model(v, sig) {
-                        project_record_arg(v, &model, sig, false);
+                        let name_guess_only = !matches!(v.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if sig.all_models.contains(id.0.as_str()))
+                            && match &*v.node {
+                                ExprNode::Ivar { .. } => true,
+                                ExprNode::Var { name, .. } => !sig.local_records.contains_key(name.as_str()),
+                                _ => false,
+                            };
+                        if name_guess_only {
+                            let span = v.span;
+                            let inner = std::mem::replace(v, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+                            let nil_check = Expr::new(
+                                span,
+                                ExprNode::Send {
+                                    recv: Some(inner.clone()),
+                                    method: Symbol::from("nil?"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                },
+                            );
+                            let mut to_param = Expr::new(
+                                span,
+                                ExprNode::Send {
+                                    recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+                                    method: Symbol::from("to_param"),
+                                    args: vec![inner],
+                                    block: None,
+                                    parenthesized: true,
+                                },
+                            );
+                            to_param.ty = Some(crate::ty::Ty::Str);
+                            let mut guarded = Expr::new(
+                                span,
+                                ExprNode::If {
+                                    cond: nil_check,
+                                    then_branch: Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil }),
+                                    else_branch: to_param,
+                                },
+                            );
+                            guarded.ty = Some(crate::ty::Ty::Union { variants: vec![crate::ty::Ty::Str, crate::ty::Ty::Nil].into() });
+                            *v = guarded;
+                        } else {
+                            project_record_arg(v, &model, sig, false);
+                        }
                     } else {
                         // An `id` / `*_id` key is Integer by name, but the
                         // helper declares it `String?` once a slug record
@@ -14110,7 +14185,41 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
     let mut picked = app_extension_calls(lc, app, classes);
     picked.extend(gem_include_macro_calls(lc));
     picked.extend(lc.unknown_calls.iter().filter(|call| inherited_class_method_call(app, classes, lc, call)));
+    if super::expr::carries_body_statements()
+        && app.queue_adapter.as_deref() != Some("sidekiq")
+        && is_active_job_subclass(lc, classes)
+    {
+        picked.extend(lc.unknown_calls.iter().filter(|call| {
+            matches!(
+                &*call.node,
+                ExprNode::Send { recv: None, method, .. }
+                    if matches!(method.as_str(), "discard_on" | "retry_on")
+            )
+        }));
+    }
     lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
+}
+
+fn is_active_job_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
+    if lc.is_module {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut parent = lc.parent.as_ref().map(|p| p.0.as_str());
+    while let Some(name) = parent {
+        if name == "ActiveJob::Base" {
+            return true;
+        }
+        if !visited.insert(name) {
+            return false;
+        }
+        parent = classes
+            .iter()
+            .find(|c| c.name.0.as_str() == name)
+            .and_then(|c| c.parent.as_ref())
+            .map(|p| p.0.as_str());
+    }
+    false
 }
 
 /// A class-body call of `lc` that isn't written back but that a pass models, so it isn't dropped.

@@ -299,6 +299,12 @@ pub struct ViewLowerCtx<'a> {
     /// opts in with [`ViewLowerCtx::observe_form_with_entry`].
     form_with_entry: bool,
     app_has_custom_any: bool,
+    /// See the ViewCtx field of the same name. On for the Ruby/JRuby
+    /// targets (`app.native_object_extend`), where `ActionView::ViewHelpers`
+    /// can render a form builder field whose field name is computed at
+    /// render time (`form.label "credentials_#{field.key}"`,
+    /// `cred.text_field field.key.to_sym`).
+    dynamic_form_fields: bool,
     model_param_keys: std::rc::Rc<crate::det::HashMap<String, String>>,
 }
 
@@ -403,6 +409,7 @@ impl<'a> ViewLowerCtx<'a> {
             nested_attributes: std::rc::Rc::new(crate::lower::view::nested_attribute_associations(app)),
             form_with_entry: false,
             app_has_custom_any: app_has_custom_any(app),
+            dynamic_form_fields: app.native_object_extend,
         }
     }
 
@@ -413,6 +420,11 @@ impl<'a> ViewLowerCtx<'a> {
     /// site, and the strict targets have neither the class nor mocha.
     pub fn observe_form_with_entry(mut self) -> Self {
         self.form_with_entry = true;
+        self
+    }
+
+    pub fn with_dynamic_form_fields(mut self, on: bool) -> Self {
+        self.dynamic_form_fields = on;
         self
     }
 
@@ -1010,6 +1022,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         nested_attributes: lx.nested_attributes.clone(),
         form_with_entry: lx.form_with_entry,
         app_has_custom_any: lx.app_has_custom_any,
+        dynamic_form_fields: lx.dynamic_form_fields,
         model_param_keys: lx.model_param_keys.clone(),
         stylesheets: app.stylesheets.clone(),
         lexxy: app.gem_lock.as_ref().is_some_and(|lock| lock.has("lexxy")),
@@ -6369,6 +6382,9 @@ pub(super) struct ViewCtx {
     /// without defining `def empty?`; keeps untyped `x.any?` calls from
     /// being rewritten to `!x.empty?`.
     pub(super) app_has_custom_any: bool,
+    /// Render form-builder fields with a runtime-computed field name via
+    /// `ActionView::ViewHelpers.form_builder_field` (CRuby/JRuby only).
+    pub(super) dynamic_form_fields: bool,
     pub(super) model_param_keys: std::rc::Rc<crate::det::HashMap<String, String>>,
     /// Stylesheet logical names ingested from `app/assets/stylesheets/`
     /// + `app/assets/builds/`. Used by the `stylesheet_link_tag(:app,

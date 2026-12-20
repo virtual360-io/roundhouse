@@ -52,15 +52,30 @@ pub(crate) fn column_default(
     }
     let (name, ty, options) = match markers::attribute_api_decl(args) {
         Some(decl) => (decl.name.clone(), decl.ty.cloned(), decl.options?),
-        // Not refused for a String default with no type, as a virtual attribute is: the column's type casts it.
+        // Not refused for a String default with no type or a constant/expression
+        // default: the column's type casts it and `readable` validates it below.
         None => match args.as_slice() {
             [name, options] => match &*name.node {
                 ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => (value.clone(), None, options),
                 _ => return None,
             },
+            [name, ty, options] => match (&*name.node, &*ty.node) {
+                (
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value: name } },
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value: ty } },
+                ) => (name.clone(), Some(ty.clone()), options),
+                _ => return None,
+            },
             _ => return None,
         },
     };
+    let setter = format!("{}=", name.as_str());
+    if body.iter().any(|item| {
+        matches!(item, ModelBodyItem::Method { method, .. }
+            if method.name.as_str() == setter && method.receiver == crate::dialect::MethodReceiver::Instance)
+    }) {
+        return None;
+    }
     let column = table.columns.iter().find(|c| c.name == name)?;
     // A temporal column only where the caller formats the default (the model's own constructor,
     // `temporal_ok`): the STI subclass path stores it raw, where it would reach the column unformatted.
@@ -68,7 +83,7 @@ pub(crate) fn column_default(
     if (temporal && !temporal_ok) || enums.contains_key(&name) || ty.is_some_and(|ty| !markers::attribute_matches_column(ty.as_str(), column)) {
         return None;
     }
-    let default = markers::attribute_api_default(options)??;
+    let default = column_default_option(options)??;
     // Not a literal of another type (`"12"` over an integer column): the subclass path writes it uncast.
     if let ExprNode::Lit { value } = &*default.node
         && !literal_fits(value, &column.col_type)
@@ -76,6 +91,31 @@ pub(crate) fn column_default(
         return None;
     }
     readable(&default, class_methods).then_some((name, default))
+}
+
+/// Extract the `default:` expression from an `attribute` options Hash for a
+/// schema-backed column. Extends `markers::attribute_api_default` (literals and
+/// zero-arg lambdas) to also accept constant and expression defaults such as
+/// `default: DEFAULT_WIP` or `default: KINDS.keys.first`, which `readable`
+/// then validates.
+fn column_default_option(options: &Expr) -> Option<Option<Expr>> {
+    if let Some(found) = markers::attribute_api_default(options) {
+        return Some(found);
+    }
+    let ExprNode::Hash { entries, .. } = &*options.node else { return None };
+    let entries: Vec<&(Expr, Expr)> = entries
+        .iter()
+        .filter(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == markers::PARENT_ACCESSORS))
+        .collect();
+    let [(key, value)] = entries.as_slice() else { return None };
+    if !matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "default") {
+        return None;
+    }
+    // Lambdas with parameters stay rejected; non-lambda expressions proceed to `readable`.
+    if matches!(&*value.node, ExprNode::Lambda { .. }) {
+        return None;
+    }
+    Some(Some(value.clone()))
 }
 
 /// Whether a literal default is already a value of the column's type.

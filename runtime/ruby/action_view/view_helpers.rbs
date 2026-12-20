@@ -70,6 +70,8 @@ module ActionView
     def self.to_query: (Hash[Symbol, untyped] params) -> String
     def self.to_query_pairs: (Hash[Symbol, untyped] params, String namespace) -> String
     def self.to_query_value: (String name, untyped value) -> String
+    def self.to_route_query: (Hash[Symbol, untyped] params) -> String
+    def self.to_query_pairs_impl: (Hash[Symbol, untyped] params, String namespace, bool omit_nil) -> String
     def self.button_to_attr_escape: (String s) -> String
     def self.button_to_params_opt: (Hash[Symbol, untyped] opts) -> String
     def self.url_for_path: (String path) -> String
