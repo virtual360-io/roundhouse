@@ -749,26 +749,18 @@ module ActiveRecord
       Connection.shared.data_source_exists?(table_name)
     end
 
-    def self.ignored_columns
-      []
-    end
-
     def self.column_names
-      ignored = ignored_columns
-      names = Connection.shared.select_rows("PRAGMA table_info(#{Connection.shared.quote(table_name)})").map { |row| row[1].to_s }
-      ignored.empty? ? names : names.reject { |name| ignored.include?(name) }
+      Connection.shared.select_rows("PRAGMA table_info(#{Connection.shared.quote(table_name)})").map { |row| row[1].to_s }
     end
 
     # Rails' `columns`: each of the table's columns, with whether it may be null (Doorkeeper's `secret_required?`).
     def self.columns
-      columns_hash.values
+      SchemaCache.new.columns_hash(table_name).values
     end
 
     # Rails' `columns_hash`, by column name (aasm's `columns_hash[column_name].type`).
     def self.columns_hash
-      ignored = ignored_columns
-      cols = SchemaCache.new.columns_hash(table_name)
-      ignored.empty? ? cols : cols.reject { |name, _col| ignored.include?(name) }
+      SchemaCache.new.columns_hash(table_name)
     end
 
     # Rails' `attribute_names`: the record's attributes as Strings, its table's columns less those a partial `select` left out,

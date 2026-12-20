@@ -781,6 +781,33 @@ module ActiveRecord
     end
     private :_cast_dirty_temporal
 
+    # Rails' `ignored_columns` filtering for CRuby schema reflection
+    # (`column_names`, `columns`, `columns_hash`).
+    def self.ignored_columns
+      []
+    end
+
+    class << self
+      alias_method :_shared_column_names, :column_names
+      alias_method :_shared_columns_hash, :columns_hash
+    end
+
+    def self.column_names
+      ignored = ignored_columns
+      names = _shared_column_names
+      ignored.empty? ? names : names.reject { |name| ignored.include?(name) }
+    end
+
+    def self.columns_hash
+      ignored = ignored_columns
+      cols = _shared_columns_hash
+      ignored.empty? ? cols : cols.reject { |name, _col| ignored.include?(name) }
+    end
+
+    def self.columns
+      columns_hash.values
+    end
+
     # Rails' `attribute_in_database`: parse temporal columns' stored timestamp/date
     # strings into zoned `Time` / `Date` objects, matching `#slice` and column readers.
     def attribute_in_database(name)

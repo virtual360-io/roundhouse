@@ -2071,6 +2071,16 @@ pub fn synthesize_guarded_implicit_render(
     )
 }
 
+fn is_performed_call(e: &Expr) -> bool {
+    matches!(
+        &*e.node,
+        ExprNode::Send { recv, method, args, block: None, .. }
+            if method.as_str() == "performed?"
+                && args.is_empty()
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    )
+}
+
 /// True when a non-terminal `return` occurs inside a `begin ... ensure ... end`
 /// protected body (where running the default render before `return` would
 /// execute ahead of the `ensure` clause).
@@ -2079,6 +2089,9 @@ fn returns_inside_ensure(body: &Expr) -> bool {
         match &*e.node {
             ExprNode::Lambda { .. } => false,
             ExprNode::Return { value } => in_ensure_body && !contains_terminal(value),
+            ExprNode::If { cond, else_branch, .. } if is_performed_call(cond) => {
+                walk(else_branch, in_ensure_body)
+            }
             ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
                 let protected = in_ensure_body || ensure.is_some();
                 if walk(body, protected) {
@@ -2154,6 +2167,9 @@ fn returns_early(body: &Expr) -> bool {
     match &*body.node {
         ExprNode::Return { value } => !contains_terminal(value),
         ExprNode::Lambda { .. } => false,
+        ExprNode::If { cond, else_branch, .. } if is_performed_call(cond) => {
+            returns_early(else_branch)
+        }
         _ => {
             let mut found = false;
             body.node.for_each_child(&mut |c| found = found || returns_early(c));
@@ -2166,8 +2182,11 @@ fn returns_early(body: &Expr) -> bool {
 fn render_before_returns(body: &Expr, guarded: &Expr) -> Expr {
     let mut out = body.clone();
     fn walk(e: &mut Expr, guarded: &Expr) {
-        match &*e.node {
+        match &mut *e.node {
             ExprNode::Lambda { .. } => {}
+            ExprNode::If { cond, else_branch, .. } if is_performed_call(cond) => {
+                walk(else_branch, guarded);
+            }
             ExprNode::Return { value } if !contains_terminal(value) => {
                 let mut stmts = Vec::new();
                 if !matches!(&*value.node, ExprNode::Lit { value: Literal::Nil }) {
