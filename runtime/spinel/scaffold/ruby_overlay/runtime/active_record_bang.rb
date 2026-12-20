@@ -55,7 +55,9 @@ module ActiveRecord
 
     def self._escape_sql_bind(value)
       if value.is_a?(Array)
-        value.map { |v| _escape_sql_bind(v) }.join(", ")
+        value.empty? ? "NULL" : value.map { |v| _escape_sql_bind(v) }.join(", ")
+      elsif value.is_a?(ActiveRecord::Relation)
+        value.to_sql
       elsif value.is_a?(ActiveRecord::Base)
         ActiveRecord.adapter.escape_value(value._primary_key_value)
       else
@@ -64,20 +66,61 @@ module ActiveRecord
     end
 
     def self.sanitize_sql(statement)
-      return nil if statement.nil?
-      return statement.to_s unless statement.is_a?(Array)
+      return _shared_sanitize_sql(statement) unless statement.is_a?(Array)
       return "" if statement.empty?
       sql = statement[0].to_s
       if statement.length == 2 && statement[1].is_a?(Hash)
         return _sanitize_sql_named(sql, statement[1])
       end
-      _sanitize_sql_positional(sql, statement)
+      unless sql.ascii_only?
+        has_special = false
+        idx = 1
+        while idx < statement.length
+          v = statement[idx]
+          if v.is_a?(Array) || v.is_a?(ActiveRecord::Base) || v.is_a?(ActiveRecord::Relation)
+            has_special = true
+            break
+          end
+          idx += 1
+        end
+        return _shared_sanitize_sql(statement) unless has_special
+        return _sanitize_sql_positional_unicode(sql, statement)
+      end
+      out = +""
+      bind = 1
+      copied = 0
+      n = sql.bytesize
+      q = sql.index("?")
+      s = sql.index("'")
+      d = sql.index("\"")
+      while q
+        open = s && s < q ? s : nil
+        open = d if d && d < q && (open.nil? || d < open)
+        if open
+          close = sql.index(open == s ? "'" : "\"", open + 1)
+          break if close.nil?
+          from = close + 1
+          s = sql.index("'", from) if s && s < from
+          d = sql.index("\"", from) if d && d < from
+          q = sql.index("?", from) if q < from
+          next
+        end
+        out << sql.byteslice(copied, q - copied) if q > copied
+        if bind < statement.length
+          out << _escape_sql_bind(statement[bind])
+          bind += 1
+        end
+        copied = q + 1
+        q = sql.index("?", copied)
+      end
+      out << sql.byteslice(copied, n - copied) if copied < n
+      out.empty? ? "" : out
     end
     class << self
       alias_method :sanitize_sql_array, :sanitize_sql
     end
 
-    def self._sanitize_sql_positional(sql, statement)
+    def self._sanitize_sql_positional_unicode(sql, statement)
       out = +""
       bind = 1
       i = 0
@@ -943,7 +986,7 @@ module ActiveRecord
         if previous.nil?
           default_val = defaults.key?(key) ? defaults[key] : nil
           if default_val == ""
-            if value != ""
+            if !value.nil? && value != ""
               changes[key] = [nil, value]
             elsif !forced.nil? && forced.include?(key)
               changes[key] = [nil, value]
