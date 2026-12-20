@@ -81,17 +81,48 @@ if defined?(ActionController::CookieJar)
     end
 
     class Base
+      class InlineSafeBuffer < String
+        def concat_raw(value)
+          concat(value.to_s) unless value.nil?
+        end
+
+        def concat_escaped(value)
+          return if value.nil?
+          if value.respond_to?(:html_safe?) && value.html_safe?
+            concat(value.to_s)
+          else
+            concat(ActionView::ViewHelpers.html_escape(value.to_s))
+          end
+        end
+      end
+
+      class AutoescapingErbCompiler < ::ERB::Compiler
+        def add_insert_cmd(out, content)
+          if content.start_with?("=")
+            out.push("_erbout.concat_raw((#{content[1..]}))")
+          else
+            out.push("_erbout.concat_escaped((#{content}))")
+          end
+        end
+      end
+
+      def self._render_html_value(value)
+        return value.to_s if value.respond_to?(:html_safe?) && value.html_safe?
+        ActionView::ViewHelpers.html_escape(value.to_s)
+      end
+
       # Rails' `ApplicationController.render(inline: ..., locals: ..., assigns: ...)`
-      # for out-of-request template / fragment rendering.
+      # for out-of-request template / fragment rendering, matching Rails HTML
+      # autoescaping for `html:` and `inline:` ERB interpolations.
       def self.render(*args, inline: nil, plain: nil, html: nil, body: nil, locals: {}, assigns: {}, **_opts)
         return plain.to_s unless plain.nil?
-        return html.to_s unless html.nil?
+        return _render_html_value(html) unless html.nil?
         return body.to_s unless body.nil?
         source = inline
         if source.nil? && args.first.is_a?(Hash)
           h = args.first
           return h[:plain].to_s if h.key?(:plain)
-          return h[:html].to_s if h.key?(:html)
+          return _render_html_value(h[:html]) if h.key?(:html)
           return h[:body].to_s if h.key?(:body)
           source = h[:inline]
           locals = h[:locals] || locals
@@ -123,7 +154,12 @@ if defined?(ActionController::CookieJar)
         if locals.is_a?(Hash)
           locals.each { |k, v| b.local_variable_set(k.to_sym, v) }
         end
-        ERB.new(source.to_s, trim_mode: "-").result(b)
+        compiler = AutoescapingErbCompiler.new("-")
+        compiler.put_cmd = "_erbout.concat_raw"
+        compiler.pre_cmd = ["_erbout = ::ActionController::Base::InlineSafeBuffer.new"]
+        compiler.post_cmd = ["_erbout"]
+        compiled, = compiler.compile(source.to_s)
+        eval(compiled, b).to_s # rubocop:disable Security/Eval -- ERB template execution
       end
     end
   end

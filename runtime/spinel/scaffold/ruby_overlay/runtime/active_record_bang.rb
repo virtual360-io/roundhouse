@@ -1214,7 +1214,14 @@ module GlobalID
             bind
           end
         end
-        ActiveRecord::Base.sanitize_sql([sql.to_s] + values)
+        sql_s = sql.to_s
+        unless values.length == 1 && values[0].is_a?(Hash)
+          placeholders = sql_s.gsub(/'(?:''|[^'])*'|"(?:""|[^"])*"/, "").count("?")
+          if placeholders != values.length
+            raise ActiveRecord::StatementInvalid, "wrong number of bind variables (#{values.length} for #{placeholders}) in: #{sql_s}"
+          end
+        end
+        ActiveRecord::Base.sanitize_sql([sql_s] + values)
       end
       execute(query_sql)
     end

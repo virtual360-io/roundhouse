@@ -177,12 +177,18 @@ module ActionView
       source = do_sanitize ? sanitize(raw_text).to_s : raw_text
       list = Array(phrases).compact.reject { |p| p.respond_to?(:empty?) && p.empty? }
       return SafeString.new(source) if source.empty? || list.empty?
-      pattern = list.map { |p| p.is_a?(Regexp) ? p.source : Regexp.escape(p.to_s) }.join("|")
-      re = /(#{pattern})(?![^<]*?>)/i
-      highlighted = if block
-        source.gsub(re) { |match| block.call(match).to_s }
-      else
-        source.gsub(re, highlighter.to_s)
+      union = Regexp.union(list.map { |p| p.is_a?(Regexp) ? p : /#{Regexp.escape(p.to_s)}/i })
+      re = /(#{union})/
+      # Walk HTML tags vs text segments so plain `>` in text is never mistaken
+      # for a tag boundary while markup tags remain untouched.
+      highlighted = source.gsub(/(<[^>]*>)|([^<]+)/) do |seg|
+        if Regexp.last_match(1)
+          seg
+        elsif block
+          seg.gsub(re) { |match| block.call(match).to_s }
+        else
+          seg.gsub(re, highlighter.to_s)
+        end
       end
       SafeString.new(highlighted)
     end

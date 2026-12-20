@@ -144,17 +144,81 @@ class Wave20aTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "cookies.permanent options Hash and ApplicationController.render inline" do
+  test "cookies.permanent options Hash and ApplicationController.render autoescaping" do
     get "/cookies/write"
     assert_response :ok
     assert_equal "1", cookies["pref"]
 
-    rendered = ApplicationController.render(inline: "<span><%= label %></span>", locals: { label: "ok" })
-    assert_equal "<span>ok</span>", rendered
+    assert_equal "&lt;img src=x onerror=alert(1)&gt;", ApplicationController.render(html: "<img src=x onerror=alert(1)>")
+    assert_equal "<b>trusted</b>", ApplicationController.render(html: ActionView::ViewHelpers.raw("<b>trusted</b>"))
+    assert_equal "&lt;script&gt;x&lt;/script&gt;", ApplicationController.render({ html: "<script>x</script>" })
+
+    rendered = ApplicationController.render(
+      inline: "<span><%= label %></span><i><%= trusted %></i><p><%== raw_val %></p>",
+      locals: { label: "<img src=x onerror=alert(1)>", trusted: ActionView::ViewHelpers.raw("<b>safe</b>"), raw_val: "<em>raw</em>" }
+    )
+    assert_equal "<span>&lt;img src=x onerror=alert(1)&gt;</span><i><b>safe</b></i><p><em>raw</em></p>", rendered
+
+    # highlight preserves Regexp case-sensitivity and handles plain `>` text outside tags
+    assert_equal "foo <mark>Foo</mark> > bar", ActionView::ViewHelpers.highlight("foo Foo > bar", /Foo/, sanitize: false)
+    assert_equal "a > <mark>b</mark>", ActionView::ViewHelpers.highlight("a > b", "b", sanitize: false)
   end
 end
 "##,
         );
 
     app.run_test("test/models/wave20a_test.rb").assert_passes();
+}
+
+#[test]
+fn cruby_wave20a_matches_native_rails_oracle() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let oracle_lib = manifest_dir.join("tests/support/rails_oracle.rb");
+    let avail = std::process::Command::new("ruby")
+        .arg("-r")
+        .arg(&oracle_lib)
+        .arg("-e")
+        .arg(r#"puts(RailsOracle.available?("actionpack") && RailsOracle.available?("actionview"))"#)
+        .output()
+        .expect("spawn ruby oracle check");
+    if String::from_utf8_lossy(&avail.stdout).trim() != "true" {
+        return;
+    }
+    let script = r##"
+RailsOracle.activate("actionpack", "actionview", "activesupport")
+require "action_controller"
+require "action_view"
+helper = Object.new.extend(ActionView::Helpers::TextHelper)
+results = [
+  ActionController::Base.render(html: "<img src=x onerror=alert(1)>"),
+  ActionController::Base.render(html: "<b>trusted</b>".html_safe),
+  ActionController::Base.render(inline: "<span><%= label %></span><i><%= trusted %></i><p><%== raw_val %></p>", locals: { label: "<img src=x onerror=alert(1)>", trusted: "<b>safe</b>".html_safe, raw_val: "<em>raw</em>" }),
+  helper.highlight("a > b", "b", sanitize: false).to_s,
+  helper.highlight("foo Foo", /Foo/, sanitize: false).to_s,
+]
+puts results.join("\n")
+"##;
+    let out = std::process::Command::new("ruby")
+        .arg("-r")
+        .arg(&oracle_lib)
+        .arg("-e")
+        .arg(script)
+        .output()
+        .expect("run native Rails oracle");
+    assert!(
+        out.status.success(),
+        "native Rails oracle failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert_eq!(
+        expected,
+        vec![
+            "&lt;img src=x onerror=alert(1)&gt;",
+            "<b>trusted</b>",
+            "<span>&lt;img src=x onerror=alert(1)&gt;</span><i><b>safe</b></i><p><em>raw</em></p>",
+            "a > <mark>b</mark>",
+            "foo <mark>Foo</mark>",
+        ]
+    );
 }
