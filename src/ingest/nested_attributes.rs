@@ -517,6 +517,7 @@ pub(crate) fn expand(app: &mut App) {
 /// the declaration.
 pub(crate) fn expand_autosave(app: &mut App) {
     let sources = app.sources.clone();
+    let snapshot: Vec<Model> = app.models.clone();
     for model in &mut app.models {
         let body = std::mem::take(&mut model.body);
         let defined: Vec<String> = body
@@ -540,18 +541,20 @@ pub(crate) fn expand_autosave(app: &mut App) {
                     ingest_source(&src, &model.name)
                 }
                 ModelBodyItem::Association {
-                    assoc: crate::dialect::Association::BelongsTo { name, foreign_key, polymorphic: false, .. },
+                    assoc: crate::dialect::Association::BelongsTo { name, target, foreign_key, primary_key, polymorphic: false, .. },
                     ..
                 } if !defined.iter().any(|d| *d == format!("__autosave_{}_save", name.as_str()))
                     && declares_autosave(&sources, item.span()) =>
                 {
                     let skip_validate = declared_option(&sources, item.span(), "validate") == Some(false);
+                    let assoc_pk = crate::lower::scope_chain::association_primary_key(&snapshot, target, primary_key.as_ref());
                     let src = format!(
                         "class {}\n{}end\n",
                         model.name.0.as_str().replace("::", "__"),
                         belongs_to_autosave_source(
                             name.as_str(),
                             foreign_key.as_str(),
+                            assoc_pk.as_str(),
                             &humanize(name.as_str()),
                             skip_validate,
                         )
@@ -571,19 +574,19 @@ pub(crate) fn expand_autosave(app: &mut App) {
 /// The autosave half of a `belongs_to ..., autosave: true`: a loaded
 /// parent that is new or changed is validated with the owner (unless
 /// `validate: false`) and saved before the owner so the owner carries
-/// its id.
-fn belongs_to_autosave_source(name: &str, foreign_key: &str, human: &str, skip_validate: bool) -> String {
+/// its configured association key.
+fn belongs_to_autosave_source(name: &str, foreign_key: &str, assoc_pk: &str, human: &str, skip_validate: bool) -> String {
     let valid_block = if skip_validate {
         String::new()
     } else {
         let copied = copied_errors(name, human, "");
         format!(
-            "  def __autosave_{name}_valid\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    return if child.valid?\n    added = []\n{copied}  end\n\n  validate :__autosave_{name}_valid\n\n"
+            "  def __autosave_{name}_valid\n    return if @__autosave_{name}_validating\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    @__autosave_{name}_validating = true\n    begin\n      return if child.valid?\n      added = []\n{copied}    ensure\n      @__autosave_{name}_validating = false\n    end\n  end\n\n  validate :__autosave_{name}_valid\n\n"
         )
     };
     let save_call = if skip_validate { "save!(validate: false)" } else { "save!" };
     format!(
-        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.id if self.{foreign_key} != child.id\n  end\n\n  before_save :__autosave_{name}_save\n\n"
+        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.{assoc_pk} if self.{foreign_key} != child.{assoc_pk}\n  end\n\n  before_save :__autosave_{name}_save\n\n"
     )
 }
 

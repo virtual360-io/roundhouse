@@ -386,8 +386,15 @@ impl ParamsSpec {
             self.lookup_methods.contains(&Symbol::from(*method)))
     }
 
+    /// Non-destructive `merge(other_hash)` on the Ruby family uses the
+    /// value map so absent permitted scalars stay absent and carried
+    /// nested keys survive in the merged Hash.
+    fn merge_demand(&self) -> bool {
+        self.ruby_values && self.lookup_methods.contains(&Symbol::from("merge"))
+    }
+
     pub(crate) fn scalar_lookup(&self) -> bool {
-        (self.value_demand() || self.json_demand()) && self.lookup_allowed()
+        (self.value_demand() || self.json_demand() || self.merge_demand()) && self.lookup_allowed()
     }
 
     /// [`Self::scalar_lookup`] on value lookups alone, JSON demand aside.
@@ -1004,7 +1011,9 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     && !matches!(&*args[0].node, ExprNode::Hash { kwargs: true, .. })
                 {
                     // Non-destructive `params.merge(other_hash)` returns a merged Hash via `to_h`
-                    // without mutating or writing record fields, so it stays compatible with `value_map`.
+                    // without mutating or writing record fields, so it stays compatible with `value_map`
+                    // and opts into it on the Ruby family to preserve provided/nested keys.
+                    calls.push((class, method.clone()));
                 } else if matches!(method.as_str(), "merge" | "merge!"
                     | "reverse_merge" | "reverse_merge!" | "delete" | "[]=")
                     || (method.as_str().ends_with('=')

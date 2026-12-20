@@ -422,7 +422,8 @@ module ActiveRecord
       end
 
       def instantiate(row)
-        rec = new
+        rec = allocate
+        rec.__init_hydrated_dyn!
         meta_by_name = {}
         __dyn_columns_meta.each { |c| meta_by_name[c[:name]] = c }
         row.each do |k, v|
@@ -446,6 +447,15 @@ module ActiveRecord
         if attrs.is_a?(Hash)
           attrs.each { |k, v| @__dyn_attrs[k.to_s] = v }
         end
+      end
+
+      def __init_hydrated_dyn!
+        @errors = []
+        @error_details = []
+        @id_previously_changed = false
+        @persisted = false
+        @destroyed = false
+        @__dyn_attrs = {}
       end
 
       def __set_dyn_attr_raw(key, value)
@@ -516,6 +526,7 @@ module ActiveRecord
           cname = meta[:name]
           next if cname == pk
           next if only && !only.include?(cname)
+          next unless @__dyn_attrs.key?(cname)
           assignments << "#{Connection.quote_identifier(cname)} = #{conn.quote(self.class.__encode_dyn_value(meta, @__dyn_attrs[cname]))}"
         end
         return if assignments.empty?

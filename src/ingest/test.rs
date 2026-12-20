@@ -192,6 +192,7 @@ fn resolve_relative_migration_path(file: &str, rel: &str) -> Option<String> {
 }
 
 fn normalize_migration_path(raw: String) -> Option<String> {
+    let absolute = raw.starts_with('/');
     let mut stack: Vec<&str> = Vec::new();
     for seg in raw.split('/') {
         match seg {
@@ -204,8 +205,15 @@ fn normalize_migration_path(raw: String) -> Option<String> {
     }
     let joined = stack.join("/");
     let trimmed = joined.strip_suffix(".rb").unwrap_or(&joined);
-    if trimmed.starts_with("db/migrate/") && trimmed.len() > "db/migrate/".len() {
-        Some(trimmed.to_string())
+    let candidate = if trimmed.starts_with("db/migrate/") {
+        trimmed
+    } else if absolute && let Some(at) = trimmed.rfind("/db/migrate/") {
+        &trimmed[at + 1..]
+    } else {
+        return None;
+    };
+    if candidate.len() > "db/migrate/".len() {
+        Some(candidate.to_string())
     } else {
         None
     }
