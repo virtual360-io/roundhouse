@@ -35,11 +35,19 @@ end
 
 const RELATION_FILTER_CLASS: &str = r##"class ArticleRelationFilter
   def apply(relation, term)
-    relation.where(title: term)
+    query = relation
+    query.where(title: term)
   end
 
   def self.run_with_all(term)
     new.apply(Article.all, term).pluck(:id)
+  end
+end
+"##;
+
+const COUNT_PICKER_CLASS: &str = r##"class ArticleCountPicker
+  def apply(rows, _term)
+    rows.first(2)
   end
 end
 "##;
@@ -116,10 +124,11 @@ const WAVE18B_CONTROLLER: &str = r##"class Wave18bController < ApplicationContro
 
   def arel_arg_relation_and_counted
     rel_ids = ArticleRelationFilter.new.apply(Article.all, "keep-rel").pluck(:id)
+    picked = ArticleCountPicker.new.apply(Article.all, "ignored").size
     top_titles = take_two_records(Article.all).map(&:title)
     mixed_a = take_two_mixed(Article.all).size
     mixed_b = take_two_mixed([1, 2, 3]).size
-    render plain: "#{rel_ids.inspect}|#{top_titles.size}|#{mixed_a}|#{mixed_b}"
+    render plain: "#{rel_ids.inspect}|#{picked}|#{top_titles.size}|#{mixed_a}|#{mixed_b}"
   end
 
   private
@@ -173,6 +182,7 @@ fn cruby_wave18b_compiler_and_lowering_parity() {
         .write("lib/raw_lib_loader.rb", RAW_LIB_LOADER)
         .write("lib/raw_lib_loader/helper.rb", RAW_LIB_HELPER)
         .write("app/models/article_relation_filter.rb", RELATION_FILTER_CLASS)
+        .write("app/models/article_count_picker.rb", COUNT_PICKER_CLASS)
         .write("app/models/shown_list.rb", NON_AR_SHOWN_LIST)
         .edit(
             "app/models/article.rb",
@@ -229,7 +239,7 @@ raise "button_tag **attrs splat failed: #{html}" unless html.include?('<button n
 ctrl_arel = Wave18bController.new
 ActionController::Current.controller = ctrl_arel
 ctrl_arel.arel_arg_relation_and_counted
-raise "controller arel arg lowering failed: #{ctrl_arel.response_body}" unless ctrl_arel.response_body.to_s == "[#{a1.id}]|2|2|2"
+raise "controller arel arg lowering failed: #{ctrl_arel.response_body}" unless ctrl_arel.response_body.to_s == "[#{a1.id}]|2|2|2|2"
 
 # 6. Dynamic positional `render template, status:` AND polymorphic overridden `helper_method :area_flag?`
 ctrl2 = Wave18bController.new
@@ -275,4 +285,55 @@ puts "wave18b_compiler_ok"
         );
     run.assert_passes();
     assert_eq!(run.stdout, "wave18b_compiler_ok\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cruby_wave18b_lib_symlink_exclusions() {
+    use std::os::unix::fs::symlink;
+    use roundhouse::project::{self, BuildTarget};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "roundhouse_wave18b_lib_symlink_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let make_app = |sub: &str| {
+        let dir = tmp.join(sub);
+        std::fs::create_dir_all(dir.join("app/models")).unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(
+            dir.join("db/schema.rb"),
+            "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"items\" do |t|\n    t.string \"name\"\n  end\nend\n",
+        ).unwrap();
+        std::fs::write(dir.join("config/routes.rb"), "Rails.application.routes.draw do\nend\n").unwrap();
+        std::fs::write(dir.join("config/database.yml"), "production:\n  password: super_secret_db_pw\n").unwrap();
+        std::fs::write(dir.join("config/public_note.txt"), "safe note\n").unwrap();
+        std::fs::write(dir.join("out/leaked.txt"), "should not copy out\n").unwrap();
+        dir
+    };
+
+    // Case 1: `lib -> config` must exclude `config/database.yml` while keeping allowed files.
+    let app_cfg = make_app("lib_to_config");
+    symlink(app_cfg.join("config"), app_cfg.join("lib")).unwrap();
+    let app = roundhouse::ingest::ingest_app(&app_cfg).expect("ingest");
+    let emitted = project::target_files(&app, &app_cfg, BuildTarget::Ruby).expect("emit");
+    assert!(
+        !emitted.iter().any(|(p, _)| p == "lib/database.yml"),
+        "lib -> config must not emit lib/database.yml"
+    );
+
+    // Case 2: `lib -> out` must exclude the `out` directory root itself.
+    let app_out = make_app("lib_to_out");
+    symlink(app_out.join("out"), app_out.join("lib")).unwrap();
+    let app2 = roundhouse::ingest::ingest_app(&app_out).expect("ingest");
+    let emitted2 = project::target_files(&app2, &app_out, BuildTarget::Ruby).expect("emit");
+    assert!(
+        !emitted2.iter().any(|(p, _)| p == "lib/leaked.txt"),
+        "lib -> out must not emit files from out/"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

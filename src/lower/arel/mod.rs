@@ -78,17 +78,155 @@ pub fn rewrite_arel_in_expr_with_assocs(
 /// treatment as a builtin refiner (#558).
 /// Callee parameter slots whose bodies refine the received argument as an
 /// `ActiveRecord::Relation` (e.g. `def apply(relation, term); relation.where(...); end`),
-/// excluding slots where a callee invokes counted `first(n)`/`last(n)` terminals on an
-/// unrefined parameter (which requires an `Array` when the parameter is untyped).
+/// keyed by callee owner + receiver side + method name so two classes sharing a
+/// method name (`Filter#apply` refining vs `Other#apply` calling `rows.first(2)`)
+/// do not interfere.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct RelationArgCalleeSlots {
-    pub(crate) positional: crate::det::HashSet<(Symbol, usize)>,
-    pub(crate) keyword: crate::det::HashSet<(Symbol, Symbol)>,
+    pub(crate) positional: crate::det::HashSet<(ClassId, crate::dialect::MethodReceiver, Symbol, usize)>,
+    pub(crate) keyword: crate::det::HashSet<(ClassId, crate::dialect::MethodReceiver, Symbol, Symbol)>,
+    /// Every defined `(owner, side, method_name)` so an ancestor walk stops when
+    /// a resolved class overrides a method with a non-refining or counted body.
+    pub(crate) defined_methods: crate::det::HashSet<(ClassId, crate::dialect::MethodReceiver, Symbol)>,
+    /// Fallback when a call site's receiver owner cannot be resolved statically:
+    /// slots refined by at least one class and counted-only on none.
+    pub(crate) unambiguous_positional: crate::det::HashSet<(Symbol, usize)>,
+    pub(crate) unambiguous_keyword: crate::det::HashSet<(Symbol, Symbol)>,
+    /// Class/module -> ordered ancestor + included-module lookup chain (starting with itself).
+    pub(crate) ancestors: crate::det::HashMap<ClassId, Vec<ClassId>>,
+}
+
+impl RelationArgCalleeSlots {
+    fn is_empty(&self) -> bool {
+        self.positional.is_empty() && self.keyword.is_empty()
+    }
+
+    fn resolve_target(
+        recv: Option<&Expr>,
+        caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
+    ) -> Option<(ClassId, crate::dialect::MethodReceiver)> {
+        use crate::dialect::MethodReceiver;
+        match recv {
+            None => caller_ctx.map(|(owner, side)| (owner.clone(), side)),
+            Some(r) => match &*r.node {
+                ExprNode::SelfRef => caller_ctx.map(|(owner, side)| (owner.clone(), side)),
+                ExprNode::Const { path } => {
+                    let fqn: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+                    if fqn.is_empty() {
+                        None
+                    } else {
+                        Some((ClassId(Symbol::from(fqn.join("::").as_str())), MethodReceiver::Class))
+                    }
+                }
+                _ => {
+                    // 1. Statically typed receiver (`Ty::Class` or `Class | Nil`).
+                    if let Some(ty) = &r.ty {
+                        match ty {
+                            Ty::Class { id, .. } => return Some((id.clone(), MethodReceiver::Instance)),
+                            Ty::Union { variants } => {
+                                let mut found: Option<&ClassId> = None;
+                                let mut ok = true;
+                                for m in variants.iter() {
+                                    match m {
+                                        Ty::Nil => {}
+                                        Ty::Class { id, .. } if found.is_none() || found == Some(id) => {
+                                            found = Some(id);
+                                        }
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    if let Some(id) = found {
+                                        return Some((id.clone(), MethodReceiver::Instance));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // 2. Direct constructor call (`Filter.new(...).apply(...)`) even when untyped.
+                    if let ExprNode::Send { recv: Some(ctor_recv), method, .. } = &*r.node
+                        && method.as_str() == "new"
+                        && let ExprNode::Const { path } = &*ctor_recv.node
+                    {
+                        let fqn: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+                        if !fqn.is_empty() {
+                            return Some((ClassId(Symbol::from(fqn.join("::").as_str())), MethodReceiver::Instance));
+                        }
+                    }
+                    None
+                }
+            },
+        }
+    }
+
+    fn keeps_positional(
+        &self,
+        recv: Option<&Expr>,
+        method: &Symbol,
+        idx: usize,
+        caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
+    ) -> bool {
+        if let Some((owner, side)) = Self::resolve_target(recv, caller_ctx) {
+            if let Some(chain) = self.ancestors.get(&owner) {
+                for anc in chain {
+                    if self.positional.contains(&(anc.clone(), side, method.clone(), idx)) {
+                        return true;
+                    }
+                    if self.defined_methods.contains(&(anc.clone(), side, method.clone())) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            if self.positional.contains(&(owner.clone(), side, method.clone(), idx)) {
+                return true;
+            }
+            if self.defined_methods.contains(&(owner, side, method.clone())) {
+                return false;
+            }
+        }
+        self.unambiguous_positional.contains(&(method.clone(), idx))
+    }
+
+    fn keeps_keyword(
+        &self,
+        recv: Option<&Expr>,
+        method: &Symbol,
+        kw: &Symbol,
+        caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
+    ) -> bool {
+        if let Some((owner, side)) = Self::resolve_target(recv, caller_ctx) {
+            if let Some(chain) = self.ancestors.get(&owner) {
+                for anc in chain {
+                    if self.keyword.contains(&(anc.clone(), side, method.clone(), kw.clone())) {
+                        return true;
+                    }
+                    if self.defined_methods.contains(&(anc.clone(), side, method.clone())) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            if self.keyword.contains(&(owner.clone(), side, method.clone(), kw.clone())) {
+                return true;
+            }
+            if self.defined_methods.contains(&(owner, side, method.clone())) {
+                return false;
+            }
+        }
+        self.unambiguous_keyword.contains(&(method.clone(), kw.clone()))
+    }
 }
 
 /// Collect parameter slots across models, controllers, and library classes
 /// that consume a relation argument via relation refiners / finders / scopes.
 pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArgCalleeSlots {
+    use crate::dialect::MethodReceiver;
+
     let mut scopes: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for m in &app.models {
         for item in &m.body {
@@ -97,7 +235,7 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
                     scopes.insert(scope.name.clone());
                 }
                 crate::ModelBodyItem::Method { method, .. }
-                    if method.receiver == crate::dialect::MethodReceiver::Class =>
+                    if method.receiver == MethodReceiver::Class =>
                 {
                     scopes.insert(method.name.clone());
                 }
@@ -106,9 +244,61 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
         }
     }
 
-    let mut all_methods: Vec<(Symbol, Vec<Symbol>, Vec<Symbol>, &Expr)> = Vec::new();
+    // Build parent + included-module lookup chains so subclass/concern calls resolve to the definer.
+    let mut parents: crate::det::HashMap<ClassId, ClassId> = crate::det::HashMap::default();
+    let mut known_classes: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    for m in &app.models {
+        known_classes.insert(m.name.clone());
+        if let Some(p) = &m.parent {
+            parents.insert(m.name.clone(), p.clone());
+        }
+    }
+    for c in &app.controllers {
+        known_classes.insert(c.name.clone());
+        if let Some(p) = &c.parent {
+            parents.insert(c.name.clone(), p.clone());
+        }
+    }
+    for lc in &app.library_classes {
+        known_classes.insert(lc.name.clone());
+        if let Some(p) = &lc.parent {
+            parents.insert(lc.name.clone(), p.clone());
+        }
+    }
+    let mut included_by: crate::det::HashMap<ClassId, Vec<ClassId>> = crate::det::HashMap::default();
+    for (mod_id, includers) in app.includers_of_modules() {
+        for inc in includers {
+            included_by.entry(inc).or_default().push(mod_id.clone());
+        }
+    }
+    let mut ancestors: crate::det::HashMap<ClassId, Vec<ClassId>> = crate::det::HashMap::default();
+    for cls in &known_classes {
+        let mut chain = Vec::new();
+        let mut cur = Some(cls.clone());
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            if !chain.contains(&c) {
+                chain.push(c.clone());
+            }
+            if let Some(mods) = included_by.get(&c) {
+                for m in mods {
+                    if !chain.contains(m) {
+                        chain.push(m.clone());
+                    }
+                }
+            }
+            cur = parents.get(&c).cloned();
+        }
+        ancestors.insert(cls.clone(), chain);
+    }
+
+    let mut all_methods: Vec<(ClassId, MethodReceiver, Symbol, Vec<Symbol>, Vec<Symbol>, &Expr)> = Vec::new();
+    let mut defined_methods: crate::det::HashSet<(ClassId, MethodReceiver, Symbol)> =
+        crate::det::HashSet::default();
     fn push_method_def<'a>(
-        all: &mut Vec<(Symbol, Vec<Symbol>, Vec<Symbol>, &'a Expr)>,
+        owner: &ClassId,
+        all: &mut Vec<(ClassId, MethodReceiver, Symbol, Vec<Symbol>, Vec<Symbol>, &'a Expr)>,
+        defined: &mut crate::det::HashSet<(ClassId, MethodReceiver, Symbol)>,
         m: &'a crate::dialect::MethodDef,
     ) {
         let mut pos = Vec::new();
@@ -120,12 +310,13 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
                 pos.push(p.name.clone());
             }
         }
-        all.push((m.name.clone(), pos, kws, &m.body));
+        defined.insert((owner.clone(), m.receiver, m.name.clone()));
+        all.push((owner.clone(), m.receiver, m.name.clone(), pos, kws, &m.body));
     }
     for m in &app.models {
         for item in &m.body {
             if let crate::ModelBodyItem::Method { method, .. } = item {
-                push_method_def(&mut all_methods, method);
+                push_method_def(&m.name, &mut all_methods, &mut defined_methods, method);
             }
         }
     }
@@ -134,15 +325,16 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
             let mut pos: Vec<Symbol> = a.params.fields.iter().map(|(n, _)| n.clone()).collect();
             pos.extend(a.opt_params.iter().map(|(n, _)| n.clone()));
             let kws: Vec<Symbol> = a.kw_params.iter().map(|(n, _)| n.clone()).collect();
-            all_methods.push((a.name.clone(), pos, kws, &a.body));
+            defined_methods.insert((c.name.clone(), MethodReceiver::Instance, a.name.clone()));
+            all_methods.push((c.name.clone(), MethodReceiver::Instance, a.name.clone(), pos, kws, &a.body));
         }
         for m in c.class_methods() {
-            push_method_def(&mut all_methods, m);
+            push_method_def(&c.name, &mut all_methods, &mut defined_methods, m);
         }
     }
     for lc in &app.library_classes {
         for m in &lc.methods {
-            push_method_def(&mut all_methods, m);
+            push_method_def(&lc.name, &mut all_methods, &mut defined_methods, m);
         }
     }
 
@@ -167,14 +359,14 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
 
     fn collect_forwarded_param_uses(
         expr: &Expr,
-        pos_slots: &crate::det::HashSet<(Symbol, usize)>,
-        kw_slots: &crate::det::HashSet<(Symbol, Symbol)>,
+        caller_ctx: (&ClassId, MethodReceiver),
+        slots: &RelationArgCalleeSlots,
         out: &mut crate::det::HashSet<Symbol>,
     ) {
-        if let ExprNode::Send { method, args, .. } = &*expr.node {
+        if let ExprNode::Send { recv, method, args, .. } = &*expr.node {
             for (idx, arg) in args.iter().enumerate() {
                 if let ExprNode::Var { name, .. } = &*arg.node {
-                    if pos_slots.contains(&(method.clone(), idx)) {
+                    if slots.keeps_positional(recv.as_ref(), method, idx, Some(caller_ctx)) {
                         out.insert(name.clone());
                     }
                 } else if let ExprNode::Hash { entries, .. } = &*arg.node {
@@ -184,7 +376,7 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
                             ExprNode::Var { name, .. },
                         ) = (&*k.node, &*v.node)
                         {
-                            if kw_slots.contains(&(method.clone(), kw.clone())) {
+                            if slots.keeps_keyword(recv.as_ref(), method, kw, Some(caller_ctx)) {
                                 out.insert(name.clone());
                             }
                         }
@@ -192,59 +384,120 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
                 }
             }
         }
-        expr.node.for_each_child(&mut |c| collect_forwarded_param_uses(c, pos_slots, kw_slots, out));
+        expr.node.for_each_child(&mut |c| collect_forwarded_param_uses(c, caller_ctx, slots, out));
     }
 
-    let mut refined_pos: crate::det::HashSet<(Symbol, usize)> = crate::det::HashSet::default();
-    let mut refined_kw: crate::det::HashSet<(Symbol, Symbol)> = crate::det::HashSet::default();
-    let mut counted_only_pos: crate::det::HashSet<(Symbol, usize)> = crate::det::HashSet::default();
-    let mut counted_only_kw: crate::det::HashSet<(Symbol, Symbol)> = crate::det::HashSet::default();
+    let mut refined_pos: crate::det::HashSet<(ClassId, MethodReceiver, Symbol, usize)> =
+        crate::det::HashSet::default();
+    let mut refined_kw: crate::det::HashSet<(ClassId, MethodReceiver, Symbol, Symbol)> =
+        crate::det::HashSet::default();
+    let mut counted_only_pos: crate::det::HashSet<(ClassId, MethodReceiver, Symbol, usize)> =
+        crate::det::HashSet::default();
+    let mut counted_only_kw: crate::det::HashSet<(ClassId, MethodReceiver, Symbol, Symbol)> =
+        crate::det::HashSet::default();
 
-    for (mname, pos_params, kw_params, body) in &all_methods {
+    // Cache proven aliases per `(method_idx, param)` so both the initial pass and
+    // forwarding propagation follow unconditional parameter aliases (`query = rows; query.where(...)`).
+    let mut param_aliases: Vec<(Vec<Vec<Symbol>>, Vec<Vec<Symbol>>)> = Vec::with_capacity(all_methods.len());
+
+    for (owner, side, mname, pos_params, kw_params, body) in &all_methods {
         let mut refined = RefinedNames::default();
         collect_relation_refined_names(body, &scopes, &mut refined);
         let mut counted_vars = crate::det::HashSet::default();
         let mut relation_counted_vars = crate::det::HashSet::default();
         collect_counted_terminal_vars(body, &mut counted_vars, &mut relation_counted_vars);
 
+        let mut pos_alias_lists = Vec::with_capacity(pos_params.len());
         for (pos_idx, pname) in pos_params.iter().enumerate() {
-            let is_ref = refined.always.contains(pname)
-                || refined.by_scope.contains_key(pname)
-                || relation_counted_vars.contains(pname);
+            let aliases = crate::analyze::relation_params::aliases_of(body, pname)
+                .unwrap_or_else(|| vec![pname.clone()]);
+            let is_ref = aliases.iter().any(|a| {
+                refined.always.contains(a)
+                    || refined.by_scope.contains_key(a)
+                    || relation_counted_vars.contains(a)
+            });
+            let is_counted = aliases.iter().any(|a| counted_vars.contains(a));
             if is_ref {
-                refined_pos.insert((mname.clone(), pos_idx));
-            } else if counted_vars.contains(pname) {
-                counted_only_pos.insert((mname.clone(), pos_idx));
+                refined_pos.insert((owner.clone(), *side, mname.clone(), pos_idx));
+            } else if is_counted {
+                counted_only_pos.insert((owner.clone(), *side, mname.clone(), pos_idx));
             }
+            pos_alias_lists.push(aliases);
         }
+        let mut kw_alias_lists = Vec::with_capacity(kw_params.len());
         for pname in kw_params {
-            let is_ref = refined.always.contains(pname)
-                || refined.by_scope.contains_key(pname)
-                || relation_counted_vars.contains(pname);
+            let aliases = crate::analyze::relation_params::aliases_of(body, pname)
+                .unwrap_or_else(|| vec![pname.clone()]);
+            let is_ref = aliases.iter().any(|a| {
+                refined.always.contains(a)
+                    || refined.by_scope.contains_key(a)
+                    || relation_counted_vars.contains(a)
+            });
+            let is_counted = aliases.iter().any(|a| counted_vars.contains(a));
             if is_ref {
-                refined_kw.insert((mname.clone(), pname.clone()));
-            } else if counted_vars.contains(pname) {
-                counted_only_kw.insert((mname.clone(), pname.clone()));
+                refined_kw.insert((owner.clone(), *side, mname.clone(), pname.clone()));
+            } else if is_counted {
+                counted_only_kw.insert((owner.clone(), *side, mname.clone(), pname.clone()));
             }
+            kw_alias_lists.push(aliases);
         }
+        param_aliases.push((pos_alias_lists, kw_alias_lists));
     }
+
+    let build_unambiguous = |
+        r_pos: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol, usize)>,
+        r_kw: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol, Symbol)>,
+        c_pos: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol, usize)>,
+        c_kw: &crate::det::HashSet<(ClassId, MethodReceiver, Symbol, Symbol)>,
+    | {
+        let mut u_pos: crate::det::HashSet<(Symbol, usize)> =
+            r_pos.iter().map(|(_, _, m, idx)| (m.clone(), *idx)).collect();
+        for (_, _, m, idx) in c_pos {
+            u_pos.remove(&(m.clone(), *idx));
+        }
+        let mut u_kw: crate::det::HashSet<(Symbol, Symbol)> =
+            r_kw.iter().map(|(_, _, m, kw)| (m.clone(), kw.clone())).collect();
+        for (_, _, m, kw) in c_kw {
+            u_kw.remove(&(m.clone(), kw.clone()));
+        }
+        (u_pos, u_kw)
+    };
 
     // Propagate forwarding helpers (`def outer(scope); inner(scope); end`) up to 4 hops.
     for _ in 0..4 {
+        let (u_pos, u_kw) = build_unambiguous(&refined_pos, &refined_kw, &counted_only_pos, &counted_only_kw);
+        let snapshot = RelationArgCalleeSlots {
+            positional: refined_pos.clone(),
+            keyword: refined_kw.clone(),
+            defined_methods: defined_methods.clone(),
+            unambiguous_positional: u_pos,
+            unambiguous_keyword: u_kw,
+            ancestors: ancestors.clone(),
+        };
         let mut grew = false;
-        for (mname, pos_params, kw_params, body) in &all_methods {
+        for ((owner, side, mname, pos_params, kw_params, body), (pos_aliases, kw_aliases)) in
+            all_methods.iter().zip(param_aliases.iter())
+        {
             let mut forwarded = crate::det::HashSet::default();
-            collect_forwarded_param_uses(body, &refined_pos, &refined_kw, &mut forwarded);
+            collect_forwarded_param_uses(body, (owner, *side), &snapshot, &mut forwarded);
             if forwarded.is_empty() {
                 continue;
             }
-            for (pos_idx, pname) in pos_params.iter().enumerate() {
-                if forwarded.contains(pname) && refined_pos.insert((mname.clone(), pos_idx)) {
+            for (pos_idx, _pname) in pos_params.iter().enumerate() {
+                let key = (owner.clone(), *side, mname.clone(), pos_idx);
+                if !counted_only_pos.contains(&key)
+                    && pos_aliases[pos_idx].iter().any(|a| forwarded.contains(a))
+                    && refined_pos.insert(key)
+                {
                     grew = true;
                 }
             }
-            for pname in kw_params {
-                if forwarded.contains(pname) && refined_kw.insert((mname.clone(), pname.clone())) {
+            for (kw_idx, pname) in kw_params.iter().enumerate() {
+                let key = (owner.clone(), *side, mname.clone(), pname.clone());
+                if !counted_only_kw.contains(&key)
+                    && kw_aliases[kw_idx].iter().any(|a| forwarded.contains(a))
+                    && refined_kw.insert(key)
+                {
                     grew = true;
                 }
             }
@@ -260,10 +513,16 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
     for slot in &counted_only_kw {
         refined_kw.remove(slot);
     }
+    let (unambiguous_positional, unambiguous_keyword) =
+        build_unambiguous(&refined_pos, &refined_kw, &counted_only_pos, &counted_only_kw);
 
     RelationArgCalleeSlots {
         positional: refined_pos,
         keyword: refined_kw,
+        defined_methods,
+        unambiguous_positional,
+        unambiguous_keyword,
+        ancestors,
     }
 }
 
@@ -284,6 +543,7 @@ pub(crate) fn rewrite_arel_in_expr_with_ruby_values(
         ruby_read_values,
         scopes,
         &RelationArgCalleeSlots::default(),
+        None,
         visitor,
     )
 }
@@ -296,6 +556,7 @@ pub(crate) fn rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
     ruby_read_values: Option<&StringEnums>,
     scopes: &crate::det::HashSet<crate::ident::Symbol>,
     relation_arg_slots: &RelationArgCalleeSlots,
+    caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
     visitor: SqliteVisitor,
 ) -> bool {
     // Names (ivars/locals) the body later refines with relation-chain
@@ -315,6 +576,7 @@ pub(crate) fn rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
         ruby_read_values,
         scopes,
         relation_arg_slots,
+        caller_ctx,
         visitor,
     );
     // Both call sites hand us a METHOD BODY, and a body that is a
@@ -911,6 +1173,7 @@ fn rewrite_arel_inner(
     ruby_read_values: Option<&StringEnums>,
     scopes: &crate::det::HashSet<crate::ident::Symbol>,
     relation_arg_slots: &RelationArgCalleeSlots,
+    caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
     visitor: SqliteVisitor,
 ) -> bool {
     if let ExprNode::Assign { target, value } = expr.node.as_ref() {
@@ -972,9 +1235,9 @@ fn rewrite_arel_inner(
         let ExprNode::Send { recv: Some(recv), args, .. } = &mut *expr.node else {
             unreachable!("matched Send with recv above");
         };
-        changed |= rewrite_arel_spine_args(recv, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+        changed |= rewrite_arel_spine_args(recv, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         for a in args {
-            changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         return changed;
     }
@@ -990,9 +1253,9 @@ fn rewrite_arel_inner(
             || branch_is_unlifted_relation(else_branch, schema, registry, assocs, scopes);
         if mixed {
             let mut changed = normalized;
-            changed |= rewrite_arel_inner(cond, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
-            changed |= rewrite_arel_branch_keeping_relation(then_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
-            changed |= rewrite_arel_branch_keeping_relation(else_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_inner(cond, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
+            changed |= rewrite_arel_branch_keeping_relation(then_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
+            changed |= rewrite_arel_branch_keeping_relation(else_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
             return changed;
         }
     }
@@ -1002,12 +1265,12 @@ fn rewrite_arel_inner(
             .any(|arm| branch_is_unlifted_relation(&arm.body, schema, registry, assocs, scopes));
         if mixed {
             let mut changed = normalized;
-            changed |= rewrite_arel_inner(scrutinee, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_inner(scrutinee, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
             for arm in arms {
                 if let Some(g) = arm.guard.as_mut() {
-                    changed |= rewrite_arel_inner(g, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                    changed |= rewrite_arel_inner(g, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
                 }
-                changed |= rewrite_arel_branch_keeping_relation(&mut arm.body, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                changed |= rewrite_arel_branch_keeping_relation(&mut arm.body, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
             }
             return changed;
         }
@@ -1020,44 +1283,45 @@ fn rewrite_arel_inner(
     // `take_two_records(Article.all)` calling `rows.first(2)`) keep Array
     // materialization so counted terminals continue to work.
     if ruby_read_values.is_some()
-        && (!relation_arg_slots.positional.is_empty() || !relation_arg_slots.keyword.is_empty())
+        && !relation_arg_slots.is_empty()
         && let ExprNode::Send { recv, method, args, block, .. } = &mut *expr.node
     {
         let mut changed = normalized;
         if let Some(r) = recv {
-            changed |= rewrite_arel_inner(r, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_inner(r, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
+        let recv_ref = recv.as_ref();
         for (idx, a) in args.iter_mut().enumerate() {
-            if relation_arg_slots.positional.contains(&(method.clone(), idx))
+            if relation_arg_slots.keeps_positional(recv_ref, method, idx, caller_ctx)
                 && is_liftable_multi_row_select(a, schema, registry, assocs)
             {
-                changed |= rewrite_arel_branch_keeping_relation(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                changed |= rewrite_arel_branch_keeping_relation(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
             } else if let ExprNode::Hash { entries, .. } = &mut *a.node {
                 for (k, v) in entries {
-                    changed |= rewrite_arel_inner(k, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                    changed |= rewrite_arel_inner(k, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
                     let keep_kw = matches!(
                         &*k.node,
                         ExprNode::Lit { value: crate::expr::Literal::Sym { value: kw } }
-                            if relation_arg_slots.keyword.contains(&(method.clone(), kw.clone()))
+                            if relation_arg_slots.keeps_keyword(recv_ref, method, kw, caller_ctx)
                     );
                     if keep_kw && is_liftable_multi_row_select(v, schema, registry, assocs) {
-                        changed |= rewrite_arel_branch_keeping_relation(v, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                        changed |= rewrite_arel_branch_keeping_relation(v, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
                     } else {
-                        changed |= rewrite_arel_inner(v, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                        changed |= rewrite_arel_inner(v, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
                     }
                 }
             } else {
-                changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
             }
         }
         if let Some(b) = block {
-            changed |= rewrite_arel_inner(b, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_inner(b, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         return changed;
     }
     let mut changed = normalized;
     walk_subexprs_mut(expr, &mut |e| {
-        changed |= rewrite_arel_inner(e, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor)
+        changed |= rewrite_arel_inner(e, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
     });
     // Post-pass: when an Arel rewrite landed a multi-stmt hydrate Seq
     // in a *value* position — directly as an Assign value
@@ -1130,40 +1394,41 @@ fn rewrite_arel_branch_keeping_relation(
     ruby_read_values: Option<&StringEnums>,
     scopes: &crate::det::HashSet<crate::ident::Symbol>,
     relation_arg_slots: &RelationArgCalleeSlots,
+    caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
     visitor: SqliteVisitor,
 ) -> bool {
     if let ExprNode::Seq { exprs } = &mut *expr.node {
         let mut changed = false;
         if let Some((last, leading)) = exprs.split_last_mut() {
             for stmt in leading {
-                changed |= rewrite_arel_inner(stmt, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                changed |= rewrite_arel_inner(stmt, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
             }
-            changed |= rewrite_arel_branch_keeping_relation(last, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_branch_keeping_relation(last, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         changed |= hoist_value_seqs_in_stmts(exprs);
         return changed;
     }
     if let ExprNode::If { cond, then_branch, else_branch } = &mut *expr.node {
         let mut changed = false;
-        changed |= rewrite_arel_inner(cond, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
-        changed |= rewrite_arel_branch_keeping_relation(then_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
-        changed |= rewrite_arel_branch_keeping_relation(else_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+        changed |= rewrite_arel_inner(cond, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
+        changed |= rewrite_arel_branch_keeping_relation(then_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
+        changed |= rewrite_arel_branch_keeping_relation(else_branch, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         return changed;
     }
     if let ExprNode::Case { scrutinee, arms } = &mut *expr.node {
-        let mut changed = rewrite_arel_inner(scrutinee, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+        let mut changed = rewrite_arel_inner(scrutinee, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         for arm in arms {
             if let Some(guard) = arm.guard.as_mut() {
-                changed |= rewrite_arel_inner(guard, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+                changed |= rewrite_arel_inner(guard, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
             }
-            changed |= rewrite_arel_branch_keeping_relation(&mut arm.body, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_branch_keeping_relation(&mut arm.body, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         return changed;
     }
     if is_liftable_multi_row_select(expr, schema, registry, assocs) {
-        return rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+        return rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
     }
-    rewrite_arel_inner(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor)
+    rewrite_arel_inner(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
 }
 
 /// Rewrite value positions inside a chain-receiver spine WITHOUT
@@ -1183,18 +1448,19 @@ fn rewrite_arel_spine_args(
     ruby_read_values: Option<&StringEnums>,
     scopes: &crate::det::HashSet<crate::ident::Symbol>,
     relation_arg_slots: &RelationArgCalleeSlots,
+    caller_ctx: Option<(&ClassId, crate::dialect::MethodReceiver)>,
     visitor: SqliteVisitor,
 ) -> bool {
     let mut changed = false;
     if let ExprNode::Send { recv, args, block, .. } = &mut *expr.node {
         if let Some(r) = recv {
-            changed |= rewrite_arel_spine_args(r, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_spine_args(r, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         for a in args {
-            changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_inner(a, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         if let Some(b) = block {
-            changed |= rewrite_arel_inner(b, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, visitor);
+            changed |= rewrite_arel_inner(b, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
     }
     changed

@@ -775,6 +775,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                     &mut method.body, schema, &classes, &[], ruby_read_values.then_some(&string_enums),
                     &relation_class_methods,
                     relation_arg_slots,
+                    Some((&model.name, method.receiver)),
                     crate::lower::arel::SqliteVisitor { param_binds },
                 );
             }

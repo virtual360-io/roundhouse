@@ -87,7 +87,7 @@ fn is_rest(param: &crate::dialect::Param) -> bool {
 }
 
 /// The locals holding the parameter or a chain on it, when every write to each is one.
-fn aliases_of(body: &Expr, param: &Symbol) -> Option<Vec<Symbol>> {
+pub(crate) fn aliases_of(body: &Expr, param: &Symbol) -> Option<Vec<Symbol>> {
     let mut writes: Vec<(Symbol, &Expr)> = Vec::new();
     let mut opaque = Vec::new();
     collect_writes(body, false, &mut writes, &mut opaque);

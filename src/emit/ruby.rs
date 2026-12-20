@@ -736,7 +736,7 @@ fn lower_controllers_for_spinel(
     }
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
     let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
-    crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
+    crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
         &app.controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
@@ -756,12 +756,12 @@ fn lower_controllers_for_spinel(
             models: &app.models,
             wrap_parameters_by_default: app.wrap_parameters_by_default,
             concern_spliced_actions: Some(&app.concern_spliced_actions),
-            relation_arg_slots: Some(&relation_arg_slots),
             // `require: false` (an empty require list) keeps Bundler from loading it, and its railtie with it.
             jbuilder_loaded: app.gem_lock.as_ref().map(|lock| {
                 lock.has("jbuilder") && !lock.gemfile_requires.get("jbuilder").is_some_and(|features| features.is_empty())
             }),
         },
+        Some(&relation_arg_slots),
     )
 }
 

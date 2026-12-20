@@ -17287,7 +17287,11 @@ fn walk_lib_files_into(
             .any(|word| lower.contains(word))
             || lower.ends_with(".key")
     }
-    fn canonical_target_allowed(canonical_root: Option<&Path>, target: &Path) -> bool {
+    fn canonical_target_allowed(
+        canonical_root: Option<&Path>,
+        target: &Path,
+        is_dir: bool,
+    ) -> bool {
         let Some(inside) = canonical_root.and_then(|r| target.strip_prefix(r).ok()) else {
             return false;
         };
@@ -17295,11 +17299,14 @@ fn walk_lib_files_into(
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
+        if parts.is_empty() {
+            return false;
+        }
         let excluded = parts.iter().enumerate().any(|(i, part)| {
             part.starts_with('.')
                 || secret(part)
-                || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
-                || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
+                || ((i + 1 < parts.len() || is_dir) && SKIP_DIRS.contains(&part.as_str()))
+                || (i == 0 && (parts.len() > 1 || is_dir) && (part == "sorbet" || part == "out"))
         });
         !excluded && parts.join("/") != "config/database.yml"
     }
@@ -17309,13 +17316,13 @@ fn walk_lib_files_into(
         Err(e) => return Err(format!("failed to inspect {}: {e}", lib_root.display())),
     };
     let canonical_root = fs::canonicalize(app_root).ok();
+    let Ok(canonical_lib) = fs::canonicalize(lib_root) else {
+        return Ok(());
+    };
+    if !canonical_target_allowed(canonical_root.as_deref(), &canonical_lib, true) {
+        return Ok(());
+    }
     if root_meta.file_type().is_symlink() {
-        let Ok(canonical_lib) = fs::canonicalize(lib_root) else {
-            return Ok(());
-        };
-        if !canonical_target_allowed(canonical_root.as_deref(), &canonical_lib) {
-            return Ok(());
-        }
         if !fs::metadata(&canonical_lib).is_ok_and(|m| m.is_dir()) {
             return Ok(());
         }
@@ -17323,7 +17330,16 @@ fn walk_lib_files_into(
         return Ok(());
     }
     let mut stack = vec![(lib_root.to_path_buf(), "lib/".to_string())];
+    let mut visited: crate::det::HashSet<std::path::PathBuf> = crate::det::HashSet::default();
     while let Some((dir, prefix)) = stack.pop() {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canonical_target_allowed(canonical_root.as_deref(), &canonical_dir, true)
+            || !visited.insert(canonical_dir)
+        {
+            continue;
+        }
         let read_dir = fs::read_dir(&dir)
             .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
         let mut entries = Vec::new();
@@ -17340,15 +17356,19 @@ fn walk_lib_files_into(
                 .file_type()
                 .map_err(|e| format!("failed to read file type for {}: {e}", entry.path().display()))?;
             let rel = format!("{prefix}{name}");
-            let linked_file = ty.is_symlink()
-                && fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
-                && fs::canonicalize(entry.path())
-                    .is_ok_and(|target| canonical_target_allowed(canonical_root.as_deref(), &target));
             if ty.is_dir() {
                 if !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push((entry.path(), format!("{rel}/")));
                 }
-            } else if ty.is_file() || linked_file {
+            } else if ty.is_file()
+                || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_file()))
+            {
+                let allowed = fs::canonicalize(entry.path()).is_ok_and(|target| {
+                    canonical_target_allowed(canonical_root.as_deref(), &target, false)
+                });
+                if !allowed {
+                    continue;
+                }
                 match fs::read_to_string(entry.path()) {
                     Ok(content) => out.push((rel, content)),
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
