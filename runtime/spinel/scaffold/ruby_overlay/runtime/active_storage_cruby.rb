@@ -583,7 +583,13 @@ module ActiveStorage
         col = k.to_s
         raise ArgumentError, "Unknown ActiveStorage::Blob column: #{col}" unless BLOB_COLUMNS.include?(col) && col != "id"
         db_val = if col == "metadata" && !v.is_a?(String)
-          v.nil? ? "{}" : JSON.generate(v)
+          if v.nil?
+            "{}"
+          elsif v.respond_to?(:to_json) && !v.is_a?(Hash)
+            v.to_json
+          else
+            JSON.generate(v)
+          end
         else
           v
         end
@@ -593,7 +599,14 @@ module ActiveStorage
         when "filename" then @filename = db_val.to_s
         when "content_type" then @content_type = db_val&.to_s
         when "byte_size" then @byte_size = db_val.to_i
-        when "metadata" then @metadata = db_val.to_s
+        when "metadata"
+          @metadata = if v.is_a?(BlobMetadata)
+            v
+          elsif v.is_a?(Hash)
+            BlobMetadata.from_hash(v)
+          else
+            BlobMetadata.parse(db_val.to_s)
+          end
         when "checksum" then @checksum = db_val&.to_s
         end
       end
@@ -658,6 +671,14 @@ module ActiveStorage
 
     def key?(key)
       to_h.key?(key.to_s)
+    end
+    alias_method :include?, :key?
+
+    def fetch(key, *rest, &block)
+      return self[key] if key?(key)
+      return yield(key) if block
+      return rest[0] unless rest.empty?
+      raise KeyError, "key not found: #{key.inspect}"
     end
 
     def to_h

@@ -75,12 +75,15 @@ class Wave19aControllerTest < ActionDispatch::IntegrationTest
     assert_equal File.basename(tmp.path), uf.original_filename
     tmp.close!
 
-    # Verify nested work closure unwrapping + trailing nil opt trimming in ActiveJob.__rh_extract_held_args
+    # Verify nested work closure unwrapping + trailing nil opt trimming + ActiveJob::Arguments serialization + ISO-8601 scheduled_at
     clear_enqueued_jobs
-    Wave19aJob.perform_later(77)
+    Wave19aJob.set(wait: 30).perform_later(77)
     jobs = enqueued_jobs
     assert_equal 1, jobs.length
     assert_equal [77], jobs[0]["arguments"]
+    assert_equal [77], ActiveJob::Arguments.deserialize(jobs[0]["arguments"])
+    assert jobs[0]["scheduled_at"].is_a?(String)
+    assert jobs[0]["scheduled_at"].include?("T")
     wrapped = ->(work) { -> { work.call } }.call(ActiveJob::HELD[0])
     assert_equal [77], ActiveJob.__rh_extract_held_args(Wave19aJob, wrapped)
   end
@@ -117,6 +120,9 @@ raise "sanitize_sql named failed: #{sql1.inspect}" unless sql1 == "email = 'ana@
 
 sql2 = ActiveRecord::Base.sanitize_sql(["title = ? AND note = 'it''s ? literal'", "café"])
 raise "sanitize_sql positional UTF-8 failed: #{sql2.inspect}" unless sql2 == "title = 'café' AND note = 'it''s ? literal'"
+
+quoted_rel_sql = Article.where("title = ':title' OR title = :title", title: "Hello").to_sql
+raise "quote-aware Relation named bind failed: #{quoted_rel_sql.inspect}" unless quoted_rel_sql.include?("':title'") && quoted_rel_sql.include?("'Hello'")
 
 # 2. New-record dirty tracking compares against schema defaults without running after_initialize on phantom baseline
 before_count = Article.init_hook_count
@@ -178,7 +184,8 @@ ActiveRecord::Base.connection.execute(<<~SQL)
   )
 SQL
 blob = ActiveStorage::Blob.create_and_upload!("abc", "a.txt", "text/plain")
-blob.update!(filename: "b.txt", content_type: "text/markdown")
+blob.update!(filename: "b.txt", content_type: "text/markdown", metadata: { "analyzed" => true })
+raise "Blob#update! should preserve BlobMetadata object: #{blob.metadata.class}" unless blob.metadata.is_a?(ActiveStorage::BlobMetadata) && blob.metadata["analyzed"] == true
 reloaded_blob = ActiveStorage::Blob.find_by(id: blob.id)
 raise "Blob#update! failed: #{reloaded_blob.filename} #{reloaded_blob.content_type}" unless reloaded_blob.filename.to_s == "b.txt" && reloaded_blob.content_type == "text/markdown"
 sgid = blob.attachable_sgid

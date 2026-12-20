@@ -987,13 +987,23 @@ module ActiveJob
       end
       args = __rh_extract_held_args(klass, work)
       scheduled = at && at > 0.0 ? at : nil
+      serialized_args = if defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:serialize)
+        begin
+          ActiveJob::Arguments.serialize(args)
+        rescue StandardError
+          args
+        end
+      else
+        args
+      end
       {
         job: klass,
         "job_class" => name,
         args: args,
-        "arguments" => args,
+        "arguments" => serialized_args,
         at: scheduled,
-        "at" => scheduled
+        "at" => scheduled,
+        "scheduled_at" => (scheduled ? Time.at(scheduled).utc.iso8601(9) : nil)
       }
     end
 

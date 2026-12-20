@@ -480,7 +480,7 @@ module ActiveSupport
         end
 
         def entry_path(name)
-          digest = Digest::SHA256.hexdigest(name.to_s)
+          digest = ::Digest::SHA256.hexdigest(name.to_s)
           File.join(@cache_path, digest[0, 2], digest[2, 2], digest)
         end
 

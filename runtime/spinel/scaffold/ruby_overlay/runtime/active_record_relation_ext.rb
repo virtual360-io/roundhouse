@@ -733,6 +733,63 @@ module ActiveRecord
       rh_shared_pluck(*cols)
     end
 
+    # Quote-aware named-bind substitution for both Symbol and String keys,
+    # skipping single- and double-quoted SQL literals (with doubled-quote
+    # escapes) and `::` casts so `:name` inside SQL strings is never rewritten.
+    def substitute_named_binds(sql, binds)
+      out = +""
+      i = 0
+      n = sql.length
+      while i < n
+        ch = sql[i]
+        if ch == "'" || ch == "\""
+          quote = ch
+          out << ch
+          i += 1
+          while i < n
+            c = sql[i]
+            out << c
+            i += 1
+            if c == quote
+              if i < n && sql[i] == quote
+                out << sql[i]
+                i += 1
+              else
+                break
+              end
+            end
+          end
+        elsif ch == ":"
+          if i + 1 < n && sql[i + 1] == ":"
+            out << "::"
+            i += 2
+          elsif (i == 0 || sql[i - 1] != ":") && i + 1 < n && named_bind_start?(sql[i + 1])
+            j = i + 1
+            j += 1 while j < n && named_bind_char?(sql[j])
+            name = sql[i + 1, j - i - 1]
+            key_sym = name.to_sym
+            if binds.key?(key_sym)
+              out << ActiveRecord::Base._escape_sql_bind(binds[key_sym])
+              i = j
+            elsif binds.key?(name)
+              out << ActiveRecord::Base._escape_sql_bind(binds[name])
+              i = j
+            else
+              out << ch
+              i += 1
+            end
+          else
+            out << ch
+            i += 1
+          end
+        else
+          out << ch
+          i += 1
+        end
+      end
+      out
+    end
+
     alias_method :rh_shared_find_by, :find_by
 
     def find_by(conditions = nil, *args, **kwargs)

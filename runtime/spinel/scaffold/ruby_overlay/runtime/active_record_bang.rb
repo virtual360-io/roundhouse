@@ -39,11 +39,13 @@ module ActiveRecord
     end
 
     def self.cache
-      yield
-    end
-
-    def self.uncached
-      yield
+      was = Db.query_cache_enabled?
+      Db.query_cache_begin unless was
+      begin
+        yield
+      ensure
+        Db.query_cache_end unless was
+      end
     end
 
     # Rails' `sanitize_sql([sql, *binds])` supporting both positional `?` and
