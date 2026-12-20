@@ -220,6 +220,32 @@ impl ParamsSources {
             ExprNode::Send { recv, method, args, block, .. } => {
                 let receiver = recv.as_ref().and_then(|r| self.visit(r, locals, specs));
                 for arg in args { self.visit(arg, locals, specs); }
+                if method.as_str() == "tap"
+                    && args.is_empty()
+                    && let Some(blk) = block
+                    && let Some(recv_src) = receiver.clone()
+                    && let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*blk.node
+                {
+                    let mut inner = locals.clone();
+                    forget_writes(body, &mut inner);
+                    for name in params.iter().chain(rest_param.iter()).chain(block_param.iter()) {
+                        inner.remove(name);
+                    }
+                    for param in extra_params { inner.remove(&param.name); }
+                    for param in extra_params {
+                        if let Some(default) = &param.default {
+                            let skipped = inner.clone();
+                            self.visit(default, &mut inner, specs);
+                            intersect(&mut inner, &skipped);
+                        }
+                    }
+                    if let Some(tap_param) = params.first() {
+                        inner.insert(tap_param.clone(), recv_src.clone());
+                    }
+                    self.visit(body, &mut inner, specs);
+                    locals.clear();
+                    return Some(recv_src);
+                }
                 if let Some(block) = block { self.visit(block, locals, specs); }
                 if block.is_none() && matches!(method.as_str(), "except" | "slice" | "compact") {
                     receiver.filter(|source| matches!(source, Source::Params(_) | Source::Hash))

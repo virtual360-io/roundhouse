@@ -1198,7 +1198,7 @@ fn rewrite_arel_inner(
             if let Some(enums) = ruby_read_values {
                 ruby_values::normalize(&mut op, schema, enums.of(&owner));
             }
-            let mut replacement = visitor.visit(&op, schema, &owner);
+            let mut replacement = visitor.visit_with_registry(&op, schema, &owner, registry);
             // The expansion replaces the recognized chain wholesale;
             // its provenance is the chain call site. Subtrees the
             // builder lifted out of the chain (predicate values, …)

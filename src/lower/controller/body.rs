@@ -1957,6 +1957,95 @@ pub fn synthesize_guarded_implicit_render(
     html_exists: bool,
     negotiate: bool,
 ) -> Expr {
+    if has_toplevel_terminal(body) {
+        return body.clone();
+    }
+    if returns_inside_ensure(body) {
+        // When an early `return` unwinds an inner `ensure` block (e.g.
+        // `begin; return; ensure; head :ok; end`), inserting the default render
+        // before `return` would respond before `ensure` runs and cause a double
+        // render. Wrap the action body so the guarded default runs in an outer
+        // `ensure` only after inner `ensure` blocks finish and only when no
+        // exception escaped.
+        let span = body.span;
+        let terminal = implicit_terminal(
+            action_name,
+            span,
+            variants,
+            html_template_exists,
+            html_exists,
+            negotiate,
+        );
+        let raised_sym = Symbol::from("__rh_action_raised");
+        let raised_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: raised_sym.clone() });
+        let init_raised = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: raised_sym.clone() },
+                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        );
+        let set_raised = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: raised_sym.clone() },
+                value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
+            },
+        );
+        let reraise = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("raise"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let rescue_clause = crate::expr::RescueClause {
+            classes: vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Exception")] })],
+            binding: None,
+            body: Expr::new(span, ExprNode::Seq { exprs: vec![set_raised, reraise] }),
+        };
+        let performed_call = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("performed?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let skip_cond = Expr::new(
+            span,
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left: raised_var(),
+                right: performed_call,
+            },
+        );
+        let guarded = Expr::new(
+            span,
+            ExprNode::If {
+                cond: skip_cond,
+                then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+                else_branch: terminal,
+            },
+        );
+        let wrapped = Expr::new(
+            span,
+            ExprNode::BeginRescue {
+                body: body.clone(),
+                rescues: vec![rescue_clause],
+                else_branch: None,
+                ensure: Some(Box::new(guarded)),
+                implicit: false,
+            },
+        );
+        return Expr::new(span, ExprNode::Seq { exprs: vec![init_raised, wrapped] });
+    }
     let routed;
     let body = if returns_early(body) {
         let terminal = implicit_terminal(
@@ -1980,6 +2069,37 @@ pub fn synthesize_guarded_implicit_render(
         html_exists,
         negotiate,
     )
+}
+
+/// True when a non-terminal `return` occurs inside a `begin ... ensure ... end`
+/// protected body (where running the default render before `return` would
+/// execute ahead of the `ensure` clause).
+fn returns_inside_ensure(body: &Expr) -> bool {
+    fn walk(e: &Expr, in_ensure_body: bool) -> bool {
+        match &*e.node {
+            ExprNode::Lambda { .. } => false,
+            ExprNode::Return { value } => in_ensure_body && !contains_terminal(value),
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                let protected = in_ensure_body || ensure.is_some();
+                if walk(body, protected) {
+                    return true;
+                }
+                if rescues.iter().any(|r| walk(&r.body, protected)) {
+                    return true;
+                }
+                if else_branch.as_deref().is_some_and(|eb| walk(eb, protected)) {
+                    return true;
+                }
+                ensure.as_deref().is_some_and(|en| walk(en, in_ensure_body))
+            }
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| found = found || walk(c, in_ensure_body));
+                found
+            }
+        }
+    }
+    walk(body, false)
 }
 
 pub fn implicit_render_statement(

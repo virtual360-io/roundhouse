@@ -17337,7 +17337,7 @@ fn carry_ruby_project_extras(
                     continue;
                 }
                 if meta.is_dir() {
-                    if SKIP_DIRS.contains(&name.as_str()) {
+                    if SKIP_DIRS.contains(&name.as_str()) || is_secret_name(&name, false) {
                         continue;
                     }
                     stack.push((path, format!("{prefix}{name}/")));

@@ -316,6 +316,11 @@ pub struct ClassInfo {
     /// compares what the coder dumps, which SQL composed here from the literal would not, so it stays on the
     /// runtime Relation.
     pub coded_columns: crate::det::HashSet<Symbol>,
+    /// Columns declared via `self.ignored_columns += [...]` (or inherited from
+    /// an ancestor model): omitted from `from_stmt`, SQL `SELECT` projections,
+    /// accessors, and `column_names` for this model without affecting STI
+    /// siblings sharing the same table.
+    pub ignored_columns: crate::det::HashSet<Symbol>,
     /// Instance-state shape (columns + attr_accessor).
     pub attributes: Row,
     /// Attributes of `attributes` that the app's own `def` replaces. A

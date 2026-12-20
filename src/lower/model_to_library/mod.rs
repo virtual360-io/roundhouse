@@ -690,7 +690,11 @@ pub(crate) fn lower_models_inner_with_ruby_values(
         let table = model_schema.tables.get(&model.table.0);
         // Register actual production definitions, even for unselected
         // models and when source overrides hide framework ownership.
-        classes.insert(model.name.clone(), build_class_info_with_finder_inputs(model, &methods, table, finder_inputs));
+        let mut class_info = build_class_info_with_finder_inputs(model, &methods, table, finder_inputs);
+        if let Some(ignored) = model_ignored.get(&model.name) {
+            class_info.ignored_columns = ignored.iter().map(|c| Symbol::from(c.as_str())).collect();
+        }
+        classes.insert(model.name.clone(), class_info);
         if !materialization.retains(&model.name) {
             continue;
         }
@@ -994,7 +998,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
         let table = models
             .iter()
             .find(|m| m.name.0.as_str() == model_name)
-            .and_then(|m| schema.tables.get(&m.table.0));
+            .and_then(|m| model_schemas.get(&m.name).unwrap_or(schema).tables.get(&m.table.0));
         for method in &mut row_lc.methods {
             // Row classes hold scalar schema fields only — no
             // associations, so no cache ivars to seed.

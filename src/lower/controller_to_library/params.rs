@@ -917,13 +917,16 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     }
                 }
                 if let ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } = &*expr.node {
-                    let (recv, is_index) = match target {
-                        LValue::Attr { recv, .. } => (Some(recv), false),
-                        LValue::Index { recv, .. } => (Some(recv), true),
-                        _ => (None, false),
+                    let (recv, index_key) = match target {
+                        LValue::Attr { recv, .. } => (Some(recv), None),
+                        LValue::Index { recv, index } => (Some(recv), Some(index)),
+                        _ => (None, None),
                     };
                     if let Some(class) = recv.and_then(|recv| sources.class(recv, specs)) {
-                        if is_index {
+                        if let Some(key_expr) = index_key
+                            && let Some(key) = literal_key(key_expr)
+                            && specs.by_class(&class).is_some_and(|s| s.fields.contains(&key))
+                        {
                             calls.push((class.clone(), Symbol::from("[]=")));
                         }
                         blocked.push(class);
@@ -931,7 +934,11 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 }
                 // `<permit-chain>.tap { |p| p.require(:key) }` and
                 // `<permit-chain>.tap { |p| p[:key] = val }`: the block
-                // parameter is the params object itself.
+                // parameter is the params object itself. Only synthesize `[]=`
+                // when every indexed write in the block targets a permitted
+                // field; writes to unpermitted keys stay unlowered so
+                // `rewrite_params_writes` reports the unsupported-write
+                // diagnostic instead of silently discarding the value.
                 if let ExprNode::Send { recv: Some(recv), method, block: Some(block), .. } = &*expr.node
                     && method.as_str() == "tap"
                     && let ExprNode::Lambda { params, body, .. } = &*block.node
@@ -945,8 +952,11 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     if block_requires_key(body, param) {
                         calls.push((class.clone(), Symbol::from("require")));
                     }
-                    if block_writes_index(body, param) {
-                        calls.push((class.clone(), Symbol::from("[]=")));
+                    let (any_write, all_permitted) = block_writes_index_status(body, param, specs.by_class(&class));
+                    if any_write {
+                        if all_permitted {
+                            calls.push((class.clone(), Symbol::from("[]=")));
+                        }
                         blocked.push(class);
                     }
                 }
@@ -1045,7 +1055,13 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     || (method.as_str().ends_with('=')
                         && !matches!(method.as_str(), "==" | "===" | "!=" | "<=" | ">="))
                 {
-                    if matches!(method.as_str(), "delete" | "[]=") {
+                    if method.as_str() == "delete" {
+                        calls.push((class.clone(), method.clone()));
+                    } else if method.as_str() == "[]="
+                        && let Some(key_expr) = args.first()
+                        && let Some(key) = literal_key(key_expr)
+                        && specs.by_class(&class).is_some_and(|s| s.fields.contains(&key))
+                    {
                         calls.push((class.clone(), method.clone()));
                         if method.as_str() == "delete" {
                             delete_blocked.push(class.clone());
@@ -1107,27 +1123,37 @@ fn block_requires_key(body: &Expr, param: &Symbol) -> bool {
     found
 }
 
-/// Whether `body` writes an indexed slot on `<param>` (`param[:key] = val`).
-fn block_writes_index(body: &Expr, param: &Symbol) -> bool {
-    let mut found = false;
+/// Inspect indexed writes on `<param>` (`param[:key] = val`) inside a `tap`
+/// block: returns `(any_write, all_keys_in_permitted_fields)`.
+fn block_writes_index_status(body: &Expr, param: &Symbol, spec: Option<&ParamsSpec>) -> (bool, bool) {
+    let mut any_write = false;
+    let mut all_permitted = true;
     walk_all(body, &mut |e| {
-        match &*e.node {
-            ExprNode::Assign { target: LValue::Index { recv, .. }, .. }
-            | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. }
+        let key_expr = match &*e.node {
+            ExprNode::Assign { target: LValue::Index { recv, index }, .. }
+            | ExprNode::OpAssign { target: LValue::Index { recv, index }, .. }
                 if matches!(&*recv.node, ExprNode::Var { name, .. } if name == param) =>
             {
-                found = true;
+                Some(index)
             }
-            ExprNode::Send { recv: Some(recv), method, block: None, .. }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
                 if method.as_str() == "[]="
                     && matches!(&*recv.node, ExprNode::Var { name, .. } if name == param) =>
             {
-                found = true;
+                args.first()
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(k) = key_expr {
+            any_write = true;
+            let permitted = literal_key(k)
+                .is_some_and(|sym| spec.is_some_and(|s| s.fields.contains(&sym)));
+            if !permitted {
+                all_permitted = false;
+            }
         }
     });
-    found
+    (any_write, all_permitted)
 }
 
 /// Second phase: which specs a `<Model>.create(<helper>)` call site

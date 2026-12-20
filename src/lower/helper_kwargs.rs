@@ -434,10 +434,22 @@ pub(crate) fn unflatten_test_helpers(app: &mut App) {
             cur = parents.get(&cid).cloned();
         }
     }
-    for tm in &mut app.test_modules {
+    // First identify every `(class_id, helper_name)` that directly needs Ruby
+    // keywords restored (context-bound default, splatted self-send, or already
+    // carrying a surviving keyword parameter).
+    let mut must_unflatten: crate::det::HashSet<(crate::ident::ClassId, Symbol)> =
+        crate::det::HashSet::default();
+    let mut defined_helpers: crate::det::HashSet<(crate::ident::ClassId, Symbol)> =
+        crate::det::HashSet::default();
+    for tm in &app.test_modules {
         let splatted = splatted_by_class.get(&tm.name);
-        for m in &mut tm.helpers {
-            if m.params.iter().any(|p| p.rest || p.keyword || p.forwarding) {
+        for m in &tm.helpers {
+            defined_helpers.insert((tm.name.clone(), m.name.clone()));
+            if m.params.iter().any(|p| p.keyword) {
+                must_unflatten.insert((tm.name.clone(), m.name.clone()));
+                continue;
+            }
+            if m.params.iter().any(|p| p.rest || p.forwarding) {
                 continue;
             }
             let Some(last_kw) = m.params.iter().rposition(|p| p.from_keyword) else {
@@ -448,6 +460,44 @@ pub(crate) fn unflatten_test_helpers(app: &mut App) {
                 .any(|p| p.default.as_ref().is_some_and(|d| !is_context_free(d)));
             let called_with_splat = splatted.is_some_and(|s| s.contains(&m.name));
             if has_context_bound_default || called_with_splat {
+                must_unflatten.insert((tm.name.clone(), m.name.clone()));
+            }
+        }
+    }
+    // Preserve the calling contract across override families: if either a
+    // parent or child test class keeps Ruby keywords for helper `foo`, every
+    // compatible override of `foo` in that inheritance chain must also keep
+    // Ruby keywords so inherited tests and overrides agree on how `foo` is called.
+    let edges: Vec<(crate::ident::ClassId, crate::ident::ClassId)> = app
+        .test_modules
+        .iter()
+        .filter_map(|tm| tm.parent.as_ref().map(|p| (tm.name.clone(), p.clone())))
+        .collect();
+    loop {
+        let before = must_unflatten.len();
+        let current: Vec<(crate::ident::ClassId, Symbol)> = must_unflatten.iter().cloned().collect();
+        for (cls, name) in current {
+            for (child, parent) in &edges {
+                if *parent == cls && defined_helpers.contains(&(child.clone(), name.clone())) {
+                    must_unflatten.insert((child.clone(), name.clone()));
+                } else if *child == cls && defined_helpers.contains(&(parent.clone(), name.clone())) {
+                    must_unflatten.insert((parent.clone(), name.clone()));
+                }
+            }
+        }
+        if must_unflatten.len() == before {
+            break;
+        }
+    }
+    for tm in &mut app.test_modules {
+        for m in &mut tm.helpers {
+            if m.params.iter().any(|p| p.rest || p.keyword || p.forwarding) {
+                continue;
+            }
+            if !m.params.iter().any(|p| p.from_keyword) {
+                continue;
+            }
+            if must_unflatten.contains(&(tm.name.clone(), m.name.clone())) {
                 for p in &mut m.params {
                     if p.from_keyword {
                         p.keyword = true;

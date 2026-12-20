@@ -44,9 +44,9 @@ use roundhouse::project::{self, BuildTarget};
 const SCHEMA: &str = r#"
 ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do
   create_table "articles", force: :cascade do |t|
+    t.string "legacy_col"
     t.string "title"
     t.string "body"
-    t.string "legacy_col"
     t.integer "author_id"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
@@ -63,6 +63,7 @@ end
 const ROUTES: &str = r#"
 Rails.application.routes.draw do
   get "*legacy_path", to: redirect { |_params, request| LegacyPaths.location(request) }, constraints: LegacyPaths, format: false
+  get "/ensure_return", to: "articles#ensure_return"
   resources :articles, only: [:index, :show, :create, :update]
   resources :authors, only: [:index]
 end
@@ -103,6 +104,14 @@ fn make_tree(extra: &[(&str, &str)]) -> HashMap<PathBuf, Vec<u8>> {
 
   def touch_both!(t, b)
     reload.update!(title: t, body: b)
+  end
+
+  def reload_present?
+    reload.present?
+  end
+
+  def self.find_aligned(t)
+    find_by(title: t)
   end
 end
 "#
@@ -231,7 +240,19 @@ end
     render plain: "#{p[:title]}|#{p[:body]}"
   end
 
+  def ensure_return
+    begin
+      return
+    ensure
+      finish_ensure_response
+    end
+  end
+
   private
+
+  def finish_ensure_response
+    head :accepted
+  end
 
   def article_params
     params.expect(article: [:title, :body])
@@ -297,9 +318,14 @@ class ArticleWave19bTest < ActiveSupport::TestCase
 
     assert_equal "c1:a:r1", beat("c1", **build_opts)
     assert_equal "x=1", flat_kw(**{ x: 1 })
+    assert_equal [1, 3], pick(a: 1, b: 3)
   end
 
   private
+
+  def pick(a: @default_token, b: 2)
+    [a, b]
+  end
 
   def headers(token: @default_token, act_as: nil)
     "#{token}:#{act_as}"
@@ -315,6 +341,20 @@ class ArticleWave19bTest < ActiveSupport::TestCase
 
   def flat_kw(**fields)
     fields.map { |k, v| "#{k}=#{v}" }.join(",")
+  end
+end
+"##
+        .to_vec(),
+    );
+    tree.insert(
+        PathBuf::from("test/models/article_wave19b_child_test.rb"),
+        br##"require "test_helper"
+
+class ArticleWave19bChildTest < ArticleWave19bTest
+  private
+
+  def pick(a: 1, b: 2)
+    [a, b]
   end
 end
 "##
@@ -353,9 +393,10 @@ fn wave19b_compiler_parity_compiles_and_runs_under_cruby() {
         std::fs::write(&full, bytes).unwrap();
     }
     // Add docs/, bin/, script/ + secret files to verify verbatim copy & secret exclusion.
-    std::fs::create_dir_all(src_dir.join("docs")).unwrap();
+    std::fs::create_dir_all(src_dir.join("docs/credentials")).unwrap();
     std::fs::write(src_dir.join("docs/api_token_guide.md"), "# Token Guide\n").unwrap();
     std::fs::write(src_dir.join("docs/secret.key"), "DO_NOT_COPY").unwrap();
+    std::fs::write(src_dir.join("docs/credentials/account.json"), "{\"secret\":true}").unwrap();
     std::fs::create_dir_all(src_dir.join("bin")).unwrap();
     std::fs::write(src_dir.join("bin/my_check"), "#!/usr/bin/env ruby\nputs 'check-ok'\n").unwrap();
     std::fs::write(src_dir.join("bin/my_token_dump"), "DO_NOT_COPY").unwrap();
@@ -391,8 +432,12 @@ fn wave19b_compiler_parity_compiles_and_runs_under_cruby() {
         .expect("app/models/article.rb");
     assert_eq!(
         article_rb.matches(".reload").count(),
-        1,
-        "record.reload.update! must evaluate reload once:\n{article_rb}"
+        2,
+        "touch_both! + reload_present? must each evaluate reload once:\n{article_rb}"
+    );
+    assert!(
+        !article_rb.contains(".present?"),
+        "record.reload.present? must lower to nil? check without dynamic present?:\n{article_rb}"
     );
     assert!(
         !article_rb.contains("def legacy_col"),
@@ -402,6 +447,7 @@ fn wave19b_compiler_parity_compiles_and_runs_under_cruby() {
     assert!(out_dir.join("db/schema.rb").is_file(), "db/schema.rb carried");
     assert!(out_dir.join("docs/api_token_guide.md").is_file(), ".md doc carried even with token in name");
     assert!(!out_dir.join("docs/secret.key").exists(), ".key file must never be carried");
+    assert!(!out_dir.join("docs/credentials/account.json").exists(), "secret-named dir must never be traversed");
     assert!(out_dir.join("bin/my_check").is_file(), "bin script carried");
     assert!(!out_dir.join("bin/my_token_dump").exists(), "credential-named bin script excluded");
     assert!(out_dir.join("script/run_tool").is_file(), "script carried");
@@ -454,6 +500,18 @@ fn wave19b_compiler_parity_compiles_and_runs_under_cruby() {
         String::from_utf8_lossy(&test_out.stderr),
         std::fs::read_to_string(out_dir.join("test/models/article_wave19b_test.rb")).unwrap_or_default(),
     );
+    let child_out = Command::new("ruby")
+        .current_dir(&out_dir)
+        .args(["-I.", "-Itest", "test/models/article_wave19b_child_test.rb"])
+        .output()
+        .expect("run emitted child test");
+    assert!(
+        child_out.status.success(),
+        "article_wave19b_child_test.rb failed:\nstdout:\n{}\nstderr:\n{}\n--- emitted child test ---\n{}",
+        String::from_utf8_lossy(&child_out.stdout),
+        String::from_utf8_lossy(&child_out.stderr),
+        std::fs::read_to_string(out_dir.join("test/models/article_wave19b_child_test.rb")).unwrap_or_default(),
+    );
 
     // 7. Run live CRuby assertions for:
     //    - ListSearch.from_params (String-keyed AND Symbol-keyed)
@@ -474,6 +532,13 @@ raise "ignored reader exists" if a.respond_to?(:legacy_col)
 a.touch_both!("new-t", "new-b")
 a.reload
 raise "reload.update! lost write: #{a.title.inspect} #{a.body.inspect}" unless a.title == "new-t" && a.body == "new-b"
+raise "reload.present? failed" unless a.reload_present? == true
+aligned = Article.find_aligned("new-t")
+raise "Arel projection shifted past ignored legacy_col: #{aligned&.title.inspect} #{aligned&.body.inspect}" unless aligned && aligned.title == "new-t" && aligned.body == "new-b"
+author = Author.create!(name: "Ada")
+a.update!(author_id: author.id)
+preloaded = Author.includes(:articles).where(id: author.id).first.articles.first
+raise "Preload projection shifted past ignored legacy_col: #{preloaded&.title.inspect} #{preloaded&.body.inspect}" unless preloaded && preloaded.title == "new-t" && preloaded.body == "new-b"
 
 raise "ListSearch String key" unless ListSearch.from_params({ "q" => "abc" }).query == "abc"
 raise "ListSearch Symbol key" unless ListSearch.from_params({ q: "xyz" }).query == "xyz"
@@ -501,6 +566,9 @@ raise "values_at failed: #{t.response.body.inspect}" unless t.response.status ==
 t.patch("/articles/#{a.id}", params: { article: { title: "T2", body: "B2" } })
 raise "[]= in tap failed: #{t.response.body.inspect}" unless t.response.status == 200 && t.response.body == "patched:T2|B2"
 
+t.get("/ensure_return")
+raise "ensure_return status=#{t.response.status}" unless t.response.status == 202
+
 puts "WAVE19B_ALL_OK"
 "##;
     let probe_path = out_dir.join("_wave19b_probe.rb");
@@ -516,5 +584,38 @@ puts "WAVE19B_ALL_OK"
         "wave19b probe failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&probe_out.stdout),
         String::from_utf8_lossy(&probe_out.stderr),
+    );
+}
+
+#[test]
+fn wave19b_unpermitted_tap_write_does_not_silently_discard() {
+    let mut tree = make_tree(&[]);
+    tree.insert(
+        PathBuf::from("app/controllers/articles_controller.rb"),
+        br##"class ArticlesController < ApplicationController
+  def update
+    p = params.require(:article).permit(:title).tap { |it| it[:source] = "web" }
+    render plain: p[:title].to_s
+  end
+end
+"##
+        .to_vec(),
+    );
+    let mut app = ingest_app_from_tree(tree).expect("ingest");
+    roundhouse::session::analyze_and_lower(&mut app);
+    let (controllers, diags) = roundhouse::emit::diagnostics::scope(|| ruby::emit_lowered_controllers_with_layout(&app));
+    let ctrl_src = controllers
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("articles_controller.rb"))
+        .expect("articles_controller.rb")
+        .content
+        .clone();
+    assert!(
+        !ctrl_src.contains("def []=("),
+        "unpermitted key write inside tap must not synthesize silently-discarding []=:\n{ctrl_src}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("names no permitted key")),
+        "expected unsupported params-write diagnostic for unpermitted key in tap, got: {diags:?}"
     );
 }
