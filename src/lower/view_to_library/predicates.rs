@@ -111,8 +111,49 @@ pub(super) fn rewrite_predicates(
                 };
             }
             match method.as_str() {
-                // Nil guard in the IR, no `strip`: the receiver is untyped.
                 "present?" | "blank?" => {
+                    // When the receiver is provably a String (e.g. a local bound
+                    // from `yield` / `capture` / `content_for` / `raw(...)`), use
+                    // ActiveSupport's whitespace-aware predicate so whitespace-only
+                    // captured layout blocks (`"\n      \n    "`) read as blank.
+                    let known_string = matches!(
+                        rewritten_recv.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+                        Some(crate::ty::Ty::Str)
+                    ) || matches!(
+                        &*rewritten_recv.node,
+                        ExprNode::Lit { value: crate::expr::Literal::Str { .. } }
+                            | ExprNode::StringInterp { .. }
+                            | ExprNode::Yield { .. }
+                    ) || matches!(
+                        &*rewritten_recv.node,
+                        ExprNode::Send { recv: Some(av), method: m, .. }
+                            if m.as_str() == "raw"
+                                && matches!(
+                                    &*av.node,
+                                    ExprNode::Const { path }
+                                        if path.iter().map(|s| s.as_str()).eq(["ActionView", "ViewHelpers"])
+                                )
+                    );
+                    if known_string {
+                        let mut call = Expr::new(
+                            cond.span,
+                            ExprNode::Send {
+                                recv: Some(Expr::new(
+                                    cond.span,
+                                    ExprNode::Const {
+                                        path: vec![crate::ident::Symbol::from("ActiveSupport")],
+                                    },
+                                )),
+                                method: method.clone(),
+                                args: vec![rewritten_recv],
+                                block: None,
+                                parenthesized: true,
+                            },
+                        );
+                        call.ty = Some(crate::ty::Ty::Bool);
+                        return call;
+                    }
+                    // Nil guard in the IR, no `strip`: the receiver is untyped.
                     let span = rewritten_recv.span;
                     let guarded = crate::lower::blank::or_empty_string(
                         span,

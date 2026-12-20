@@ -345,7 +345,7 @@ impl<'a> ViewLowerCtx<'a> {
             multipart_partials: std::rc::Rc::new(multipart_partials(&app.views)),
             partial_extras: std::rc::Rc::new(partial_extras_map(app)),
             request_context: std::rc::Rc::new(request_context_views(&app.views)),
-            locals_keys: render_locals_keys(&app.views, &app.controllers, &app.library_classes),
+            locals_keys: render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models),
             ivar_records: std::rc::Rc::new(ivar_record_partials(
                 &app.views,
                 &app.controllers,
@@ -1143,6 +1143,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         body_stmts.push(accumulator_append_call(view_helpers_call("keep_hidden_autocomplete", Vec::new()), &ctx));
     }
     body_stmts.extend(prelude);
+    stamp_view_string_locals(&mut rewritten, &ctx.locals);
     body_stmts.extend(walk_counting(&rewritten, &ctx));
     body_stmts.push(accumulator_result_ref(&ctx.accumulator));
 
@@ -1214,6 +1215,165 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
         class_ivar_initializers: Vec::new(),
+    }
+}
+
+/// Stamp `Ty::Str` on reads of view-local variables whose every assignment in
+/// the template comes from a String-producing form (`yield`, `capture`,
+/// `content_for(:slot)`, `raw(...)`, or String literals/interpolations).
+/// `predicates::rewrite_predicates` uses this to lower `decision.present?` /
+/// `decision.blank?` through `ActiveSupport.present?` / `ActiveSupport.blank?`
+/// so whitespace-only captured layout blocks (`"\n  \n"`) evaluate as blank.
+fn stamp_view_string_locals(body: &mut Expr, param_locals: &[String]) {
+    use crate::det::HashSet;
+    use crate::expr::LValue;
+
+    fn is_nil_or_empty(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Lit { value: Literal::Nil })
+            || matches!(&*e.node, ExprNode::Seq { exprs } if exprs.is_empty())
+    }
+
+    fn is_string_source(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Yield { .. }
+            | ExprNode::Lit { value: Literal::Str { .. } }
+            | ExprNode::StringInterp { .. } => true,
+            ExprNode::Send { recv: None, method, block: Some(_), .. }
+                if method.as_str() == "capture" =>
+            {
+                true
+            }
+            ExprNode::Send { recv: None, method, args, block: None, .. }
+                if matches!(method.as_str(), "content_for" | "raw") && args.len() == 1 =>
+            {
+                true
+            }
+            ExprNode::If { then_branch, else_branch, .. } => {
+                (is_string_source(then_branch) || is_nil_or_empty(then_branch))
+                    && (is_string_source(else_branch) || is_nil_or_empty(else_branch))
+            }
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(is_string_source),
+            _ => false,
+        }
+    }
+
+    fn push_lambda_shadowed(
+        params: &[Symbol],
+        rest_param: &Option<Symbol>,
+        extra_params: &[crate::dialect::Param],
+        block_param: &Option<Symbol>,
+        block_locals: &[Symbol],
+        shadowed: &mut Vec<String>,
+    ) {
+        shadowed.extend(params.iter().map(|s| s.as_str().to_string()));
+        if let Some(r) = rest_param {
+            shadowed.push(r.as_str().to_string());
+        }
+        shadowed.extend(extra_params.iter().map(|p| p.name.as_str().to_string()));
+        if let Some(b) = block_param {
+            shadowed.push(b.as_str().to_string());
+        }
+        shadowed.extend(block_locals.iter().map(|s| s.as_str().to_string()));
+    }
+
+    fn collect(
+        e: &Expr,
+        shadowed: &mut Vec<String>,
+        assigned_string: &mut HashSet<String>,
+        tainted: &mut HashSet<String>,
+    ) {
+        match &*e.node {
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+                let prev = shadowed.len();
+                push_lambda_shadowed(params, rest_param, extra_params, block_param, block_locals, shadowed);
+                for p in extra_params {
+                    if let Some(d) = &p.default {
+                        collect(d, shadowed, assigned_string, tainted);
+                    }
+                }
+                collect(body, shadowed, assigned_string, tainted);
+                shadowed.truncate(prev);
+                return;
+            }
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                let s = name.as_str();
+                if !shadowed.iter().any(|x| x == s) {
+                    if is_string_source(value) {
+                        assigned_string.insert(s.to_string());
+                    } else {
+                        tainted.insert(s.to_string());
+                    }
+                }
+            }
+            ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                let s = name.as_str();
+                if !shadowed.iter().any(|x| x == s) {
+                    tainted.insert(s.to_string());
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        let s = name.as_str();
+                        if !shadowed.iter().any(|x| x == s) {
+                            tainted.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| collect(c, shadowed, assigned_string, tainted));
+    }
+
+    fn stamp(e: &mut Expr, string_locals: &HashSet<String>, shadowed: &mut Vec<String>) {
+        match &mut *e.node {
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+                let prev = shadowed.len();
+                push_lambda_shadowed(params, rest_param, extra_params, block_param, block_locals, shadowed);
+                for p in extra_params.iter_mut() {
+                    if let Some(d) = &mut p.default {
+                        stamp(d, string_locals, shadowed);
+                    }
+                }
+                stamp(body, string_locals, shadowed);
+                shadowed.truncate(prev);
+                return;
+            }
+            ExprNode::Var { name, .. } => {
+                if e.ty.is_none()
+                    && string_locals.contains(name.as_str())
+                    && !shadowed.iter().any(|x| x == name.as_str())
+                {
+                    e.ty = Some(crate::ty::Ty::Str);
+                }
+                return;
+            }
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                if e.ty.is_none()
+                    && string_locals.contains(method.as_str())
+                    && !shadowed.iter().any(|x| x == method.as_str())
+                {
+                    e.ty = Some(crate::ty::Ty::Str);
+                }
+                return;
+            }
+            _ => {}
+        }
+        e.node.for_each_child_mut(&mut |c| stamp(c, string_locals, shadowed));
+    }
+
+    let mut assigned_string = HashSet::default();
+    let mut tainted: HashSet<String> = param_locals.iter().cloned().collect();
+    let mut shadowed = Vec::new();
+    collect(body, &mut shadowed, &mut assigned_string, &mut tainted);
+    let string_locals: HashSet<String> = assigned_string
+        .into_iter()
+        .filter(|name| !tainted.contains(name))
+        .collect();
+    if !string_locals.is_empty() {
+        shadowed.clear();
+        stamp(body, &string_locals, &mut shadowed);
     }
 }
 
@@ -3023,11 +3183,85 @@ pub(crate) fn render_locals_keys(
     views: &[View],
     controllers: &[crate::dialect::Controller],
     library_classes: &[crate::dialect::LibraryClass],
+    models: &[crate::dialect::Model],
 ) -> crate::det::HashMap<(String, String), Vec<String>> {
     use std::collections::BTreeSet;
     use crate::det::HashMap;
     use crate::lower::view::RenderPartial;
     let mut acc: HashMap<(String, String), BTreeSet<String>> = HashMap::default();
+
+    fn is_turbo_broadcast_render(method: &str) -> bool {
+        let Some(rest) = method.strip_prefix("broadcast_") else { return false };
+        let rest = rest.strip_suffix("_to").unwrap_or(rest);
+        let rest = rest.strip_suffix("_later").unwrap_or(rest);
+        matches!(
+            rest,
+            "append" | "prepend" | "replace" | "update" | "before" | "after" | "action" | "render"
+        )
+    }
+
+    fn record_partial_hash_locals(
+        entries: &[(Expr, Expr)],
+        allow_layout: bool,
+        own_dir: Option<&str>,
+        lookup_dirs: &[String],
+        existing: &crate::det::HashSet<(String, String)>,
+        stems: &PartialStems,
+        acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
+    ) {
+        let mut partial: Option<String> = None;
+        let mut keys: Vec<String> = Vec::new();
+        for (k, v) in entries {
+            let key = match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                _ => "",
+            };
+            match (key, &*v.node) {
+                ("partial", ExprNode::Lit { value: Literal::Str { value } }) => {
+                    partial = Some(value.clone());
+                }
+                ("layout", ExprNode::Lit { value: Literal::Str { value } }) if allow_layout => {
+                    partial = Some(value.clone());
+                }
+                ("locals", ExprNode::Hash { entries: le, .. }) => {
+                    for (lk, _) in le {
+                        match &*lk.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => {
+                                keys.push(value.as_str().to_string());
+                            }
+                            ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => {
+                                keys.push(value.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(p) = partial {
+            let resolved = match p.rsplit_once('/') {
+                Some((d, n)) => Some((d.to_string(), n.to_string())),
+                None => lookup_dirs
+                    .iter()
+                    .find(|d| {
+                        existing.contains(&(
+                            camelize_path(&snake_case(d)),
+                            p.trim_start_matches('_').to_string(),
+                        ))
+                    })
+                    .or(lookup_dirs.first())
+                    .cloned()
+                    .or_else(|| own_dir.map(str::to_string))
+                    .map(|d| (d, p.clone())),
+            };
+            if let Some((d, n)) = resolved {
+                let key = stems.key(&camelize_path(&snake_case(&d)), &n);
+                acc.entry(key).or_default().extend(keys);
+            }
+        }
+    }
 
     fn scan(
         e: &Expr,
@@ -3040,67 +3274,39 @@ pub(crate) fn render_locals_keys(
         acc: &mut crate::det::HashMap<(String, String), std::collections::BTreeSet<String>>,
     ) {
         // `render turbo_stream: turbo_stream.update("flash", partial:
-        // "flash", locals: {…})` — the builder's option hash is a
-        // `render partial:` in everything but spelling, and the locals
-        // it names are the partial's interface just the same. The bare
-        // name resolves against `own_dir`, which a controller scan
-        // supplies as the controller's view directory.
-        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node {
-            let builder = match &*recv.node {
-                ExprNode::Send { recv: None, method, args, block: None, .. } => {
-                    method.as_str() == "turbo_stream" && args.is_empty()
-                }
-                ExprNode::Var { name, .. } => name.as_str() == "turbo_stream",
-                _ => false,
-            };
-            if builder
-                && matches!(
-                    method.as_str(),
-                    "append" | "prepend" | "replace" | "update" | "before" | "after"
-                )
-            {
-                for a in args.iter() {
-                    let ExprNode::Hash { entries, .. } = &*a.node else { continue };
-                    let mut partial: Option<String> = None;
-                    let mut keys: Vec<String> = Vec::new();
-                    for (k, v) in entries {
-                        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
-                            continue;
-                        };
-                        match (key.as_str(), &*v.node) {
-                            ("partial", ExprNode::Lit { value: Literal::Str { value } }) => {
-                                partial = Some(value.clone());
-                            }
-                            ("locals", ExprNode::Hash { entries: le, .. }) => {
-                                for (lk, _) in le {
-                                    if let ExprNode::Lit { value: Literal::Sym { value } } = &*lk.node {
-                                        keys.push(value.as_str().to_string());
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+        // "flash", locals: {…})` and `broadcast_replace_later_to(stream,
+        // partial: "loops/panel_signal", locals: { container: self })` —
+        // both carry a `partial:` + `locals:` hash that declares the
+        // target partial's interface just as a direct `render` does.
+        if let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node {
+            let is_turbo_builder = recv.as_ref().is_some_and(|recv| {
+                let builder = match &*recv.node {
+                    ExprNode::Send { recv: None, method, args, block: None, .. } => {
+                        method.as_str() == "turbo_stream" && args.is_empty()
                     }
-                    if let Some(p) = partial {
-                        let resolved = match p.rsplit_once('/') {
-                            Some((d, n)) => Some((d.to_string(), n.to_string())),
-                            None => lookup_dirs
-                                .iter()
-                                .find(|d| {
-                                    existing.contains(&(
-                                        camelize_path(&snake_case(d)),
-                                        p.trim_start_matches('_').to_string(),
-                                    ))
-                                })
-                                .or(lookup_dirs.first())
-                                .cloned()
-                                .or_else(|| own_dir.map(str::to_string))
-                                .map(|d| (d, p.clone())),
-                        };
-                        if let Some((d, n)) = resolved {
-                            let key = stems.key(&camelize_path(&snake_case(&d)), &n);
-                            acc.entry(key).or_default().extend(keys);
-                        }
+                    ExprNode::Var { name, .. } => name.as_str() == "turbo_stream",
+                    _ => false,
+                };
+                builder
+                    && matches!(
+                        method.as_str(),
+                        "append" | "prepend" | "replace" | "update" | "before" | "after"
+                    )
+            });
+            let is_receiver_render = recv.is_some()
+                && matches!(method.as_str(), "render" | "render_to_string");
+            if is_turbo_builder || is_turbo_broadcast_render(method.as_str()) || is_receiver_render {
+                for a in args.iter() {
+                    if let ExprNode::Hash { entries, .. } = &*a.node {
+                        record_partial_hash_locals(
+                            entries,
+                            is_receiver_render,
+                            own_dir,
+                            lookup_dirs,
+                            existing,
+                            stems,
+                            acc,
+                        );
                     }
                 }
             }
@@ -3247,10 +3453,23 @@ pub(crate) fn render_locals_keys(
         for a in c.actions() {
             scan(&a.body, None, &dirs, &existing, &stems, &mut acc);
         }
+        for m in c.class_methods() {
+            scan(&m.body, None, &dirs, &existing, &stems, &mut acc);
+        }
     }
     for lc in library_classes {
         for m in &lc.methods {
             scan(&m.body, None, &[], &existing, &stems, &mut acc);
+        }
+    }
+    for m in models {
+        for method in m.methods() {
+            scan(&method.body, None, &[], &existing, &stems, &mut acc);
+        }
+        for item in &m.body {
+            if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item {
+                scan(expr, None, &[], &existing, &stems, &mut acc);
+            }
         }
     }
     // A form-builder local is NOT interface: the bound partial inlines
@@ -3481,9 +3700,10 @@ pub(crate) fn partial_call_contracts(
     views: &[View],
     controllers: &[crate::dialect::Controller],
     library_classes: &[crate::dialect::LibraryClass],
+    models: &[crate::dialect::Model],
 ) -> crate::det::HashMap<(String, String), PartialCallContract> {
     let closures = view_ivar_closures(views, controllers);
-    let keys_map = render_locals_keys(views, controllers, library_classes);
+    let keys_map = render_locals_keys(views, controllers, library_classes, models);
     let stems = PartialStems::of(views);
     // Same record derivation as `build_library_class` / `partial_extras_map`
     // so `flash_locals` sees one handed name across def and callers.
@@ -4113,7 +4333,7 @@ pub(super) fn partial_extras_map(
     let known_models: Vec<String> =
         app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
     let closures = view_ivar_closures(&app.views, &app.controllers);
-    let keys_map = render_locals_keys(&app.views, &app.controllers, &app.library_classes);
+    let keys_map = render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models);
     let stems = PartialStems::of(&app.views);
     let collection_locals = collection_element_locals(&app.views, app);
     let ivar_records = ivar_record_partials(&app.views, &app.controllers, &app.library_classes);

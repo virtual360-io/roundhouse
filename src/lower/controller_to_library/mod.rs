@@ -391,7 +391,7 @@ pub fn lower_controllers_with_arel_views_assocs_and_routes(
     // Controller-side partial renders (`render partial: "commentbox",
     // locals: {…}`) bind against the partial's def-site parameter order.
     let partials: PartialMap =
-        crate::lower::view_to_library::partial_call_contracts(views, controllers, library_classes);
+        crate::lower::view_to_library::partial_call_contracts(views, controllers, library_classes, models);
 
     let mut all_methods: Vec<(Vec<MethodDef>, &Controller)> = Vec::new();
     crate::timings::phase("lower: controllers build", || {

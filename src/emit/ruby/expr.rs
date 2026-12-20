@@ -1525,6 +1525,7 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
+        ExprNode::Let { .. } => true,
         ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
