@@ -3484,9 +3484,7 @@ pub(crate) fn render_locals_keys(
         let (dir, base) = split_view_name(v.name.as_str());
         if !dir.is_empty() && base.starts_with('_') {
             let key = stems.key(&camelize_path(&snake_case(dir)), base);
-            let mut names = crate::det::HashSet::default();
-            collect_partial_referenced_names(&v.body, &mut names);
-            partial_reads.insert(key, names);
+            collect_partial_referenced_names(&v.body, partial_reads.entry(key).or_default());
         }
     }
     for v in views {

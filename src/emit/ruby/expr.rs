@@ -1205,6 +1205,9 @@ fn emit_bool_op_operand(
         ExprNode::Seq { exprs } if exprs.len() > 1 => {
             return format!("({s})");
         }
+        ExprNode::Let { .. } => {
+            return format!("({s})");
+        }
         // `..`/`...` bind looser than `&&`/`||`: `r || a..b` is
         // `(r || a)..b`.
         ExprNode::Range { .. } => {
