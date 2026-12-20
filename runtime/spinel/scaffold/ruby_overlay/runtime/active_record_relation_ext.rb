@@ -775,7 +775,7 @@ module ActiveRecord
           end
         when :has_many, :has_one
           if model.respond_to?(:"_preload_batch_#{name}")
-            out = preload_scoped_direct_children(group, refl, name, loaded_m, setter_m, target_m, scope)
+            out = scope.scoping { model.public_send(:"_preload_batch_#{name}", group) } || []
           else
             # Scoped association without a raw batch loader (e.g. `has_many :active_cards, -> { ... }`):
             # merge the preloader scope onto the association's relation when it returns a Relation;

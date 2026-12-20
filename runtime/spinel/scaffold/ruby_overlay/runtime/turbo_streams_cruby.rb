@@ -16,14 +16,23 @@ module Turbo
         Turbo::Streams::StreamName.stream_name_from(parts)
       end
 
-      def broadcast_replace_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **_rendering)
+      def _cruby_render_body(html, content, rendering)
+        return html.to_s unless html.nil?
+        return content.to_s unless content.nil?
+        if rendering && !rendering.empty? && defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
+          return ActionView::ViewHelpers.render_view_dynamic(**rendering).to_s
+        end
+        ""
+      end
+
+      def broadcast_replace_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **rendering)
         if REPLACE_EXPECTED[0] >= 0
           REPLACE_CALLS[0] = REPLACE_CALLS[0] + 1
           return nil
         end
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
-        body = (html || content || "").to_s
+        body = _cruby_render_body(html, content, rendering)
         if target.nil? && !targets.nil?
           extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
           Broadcasts.record(action: :replace, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")
@@ -36,10 +45,10 @@ module Turbo
         broadcast_replace_to(*streamables, **rendering)
       end
 
-      def broadcast_update_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **_rendering)
+      def broadcast_update_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **rendering)
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
-        body = (html || content || "").to_s
+        body = _cruby_render_body(html, content, rendering)
         if target.nil? && !targets.nil?
           extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
           Broadcasts.record(action: :update, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")
@@ -52,10 +61,10 @@ module Turbo
         broadcast_update_to(*streamables, **rendering)
       end
 
-      def broadcast_append_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **_rendering)
+      def broadcast_append_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **rendering)
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
-        body = (html || content || "").to_s
+        body = _cruby_render_body(html, content, rendering)
         if target.nil? && !targets.nil?
           extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
           Broadcasts.record(action: :append, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")
@@ -68,10 +77,10 @@ module Turbo
         broadcast_append_to(*streamables, **rendering)
       end
 
-      def broadcast_prepend_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **_rendering)
+      def broadcast_prepend_to(*streamables, target: nil, targets: nil, html: nil, content: nil, attributes: "", **rendering)
         stream = _cruby_stream_name(streamables)
         return nil if stream.nil?
-        body = (html || content || "").to_s
+        body = _cruby_render_body(html, content, rendering)
         if target.nil? && !targets.nil?
           extra = %( targets="#{ActionView::ViewHelpers.html_escape(targets.to_s)}")
           Broadcasts.record(action: :prepend, stream: stream, target: "", html: body, attributes: "#{attributes}#{extra}")

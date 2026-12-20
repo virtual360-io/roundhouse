@@ -99,12 +99,11 @@ module ActiveStorage
     def save!
       return true if persisted?
       data = @pending_upload_data
-      if !data.nil?
-        @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, data.bytesize) : SecureRandom.base36(28) if @key.nil? || @key.empty?
-        Blob.service.upload(@key, data)
-      elsif @key.nil? || @key.empty?
-        @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, @byte_size.to_i) : SecureRandom.base36(28)
+      if @key.nil? || @key.empty?
+        size = data.nil? ? @byte_size.to_i : data.bytesize
+        @key = Blob.respond_to?(:generate_key) ? Blob.generate_key(@filename, size) : SecureRandom.base36(28)
       end
+      @key = SecureRandom.base36(28) if Blob.service.exist?(@key)
       prev_id = @id
       @id = ActiveRecord.adapter.insert("active_storage_blobs", {
         "key" => @key,
