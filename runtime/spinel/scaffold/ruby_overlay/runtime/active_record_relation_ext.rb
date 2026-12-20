@@ -157,7 +157,7 @@ module ActiveRecord
     # or EXPLAIN (PostgreSQL) on the relation's SQL and returns a readable plan.
     def explain
       sql = to_sql
-      plan_sql = if ActiveRecord.adapter.respond_to?(:dialect_name) && ActiveRecord.adapter.dialect_name.to_s == "postgresql"
+      plan_sql = if defined?(Db) && Db.respond_to?(:adapter_name) && Db.adapter_name.to_s == "postgresql"
         "EXPLAIN #{sql}"
       else
         "EXPLAIN QUERY PLAN #{sql}"

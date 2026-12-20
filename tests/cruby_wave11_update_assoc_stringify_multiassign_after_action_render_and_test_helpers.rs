@@ -44,11 +44,15 @@ end
             r#"Rails.application.routes.draw do
   get "/boards/:id", to: "boards#show"
   post "/boards/:id/refuse", to: "boards#refuse"
+  get "/boards/:id/inline_title", to: "boards#inline_title"
+  get "/outer_after", to: "outer_after#index"
 end
 "#,
         )
         .write("docs/api.md", "# API Docs\n")
         .write("images/publish_credential", "#!/bin/sh\necho ok\n")
+        .write("config/client.pem", "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n")
+        .write("config/settings.ejson", "{\"_public_key\":\"abc\"}\n")
         .write(
             "app/models/application_record.rb",
             "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
@@ -160,6 +164,11 @@ end
     return send(:render, turbo_stream: streams, status: :unprocessable_entity)
   end
 
+  def inline_title
+    @title = "Hello <World>"
+    return send(:render, inline: "<h1><%= @title %></h1>")
+  end
+
   private
 
   def wrap_measure
@@ -171,6 +180,31 @@ end
 
   def record_after
     response.set_header("X-Inside-Around", @inside_around ? "yes" : "no")
+  end
+end
+"#,
+        )
+        .write(
+            "app/controllers/outer_after_controller.rb",
+            r#"class OuterAfterController < ApplicationController
+  after_action :record_outer_after
+  around_action :skip_without_yield
+
+  def index
+    render plain: "should-not-run"
+  end
+
+  private
+
+  def skip_without_yield
+    @inside_around = true
+    render plain: "cached"
+  ensure
+    @inside_around = false
+  end
+
+  def record_outer_after
+    response.set_header("X-Outer-After", @inside_around ? "inside" : "outside")
   end
 end
 "#,
@@ -189,29 +223,45 @@ end
             r#"require "test_helper"
 
 class Wave11Test < ActionDispatch::IntegrationTest
-  test "update! sets belongs_to via dynamic hash splat and clears with nil" do
+  test "update! sets belongs_to via dynamic hash splat, preserves key order, and clears with nil" do
     vm = Vm.create!(name: "vm-1")
+    vm2 = Vm.create!(name: "vm-2")
     c = Container.create!(state: "pending")
     c.deploy_to!(vm)
     assert_equal [vm.id, "running"], [c.reload.vm_id, c.state]
+    c.deploy_to!(vm, vm_id: vm2.id)
+    assert_equal vm2.id, c.reload.vm_id
     c.deploy_to!(nil, state: "stopped")
     assert_nil c.reload.vm_id
     assert_equal "stopped", c.state
   end
 
-  test "stringify_keys works on symbol-keyed hashes returned by to_h" do
+  test "stringify_keys, symbolize_keys!, and deep variants work on CRuby hashes" do
     c = Container.new
     rows = c.normalize_rows([{ name: "ci", column_id: 7 }])
     assert_equal [{ "name" => "ci", "column_id" => 7 }], rows
+    sym_hash = { a: 1 }
+    assert_equal({ a: 1 }, sym_hash.symbolize_keys!)
+    assert_equal({ a: 1 }, sym_hash.deep_symbolize_keys)
+    str_hash = { "a" => { "b" => 2 } }
+    assert_equal({ a: { b: 2 } }, str_hash.deep_symbolize_keys)
+    assert_equal({ "a" => { "b" => 2 } }, ({ a: { b: 2 } }).deep_stringify_keys)
   end
 
-  test "top-level rest multi-write coerces nil and scalars safely" do
+  test "top-level rest multi-write coerces nil and scalars safely without breaking named regex capture" do
     c = Container.new
     assert_nil c.first_change({ "other" => [1, 2] })
     assert_equal "state", c.first_change({ "state" => ["a", "b"] })
     x, *rest = nil
     assert_nil x
     assert_equal [], rest
+
+    idx = /(?<word>foo)/ =~ "foo"
+    assert_equal 0, idx
+    assert_equal "foo", word
+    miss = /(?<other>bar)/ =~ "foo"
+    assert_nil miss
+    assert_nil other
   end
 
   test "test_helper keyword helper with non-literal default keeps keywords" do
@@ -255,9 +305,25 @@ class Wave11Test < ActionDispatch::IntegrationTest
     assert_includes plan, "EXPLAIN for:"
   end
 
-  test "docs and images helper scripts are carried in emitted tree" do
+  test "after_action declared before around_action runs outside even when around does not yield" do
+    get "/outer_after"
+    assert_response :ok
+    assert_equal "cached", response.body
+    assert_equal "outside", response.headers["X-Outer-After"]
+  end
+
+  test "controller render inline populates controller assigns and escapes unsafe values" do
+    b = Board.create!(name: "Dev")
+    get "/boards/#{b.id}/inline_title"
+    assert_response :ok
+    assert_equal "<h1>Hello &lt;World&gt;</h1>", response.body
+  end
+
+  test "docs and images helper scripts are carried while private keys and ejson are excluded" do
     assert File.file?(Rails.root.join("docs/api.md"))
     assert File.file?(Rails.root.join("images/publish_credential"))
+    refute File.exist?(Rails.root.join("config/client.pem"))
+    refute File.exist?(Rails.root.join("config/settings.ejson"))
   end
 end
 "#,
@@ -278,6 +344,27 @@ class Wave11ViewTest < ActionView::TestCase
     inline_out = render inline: "<%= render layout: \"shared/panel\", locals: { kind: \"alert\" } do %>Watch out<% end %>"
     assert_includes inline_out, '<p class="toast-alert">Watch out</p>'
     assert_select "p.toast-alert", text: "Watch out"
+
+    assert_equal "<p>Hello</p>", content_tag(:p, "Hello")
+    assert_equal '<p class="note">Hi &lt;b&gt;</p>', content_tag(:p, "Hi <b>", class: "note")
+
+    escaped_block = render(layout: "shared/panel", locals: { kind: "info" }) { "<script>x</script>" }
+    assert_includes escaped_block, "&lt;script&gt;x&lt;/script&gt;"
+    refute_includes escaped_block, "<script>"
+
+    escaped_inline = render(inline: "<p><%= value %></p>", locals: { value: "<b>xss</b>" })
+    assert_equal "<p>&lt;b&gt;xss&lt;/b&gt;</p>", escaped_inline
+
+    nested_inline = render(inline: "before<%= render(inline: \"mid\") %>after")
+    assert_equal "beforemidafter", nested_inline
+
+    b1 = Board.create!(name: "Alpha")
+    b2 = Board.create!(name: "Beta")
+    obj_out = render(partial: "boards/spot", object: b1, as: :board, locals: { label: "one" })
+    assert_includes obj_out, "Alpha:one"
+    coll_out = render(partial: "boards/spot", collection: [b1, b2], as: :board, locals: { label: "all" })
+    assert_includes coll_out, "Alpha:all"
+    assert_includes coll_out, "Beta:all"
   end
 end
 "#,

@@ -155,6 +155,12 @@ module ActionView
 
       path = nil
       locals = {}
+      collection = nil
+      has_collection = false
+      has_object = false
+      object_val = nil
+      as_name = nil
+      spacer_template = nil
       if options.is_a?(String) || options.is_a?(Symbol)
         path = options.to_s
         locals.merge!(locals_arg) if locals_arg.is_a?(Hash)
@@ -166,7 +172,16 @@ module ActionView
       elsif opts.key?(:partial)
         path = opts[:partial].to_s
         locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
-        opts.each { |k, v| locals[k] = v unless %i[partial locals formats variants object collection layout].include?(k) }
+        if opts.key?(:collection)
+          has_collection = true
+          collection = opts[:collection]
+        elsif opts.key?(:object)
+          has_object = true
+          object_val = opts[:object]
+        end
+        as_name = opts[:as].to_s if opts.key?(:as) && !opts[:as].nil?
+        spacer_template = opts[:spacer_template].to_s if opts.key?(:spacer_template) && !opts[:spacer_template].nil?
+        opts.each { |k, v| locals[k] = v unless %i[partial locals formats variants object collection as spacer_template layout].include?(k) }
       elsif opts.key?(:layout)
         path = opts[:layout].to_s
         locals.merge!(opts[:locals]) if opts[:locals].is_a?(Hash)
@@ -184,6 +199,26 @@ module ActionView
 
       path = "#{caller_dir}/#{path}" if caller_dir && !caller_dir.empty? && !path.include?("/")
       mod, meth = resolve_view_method(path)
+      local_name = (as_name && !as_name.empty?) ? as_name : path.to_s.split("/").last.to_s.sub(/\A_/, "")
+      if has_collection
+        return SafeString.new("") if collection.nil?
+        items = collection.respond_to?(:to_a) ? collection.to_a : Array(collection)
+        return SafeString.new("") if items.empty?
+        spacer_html = if spacer_template
+          sp_path = (caller_dir && !caller_dir.empty? && !spacer_template.include?("/")) ? "#{caller_dir}/#{spacer_template}" : spacer_template
+          sp_mod, sp_meth = resolve_view_method(sp_path)
+          invoke_view_method(sp_mod, sp_meth, locals, ctrl).to_s
+        end
+        parts = []
+        items.each_with_index do |item, idx|
+          item_locals = locals.merge(local_name.to_sym => item, :"#{local_name}_counter" => idx)
+          parts << invoke_view_method(mod, meth, item_locals, ctrl, &block).to_s
+        end
+        return SafeString.new(spacer_html ? parts.join(spacer_html) : parts.join)
+      end
+      if has_object
+        locals = locals.merge(local_name.to_sym => object_val)
+      end
       invoke_view_method(mod, meth, locals, ctrl, &block)
     end
 
@@ -221,7 +256,10 @@ module ActionView
         if str_locals.key?(key)
           [true, str_locals[key]]
         elsif key == "yield_body" && block
-          [true, yielded.is_a?(SafeString) ? yielded : SafeString.new(yielded.to_s)]
+          safe_yield = (yielded.is_a?(SafeString) || (yielded.respond_to?(:html_safe?) && yielded.html_safe?)) ?
+            SafeString.new(yielded.to_s) :
+            SafeString.new(html_escape(yielded))
+          [true, safe_yield]
         elsif key == "flash" && ctrl && ctrl.respond_to?(:flash)
           [true, ctrl.flash]
         elsif key == "notice" && ctrl && ctrl.respond_to?(:flash)
@@ -273,41 +311,141 @@ module ActionView
       result.is_a?(SafeString) ? result : SafeString.new(result.to_s)
     end
 
+    def self.erb_escape(value)
+      return "" if value.nil?
+      return value.to_s if value.is_a?(SafeString) || (value.respond_to?(:html_safe?) && value.html_safe?)
+      html_escape(value)
+    end
+
+    class InlineErbContext
+      def initialize(controller = nil)
+        @__rh_controller = controller
+        if controller
+          controller.instance_variables.each do |ivar|
+            next if ivar == :@__rh_controller || ivar == :@_rh_erbout
+            instance_variable_set(ivar, controller.instance_variable_get(ivar))
+          end
+        end
+      end
+
+      def flash
+        @__rh_controller && @__rh_controller.respond_to?(:flash) ? @__rh_controller.flash : {}
+      end
+
+      def tag(*args, **kwargs, &block)
+        if args.empty? && kwargs.empty? && block.nil?
+          ActionView::TagBuilder.new
+        else
+          ActionView::ViewHelpers.tag(*args, **kwargs, &block)
+        end
+      end
+
+      def content_tag(name, content_or_options = nil, options = nil, escape = true, &block)
+        if block
+          body = block.call
+          opts = content_or_options.is_a?(Hash) ? content_or_options : {}
+          if !escape || body.is_a?(SafeString) || (body.respond_to?(:html_safe?) && body.html_safe?)
+            SafeString.new(ActionView::ViewHelpers.content_tag_html(name, body.to_s, opts))
+          else
+            SafeString.new(ActionView::ViewHelpers.content_tag(name, body, opts))
+          end
+        else
+          opts = options.is_a?(Hash) ? options : {}
+          if !escape || content_or_options.is_a?(SafeString) || (content_or_options.respond_to?(:html_safe?) && content_or_options.html_safe?)
+            SafeString.new(ActionView::ViewHelpers.content_tag_html(name, content_or_options.to_s, opts))
+          else
+            SafeString.new(ActionView::ViewHelpers.content_tag(name, content_or_options, opts))
+          end
+        end
+      end
+
+      def raw(value)
+        ActionView::ViewHelpers.raw(value)
+      end
+
+      def h(value)
+        ActionView::ViewHelpers.html_escape(value)
+      end
+
+      def render(options = nil, locals_arg = nil, **kwargs, &block)
+        ActionView::ViewHelpers.render_view_dynamic(
+          options,
+          locals_arg,
+          controller: @__rh_controller,
+          context: self,
+          **kwargs,
+          &block
+        )
+      end
+
+      def method_missing(name, *args, **kwargs, &block)
+        if ActionView::ViewHelpers.respond_to?(name)
+          ActionView::ViewHelpers.public_send(name, *args, **kwargs, &block)
+        elsif defined?(RouteHelpers) && RouteHelpers.respond_to?(name)
+          RouteHelpers.public_send(name, *args, **kwargs, &block)
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(name, include_private = false)
+        ActionView::ViewHelpers.respond_to?(name) ||
+          (defined?(RouteHelpers) && RouteHelpers.respond_to?(name)) ||
+          super
+      end
+    end
+
     def self.render_erb_inline(template, locals: {}, context: nil, controller: nil)
       require "erb"
       rewritten = rewrite_erb_capture_blocks(template)
       compiled = ERB.new(rewritten, trim_mode: "-", eoutvar: "@_rh_erbout").src
-      target = context || Object.new
+      target = context || InlineErbContext.new(controller)
       b = target.instance_eval { binding }
       locals.each { |k, v| b.local_variable_set(k.to_sym, v) }
       b.local_variable_set(:_rh_erb_stack, [])
-      target.instance_variable_set(:@_rh_erbout, +"")
-      eval(compiled, b, "(inline erb)")
-      out = target.instance_variable_get(:@_rh_erbout).to_s
-      SafeString.new(out)
+      had_prev = target.instance_variable_defined?(:@_rh_erbout)
+      prev_buf = had_prev ? target.instance_variable_get(:@_rh_erbout) : nil
+      result = begin
+        eval(compiled, b, "(inline erb)")
+      ensure
+        if had_prev
+          target.instance_variable_set(:@_rh_erbout, prev_buf)
+        elsif target.instance_variable_defined?(:@_rh_erbout)
+          target.remove_instance_variable(:@_rh_erbout)
+        end
+      end
+      SafeString.new(result.to_s)
     end
 
     # Translate Rails-style `<%= helper ... do %>...<% end %>` into buffer
-    # capture blocks so stdlib `ERB` can compile inline view templates.
+    # capture blocks and HTML-escape ordinary `<%= expr %>` interpolations
+    # (preserving `<%== expr %>` raw output and `SafeString` values) so
+    # stdlib `ERB` compiles inline view templates safely.
     def self.rewrite_erb_capture_blocks(src)
-      tokens = src.scan(/<%=.*?%>|<%.*?%>|[^<]+|</m)
+      tokens = src.scan(/<%==.*?%>|<%=.*?%>|<%.*?%>|[^<]+|</m)
       out = +""
       stack = []
       tokens.each do |tok|
-        if tok.start_with?("<%=") && tok.end_with?("%>")
-          inner = tok[3..-3].strip
+        trim = tok.end_with?("-%>")
+        close_tag = trim ? "-%>" : "%>"
+        end_idx = trim ? -4 : -3
+        if tok.start_with?("<%==") && tok.end_with?("%>")
+          inner = tok[4..end_idx].strip
+          out << "<%= (#{inner}).to_s #{close_tag}"
+        elsif tok.start_with?("<%=") && tok.end_with?("%>")
+          inner = tok[3..end_idx].strip
           if inner.match?(/\bdo(?:\s*\|[^|]*\|)?\z/)
             stack << :capture
-            out << "<% @_rh_erbout << (#{inner} _rh_erb_stack.push(@_rh_erbout); @_rh_erbout = +\"\" %>"
+            out << "<% @_rh_erbout << ActionView::ViewHelpers.erb_escape((#{inner} _rh_erb_stack.push(@_rh_erbout); @_rh_erbout = +\"\" #{close_tag}"
           else
-            out << tok
+            out << "<%= ActionView::ViewHelpers.erb_escape((#{inner})) #{close_tag}"
           end
         elsif tok.start_with?("<%") && tok.end_with?("%>") && !tok.start_with?("<%#")
-          inner = tok[2..-3].strip
+          inner = tok[2..end_idx].strip
           if inner == "end" && !stack.empty?
             kind = stack.pop
             if kind == :capture
-              out << "<% _rh_cap = @_rh_erbout; @_rh_erbout = _rh_erb_stack.pop; _rh_cap; end).to_s %>"
+              out << "<% _rh_cap = @_rh_erbout; @_rh_erbout = _rh_erb_stack.pop; SafeString.new(_rh_cap); end)) #{close_tag}"
             else
               out << tok
             end

@@ -17262,7 +17262,9 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
     fn secret(rel: &str, name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
         if ["secret", "password", "master.key"].iter().any(|word| lower.contains(word))
-            || lower.ends_with(".key")
+            || [".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".ejson", ".enc", ".der"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
         {
             return true;
         }

@@ -639,7 +639,22 @@ module ActionView
     end
 
     def content_tag(name, content_or_options = nil, options = nil, escape = true, &block)
-      ActionView::ViewHelpers.content_tag(name, content_or_options, options, escape, &block)
+      if block
+        body = block.call
+        opts = content_or_options.is_a?(Hash) ? content_or_options : {}
+        if !escape || body.is_a?(SafeString) || (body.respond_to?(:html_safe?) && body.html_safe?)
+          SafeString.new(ActionView::ViewHelpers.content_tag_html(name, body.to_s, opts))
+        else
+          SafeString.new(ActionView::ViewHelpers.content_tag(name, body, opts))
+        end
+      else
+        opts = options.is_a?(Hash) ? options : {}
+        if !escape || content_or_options.is_a?(SafeString) || (content_or_options.respond_to?(:html_safe?) && content_or_options.html_safe?)
+          SafeString.new(ActionView::ViewHelpers.content_tag_html(name, content_or_options.to_s, opts))
+        else
+          SafeString.new(ActionView::ViewHelpers.content_tag(name, content_or_options, opts))
+        end
+      end
     end
 
     def raw(value)

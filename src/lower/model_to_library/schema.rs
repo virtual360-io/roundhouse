@@ -6630,6 +6630,44 @@ fn synth_update_hash(
     };
 
     let mut stmts: Vec<Expr> = Vec::new();
+    let assoc_names: std::collections::BTreeSet<Symbol> = model
+        .associations()
+        .into_iter()
+        .filter_map(|a| match a {
+            Association::BelongsTo { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let column_names: std::collections::BTreeSet<Symbol> =
+        table.columns.iter().map(|c| c.name.clone()).collect();
+    let ruby_belongs_to_writers: Vec<(Symbol, Symbol)> =
+        if runtime_relation == super::RuntimeRelation::Present {
+            model
+                .associations()
+                .into_iter()
+                .filter_map(|assoc| {
+                    let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else {
+                        return None;
+                    };
+                    if column_names.contains(name) {
+                        return None;
+                    }
+                    let writer = Symbol::from(format!("{}=", name.as_str()));
+                    let has_writer = if *polymorphic {
+                        !polymorphic_targets.is_empty()
+                            || super::associations::model_defines_instance_method(model, &writer)
+                    } else {
+                        table.columns.iter().any(|c| &c.name == foreign_key)
+                            || super::associations::model_defines_instance_method(model, &writer)
+                    };
+                    has_writer.then(|| (name.clone(), writer))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let ordered_dispatch = !ruby_belongs_to_writers.is_empty();
+    let mut ordered_arms: Vec<crate::expr::Arm> = Vec::new();
 
     for col in &table.columns {
         if col.name.as_str() == "id" {
@@ -6685,22 +6723,14 @@ fn synth_update_hash(
             },
         );
 
-        stmts.push(when_present(&col.name, raw_assign));
-        if column.is_temporal() {
+        let normalize_assign = if column.is_temporal() {
             // Normalize a native `Time` into the raw ISO-text slot
             // through the slot's formatter, the same funnel
             // `synth_initialize` uses. `update! last_active_at:
             // Time.now` is the campfire shape, and without this the slot
             // keeps a Time whose `to_s` is not Rails' storage form.
-            //
-            // A SIBLING statement, not nested inside the `key?` guard.
-            // Its own nil check already subsumes the key check — an
-            // absent key reads nil — and flat statements are what every
-            // other synthesizer here emits. Nesting an `If` in
-            // then-position is a shape the python emitter renders on one
-            // line (`if a: if b: …`), which is a syntax error.
             let normalized = column.format_cast(lookup(&col.name)).expect("temporal format");
-            let normalize_assign = Expr::new(
+            Some(Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
                     recv: Some(self_ref()),
@@ -6709,41 +6739,33 @@ fn synth_update_hash(
                     block: None,
                     parenthesized: false,
                 },
-            );
-            // Guarded by `attrs.key?`, the PATCH test the slot write
-            // above uses — NOT a nil test on the value. It used to be
-            // `!Cast(attrs[:col], slot).nil?` (a raw `nil?` on an untyped
-            // hash value is a rust gap), and on the ruby family a Cast to
-            // a String slot renders `.to_s`, which is never nil: every
-            // `update!(status: …)` ran `format_db_time(nil)` into the
-            // NOT NULL `created_at` and wrote it back EMPTY. Found by
-            // once-campfire-rust's model scenario
-            // (scripts/campfire-db-differential): every user a ban, an
-            // unban or a deactivation touched lost its created_at.
-            stmts.push(when_present(&col.name, normalize_assign));
+            ))
+        } else {
+            None
+        };
+
+        if ordered_dispatch {
+            let body = match normalize_assign {
+                Some(norm) => seq(vec![raw_assign, norm]),
+                None => raw_assign,
+            };
+            ordered_arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: col.name.clone() } },
+                guard: None,
+                body,
+            });
+        } else {
+            stmts.push(when_present(&col.name, raw_assign));
+            if let Some(norm) = normalize_assign {
+                // A SIBLING statement, not nested inside the `key?` guard.
+                // Nesting an `If` in then-position is a shape the python
+                // emitter renders on one line (`if a: if b: …`), which is a
+                // syntax error.
+                stmts.push(when_present(&col.name, norm));
+            }
         }
     }
 
-    // Association-object keys (`membership.update!(room: other_room)`)
-    // are DELIBERATELY not assignable here — the name is claimed so it
-    // can't fall through to the virtual-writer loop, and nothing is
-    // emitted for it.
-    //
-    // `synth_initialize` does support them, reading `attrs[:room].id`
-    // through a `Cast` to the target class. That only compiles because
-    // rust routes the constructor through a let-binding path that
-    // strips the statement: an attrs Hash is `HashMap<String,
-    // serde_json::Value>` on every strict target, and a model instance
-    // cannot be a `serde_json::Value`. Emitting it from an ordinary
-    // method makes the impossibility a compile error instead of a
-    // silently-dropped statement.
-    //
-    // THE COST WAS NOT NIL, and this note used to say it was: the key
-    // was SILENTLY DROPPED. campfire's `rooms(:designers).update!
-    // creator: users(:jz)` wrote nothing, `can_administer?` stayed
-    // false, and the test read as a permissions failure with nothing
-    // pointing at mass assignment.
-    //
     // Association-object keys (`membership.update!(room: other_room)`):
     // on strict targets (`RuntimeRelation::Absent`) the attrs Hash is
     // `HashMap<String, serde_json::Value>` and cannot carry a record
@@ -6752,43 +6774,52 @@ fn synth_update_hash(
     // On the Ruby family (`RuntimeRelation::Present`), `attrs` is a
     // plain Ruby Hash that CAN hold records (including through dynamic
     // `**{ vm: vm }.merge(...)` splats call-site rewriting cannot see),
-    // so route each `belongs_to` key through its `<name>=` writer when
-    // present in `attrs`.
-    let assoc_names: std::collections::BTreeSet<Symbol> = model
-        .associations()
-        .into_iter()
-        .filter_map(|a| match a {
-            Association::BelongsTo { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    if runtime_relation == super::RuntimeRelation::Present {
-        for assoc in model.associations() {
-            let Association::BelongsTo { name, foreign_key, polymorphic, polymorphic_targets, .. } = assoc else {
-                continue;
-            };
-            let writer = Symbol::from(format!("{}=", name.as_str()));
-            let has_writer = if *polymorphic {
-                !polymorphic_targets.is_empty()
-                    || super::associations::model_defines_instance_method(model, &writer)
-            } else {
-                table.columns.iter().any(|c| &c.name == foreign_key)
-                    || super::associations::model_defines_instance_method(model, &writer)
-            };
-            if has_writer {
-                let assign = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: Some(self_ref()),
-                        method: writer,
-                        args: vec![lookup(name)],
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                stmts.push(when_present(name, assign));
-            }
+    // so dispatch column and `belongs_to` keys together in `attrs`
+    // iteration order so `{ vm: a, vm_id: b.id }` preserves the later
+    // key's value just like Rails' `assign_attributes`.
+    if ordered_dispatch {
+        for (name, writer) in ruby_belongs_to_writers {
+            let assign = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(self_ref()),
+                    method: writer,
+                    args: vec![lookup(&name)],
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            ordered_arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: name } },
+                guard: None,
+                body: assign,
+            });
         }
+        let key = Symbol::from("__rh_attr_key");
+        let key_ref = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: key.clone() });
+        let case = Expr::new(Span::synthetic(), ExprNode::Case { scrutinee: key_ref, arms: ordered_arms });
+        let block = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: vec![key],
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body: case,
+                block_style: Default::default(),
+            },
+        );
+        stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(var_ref(attrs.clone())),
+                method: Symbol::from("each_key"),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            },
+        ));
     }
 
     // Everything else the model can be assigned through: `attr_accessor`

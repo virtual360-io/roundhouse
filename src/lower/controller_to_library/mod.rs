@@ -1591,6 +1591,21 @@ fn build_methods(
             view_ivars,
             partials,
         ) || calls_default_render;
+        // Behind a user hook the dispatcher's parameter is what the hook passed to `super`; selective filters read the
+        // routed `action_name` instead, which the entry must then set.
+        let selective = |only: &[Symbol], except: &[Symbol]| !(only.is_empty() && except.is_empty());
+        let stmt_selective = |p: &PreambleStmt| match p {
+            PreambleStmt::Call { filter, .. } => selective(&filter.only, &filter.except),
+            PreambleStmt::Block { only, except, .. } => selective(only, except),
+            PreambleStmt::Lead { .. } => false,
+        };
+        let reads = reads
+            || (wrapped_pa
+                && (preamble.iter().any(stmt_selective)
+                    || wraps.entries.iter().any(|entry| match entry {
+                        process_action::WrapEntry::After(stmt) => stmt_selective(stmt),
+                        process_action::WrapEntry::Around(f) => selective(&f.only, &f.except),
+                    })));
         dispatcher_reads_action_name = reads;
         let mut dispatcher = synthesize_process_action(
             &preamble,
@@ -2723,7 +2738,7 @@ fn build_filter_preamble(
                     // `only: []` registration.
                     if matches!(filter.kind, FilterKind::Around) {
                         let target = &filter.target;
-                        wraps.around.retain(|a| &a.target != target);
+                        wraps.entries.retain(|entry| !matches!(entry, process_action::WrapEntry::Around(a) if &a.target == target));
                         prepends.retain(|p| !matches!(p, PreambleStmt::Call { filter, .. }
                             if matches!(filter.kind, FilterKind::Around) && &filter.target == target));
                     }
@@ -2734,9 +2749,11 @@ fn build_filter_preamble(
                     if matches!(f.kind, FilterKind::Around) && f.prepend {
                         prepends.push(PreambleStmt::Call { filter: f, halt_check: false });
                     } else if matches!(f.kind, FilterKind::Around) {
-                        wraps.around.push(f);
+                        wraps.entries.push(process_action::WrapEntry::Around(f));
+                    } else if f.prepend {
+                        wraps.entries.insert(0, process_action::WrapEntry::After(PreambleStmt::Call { filter: f, halt_check: false }));
                     } else {
-                        wraps.after.push(PreambleStmt::Call { filter: f, halt_check: false });
+                        wraps.entries.push(process_action::WrapEntry::After(PreambleStmt::Call { filter: f, halt_check: false }));
                     }
                 }
                 // A lambda/proc/block-target `before_action` /
@@ -2768,7 +2785,11 @@ fn build_filter_preamble(
                         halt_check,
                     };
                     if is_after {
-                        wraps.after.push(stmt);
+                        if is_prepend {
+                            wraps.entries.insert(0, process_action::WrapEntry::After(stmt));
+                        } else {
+                            wraps.entries.push(process_action::WrapEntry::After(stmt));
+                        }
                     } else if is_prepend {
                         prepends.push(stmt);
                     } else {

@@ -164,14 +164,55 @@ fn emit_coerced_rest_multi_write(exprs: &[Expr]) -> Option<String> {
         }) {
             return None;
         }
-        // Only treat as a top-level rest multi-write if a following statement
-        // reads `tmp` (e.g. `a = __mw_N[0]`).
+        // Only treat as a top-level rest multi-write when the following
+        // statement indexes `tmp` as an array (`__mw_N[0]`, `__mw_N.drop(k)`,
+        // `__mw_N.length`). Named-capture regex matches (`/(?<word>foo)/ =~ s`)
+        // also bind a `__mw_N` MatchData temporary, but read it via `tmp[:word]`
+        // and `tmp.begin(0)` — never integer indexing or array methods.
         let next = exprs.get(i + 1)?;
-        if expr_mentions_var(next, tmp) {
+        if is_rest_mw_read(next, tmp) && !is_match_data_read(next, tmp) {
             Some(tmp.clone())
         } else {
             None
         }
+    }
+
+    fn is_rest_mw_read(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name == target)
+                    && ((method.as_str() == "[]"
+                        && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Int { .. } })))
+                        || matches!(method.as_str(), "drop" | "length"))
+        );
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && is_rest_mw_read(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
+    fn is_match_data_read(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name == target)
+                    && ((method.as_str() == "[]"
+                        && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { .. } })))
+                        || method.as_str() == "begin")
+        );
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && is_match_data_read(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
     }
 
     fn expr_mentions_var(e: &Expr, target: &Symbol) -> bool {

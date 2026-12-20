@@ -1608,24 +1608,81 @@ module ActiveRecord
     def split_join_clauses(frag)
       markers = [" INNER JOIN ", " LEFT OUTER JOIN ", " LEFT JOIN ", " RIGHT OUTER JOIN ", " CROSS JOIN "]
       out = []
-      pos = 0
       n = frag.length
-      while pos < n
-        next_at = -1
-        markers.each do |marker|
-          idx = frag.index(marker, pos + 1)
-          if !idx.nil? && (next_at == -1 || idx < next_at)
-            next_at = idx
+      start = 0
+      i = 0
+      in_single = false
+      in_double = false
+      in_line_comment = false
+      in_block_comment = false
+      while i < n
+        ch = frag[i].to_s
+        nxt = (i + 1 < n) ? frag[i + 1].to_s : ""
+        if in_line_comment
+          in_line_comment = false if ch == "\n"
+          i += 1
+        elsif in_block_comment
+          if ch == "*" && nxt == "/"
+            in_block_comment = false
+            i += 2
+          else
+            i += 1
           end
-        end
-        if next_at == -1
-          piece = frag[pos, n - pos].to_s.strip
-          out << piece unless piece.empty?
-          break
+        elsif in_single
+          if ch == "'" && nxt == "'"
+            i += 2
+          elsif ch == "'"
+            in_single = false
+            i += 1
+          else
+            i += 1
+          end
+        elsif in_double
+          if ch == "\"" && nxt == "\""
+            i += 2
+          elsif ch == "\""
+            in_double = false
+            i += 1
+          else
+            i += 1
+          end
+        elsif ch == "-" && nxt == "-"
+          in_line_comment = true
+          i += 2
+        elsif ch == "/" && nxt == "*"
+          in_block_comment = true
+          i += 2
+        elsif ch == "'"
+          in_single = true
+          i += 1
+        elsif ch == "\""
+          in_double = true
+          i += 1
         else
-          piece = frag[pos, next_at - pos].to_s.strip
-          out << piece unless piece.empty?
-          pos = next_at + 1
+          matched = false
+          if i > start
+            markers.each do |marker|
+              if frag[i, marker.length] == marker
+                raw_piece = frag[start, i - start].to_s
+                piece = raw_piece.strip
+                if !piece.empty?
+                  out << (raw_piece.include?("--") ? "#{piece}\n" : piece)
+                end
+                start = i + 1
+                i += marker.length
+                matched = true
+                break
+              end
+            end
+          end
+          i += 1 unless matched
+        end
+      end
+      if start < n
+        raw_tail = frag[start, n - start].to_s
+        tail = raw_tail.strip
+        if !tail.empty?
+          out << (raw_tail.include?("--") ? "#{tail}\n" : tail)
         end
       end
       out
