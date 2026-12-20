@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 require "digest"
 require "securerandom"
-
 require "json"
 
 # Active Storage's per-load string work, on the CRuby/JRuby trees.
@@ -297,9 +296,11 @@ module ActiveStorage
           source.to_s
         end
         key = generate_key(fname, bytes.bytesize)
+        key = SecureRandom.base36(28) if service.exist?(key)
         dims = ImageAnalyzer.dimensions(bytes, ctype.to_s)
         metadata = BlobMetadata.new(dims[0], dims[1])
-        checksum = compute_checksum(bytes)
+        checksum = Digest::MD5.base64digest(bytes)
+        existed_before = service.exist?(key)
         service.upload(key, StringIO.new(bytes), checksum: checksum)
         begin
           id = ActiveRecord.adapter.insert("active_storage_blobs", {
@@ -313,10 +314,12 @@ module ActiveStorage
             "created_at" => ActiveSupport.db_now,
           })
         rescue StandardError
-          begin
-            service.delete(key)
-          rescue StandardError
-            nil
+          unless existed_before
+            begin
+              service.delete(key)
+            rescue StandardError
+              nil
+            end
           end
           raise
         end

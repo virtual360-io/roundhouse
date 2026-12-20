@@ -16904,6 +16904,42 @@ fn preloadable_assoc_scope(scope: &Expr, target: &crate::dialect::Model) -> Opti
             _ => false,
         }
     }
+    fn scope_body_is_batch_safe(
+        e: &Expr,
+        target: &crate::dialect::Model,
+        visited: &mut Vec<Symbol>,
+    ) -> bool {
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else {
+            return false;
+        };
+        if !args.iter().all(arg_is_pure) {
+            return false;
+        }
+        let m = method.as_str();
+        match recv {
+            None => {
+                if SAFE_RELATION_METHODS.contains(&m) {
+                    true
+                } else if args.is_empty() {
+                    let Some(scope) = target.scopes().find(|s| s.name.as_str() == m && s.params.is_empty()) else {
+                        return false;
+                    };
+                    if visited.contains(&scope.name) {
+                        return false;
+                    }
+                    visited.push(scope.name.clone());
+                    let ok = scope_body_is_batch_safe(&scope.body, target, visited);
+                    visited.pop();
+                    ok
+                } else {
+                    false
+                }
+            }
+            Some(inner) => {
+                SAFE_RELATION_METHODS.contains(&m) && scope_body_is_batch_safe(inner, target, visited)
+            }
+        }
+    }
     fn reroot_safe(
         e: &Expr,
         target: &crate::dialect::Model,
@@ -16920,9 +16956,12 @@ fn preloadable_assoc_scope(scope: &Expr, target: &crate::dialect::Model) -> Opti
             None => {
                 if SAFE_RELATION_METHODS.contains(&m) {
                     *starts_on_model = false;
-                } else if args.is_empty()
-                    && target.scopes().any(|s| s.name.as_str() == m && s.params.is_empty())
-                {
+                } else if args.is_empty() {
+                    let scope = target.scopes().find(|s| s.name.as_str() == m && s.params.is_empty())?;
+                    let mut visited = vec![scope.name.clone()];
+                    if !scope_body_is_batch_safe(&scope.body, target, &mut visited) {
+                        return None;
+                    }
                     *starts_on_model = true;
                 } else {
                     return None;
@@ -17775,7 +17814,7 @@ end
                 let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
                 (t.table.0.as_str().to_string(), format!("{{t}}.id = {own}.{fk}"))
             }
-            PreloadKind::HasOne { fk, owner_key, target, .. } => {
+            PreloadKind::HasOne { fk, owner_key, target, as_type: None, scope_chain: None, .. } => {
                 let Some(t) = app.models.iter().find(|m| m.name.0.as_str() == target) else { continue };
                 (t.table.0.as_str().to_string(), format!("{{t}}.{fk} = {own}.{owner_key}"))
             }

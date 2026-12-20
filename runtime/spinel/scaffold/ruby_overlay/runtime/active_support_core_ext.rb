@@ -1267,7 +1267,8 @@ if defined?(ActiveSupport::Notifications)
 
       def self.sql_binds_for(sql)
         return [] unless sql.is_a?(String)
-        stripped = sql.gsub(/'(?:''|[^'])*'/, "''")
+        return [] unless sql.include?("=") || sql.include?("(")
+        stripped = sql.include?("'") ? sql.gsub(/'(?:''|[^'])*'/, "''") : sql
         binds = []
         stripped.scan(/\bIN\s*\(\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\)|=\s*(-?\d+)\b/i) do |in_list, eq_val|
           if in_list
@@ -1281,7 +1282,7 @@ if defined?(ActiveSupport::Notifications)
 
       class Subscriber
         def notify(name, start, finish, wall, payload)
-          if name == "sql.active_record" && payload.is_a?(Hash) && payload[:binds].nil?
+          if name == "sql.active_record" && payload.is_a?(Hash) && !payload.key?(:binds)
             payload[:binds] = ActiveSupport::Notifications.sql_binds_for(payload[:sql])
           end
           if @monotonic

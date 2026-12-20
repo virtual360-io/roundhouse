@@ -3828,11 +3828,12 @@ module ActiveRecord
           ""
         end
       end
+      schema_col_names = @model.schema_columns.map { |s| s.to_s }
       unambiguous = true
       seen_idx = 0
       while seen_idx < plain_keys.length
         k = plain_keys[seen_idx].to_s
-        if k.empty?
+        if k.empty? || !schema_col_names.include?(k)
           unambiguous = false
           break
         end
