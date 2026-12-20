@@ -609,19 +609,13 @@ fn partial_extra_args(ctx: &ViewCtx, module: &str, method: &str) -> Vec<Expr> {
     // gets one fewer arg here → arity mismatch. The dir-singular exclusion
     // applies only to convention-inferred (non-strict) partials.
     let strict = ctx.strict_locals.get(&key);
-    let declared: crate::det::HashSet<&str> = strict
-        .map(|ps| ps.iter().map(|p| p.name.as_str()).collect())
-        .unwrap_or_default();
     let is_strict = strict.is_some();
     ctx.partial_ivars
         .get(&key)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|n| {
-                    (is_strict || !record_is_ivar || n.as_str() != record_name)
-                        && !declared.contains(n.as_str())
-                })
+                .filter(|n| is_strict || !record_is_ivar || n.as_str() != record_name)
                 // Caller bodies are post-ivar-rewrite: an ivar lives
                 // there as the CALLER's local for it (`@for` → `for_`,
                 // see `ivar_local_names`). The partial binds it by
@@ -1205,19 +1199,13 @@ fn partial_extra_named_args(
     let key = (module.to_string(), method.to_string());
     let record_is_ivar = ctx.ivar_records.contains(&key);
     let strict = ctx.strict_locals.get(&key);
-    let declared: crate::det::HashSet<&str> = strict
-        .map(|ps| ps.iter().map(|p| p.name.as_str()).collect())
-        .unwrap_or_default();
     let is_strict = strict.is_some();
     ctx.partial_ivars
         .get(&key)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|n| {
-                    (is_strict || !record_is_ivar || n.as_str() != record_name)
-                        && !declared.contains(n.as_str())
-                })
+                .filter(|n| is_strict || !record_is_ivar || n.as_str() != record_name)
                 .map(|n| {
                     let safe = ctx.ivar_local(n.as_str());
                     (safe.clone(), var_ref(Symbol::from(safe)))

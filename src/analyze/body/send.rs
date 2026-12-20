@@ -2833,6 +2833,17 @@ impl<'a> BodyTyper<'a> {
                         if cid.0.as_str() == "Time" && cid != id && matches!(ty, Ty::Time) && time_subclass_constructor(method) {
                             return Ty::Class { id: id.clone(), args: args.clone() };
                         }
+                        // `Dir.mktmpdir { |dir| ... }` and `Dir.chdir(path) { ... }` return the
+                        // block's value rather than the blockless `String`/`Integer` seed.
+                        if block_ret.is_some()
+                            && cid.0.as_str() == "Dir"
+                            && matches!(method.as_str(), "mktmpdir" | "chdir")
+                        {
+                            return block_ret
+                                .filter(|t| !matches!(t, Ty::Var { .. }))
+                                .cloned()
+                                .unwrap_or(Ty::Untyped);
+                        }
                         return unwrap_fn_ret(&subst(ty));
                     }
                     if !kernel_class_side && !class_dynamic_finder && let Some(ty) = cls.instance_methods.get(method) {

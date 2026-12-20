@@ -1687,7 +1687,7 @@ class TestBase
         TurboStreamElement.scan(html, elements)
       else
         action = entry[:action].to_s
-        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s)
+        elements << TurboStreamElement.new(action, action == "refresh" ? nil : entry[:target].to_s, entry[:html].to_s)
       end
     end
     elements
@@ -1710,9 +1710,10 @@ class TestBase
   # render_fragment` writes `action` always and `target` for every
   # action but `refresh`.
   class TurboStreamElement
-    def initialize(action, target)
+    def initialize(action, target, html = "")
       @action = action
       @target = target
+      @html = html
     end
 
     # Each `<turbo-stream …>` start tag in `html`, appended to `into`.
@@ -3085,12 +3086,30 @@ module RequestDispatch
       end
     else
       params.each do |k, v|
+        key = k.to_s
         if v.is_a?(Hash)
-          from_caller[k.to_s] = stringify_keys(v, stringify_scalars)
+          nested = stringify_keys(v, stringify_scalars)
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, nested)
+          else
+            from_caller[key] = nested
+          end
         elsif v.is_a?(Array)
-          from_caller[k.to_s] = stringify_list(v, stringify_scalars)
+          list = stringify_list(v, stringify_scalars)
+          if stringify_scalars && key.end_with?("[]")
+            list.each { |item| CgiIo.assign_form_pair(from_caller, key, item) }
+          elsif stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, list)
+          else
+            from_caller[key] = list
+          end
         else
-          from_caller[k.to_s] = stringify_scalars ? stringify_scalar(v) : v
+          scalar = stringify_scalars ? stringify_scalar(v) : v
+          if stringify_scalars && key.include?("[")
+            CgiIo.assign_form_pair(from_caller, key, scalar)
+          else
+            from_caller[key] = scalar
+          end
         end
       end
     end
@@ -3180,6 +3199,31 @@ module RequestDispatch
     env["PATH_INFO"]      = request_path
     env["QUERY_STRING"]   = request_query
     controller.request = ActionDispatch::Request.for(env, merged)
+    req_ext = if !path_format.empty?
+      path_format
+    elsif !req_format.nil?
+      req_format.to_s
+    elsif as == :json
+      "json"
+    elsif as == :turbo_stream
+      "turbo_stream"
+    else
+      ""
+    end
+    negotiated_format = ActionDispatch::MimeNegotiation.format_name(
+      req_ext,
+      env.fetch("HTTP_ACCEPT", "").to_s,
+      env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
+      env.fetch("CONTENT_TYPE", "").to_s
+    )
+    controller.request.format = negotiated_format
+    if path_format.empty? && req_format.nil? && as.nil? && controller.request_format == :html
+      controller.request_format = :json if negotiated_format == "json"
+      controller.request_format = :turbo_stream if negotiated_format == "turbo_stream"
+      controller.request_format = :rss if negotiated_format == "rss"
+      controller.request_format = :xml if negotiated_format == "xml"
+      controller.request_format = :js if negotiated_format == "js"
+    end
     controller.request.session = controller.session
     # What the gem middleware set in the Rack env (`env["warden"]`), the controller's request env too.
     @__rack_env&.each { |k, v| controller.request.env[k] = v unless controller.request.env.key?(k) }

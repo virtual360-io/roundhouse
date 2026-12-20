@@ -1121,11 +1121,134 @@ pub(super) fn ingest_model_body_items(
                     None => {} // unsupported options — fall through Unknown
                 }
             }
+            if matches!(name.as_str(), "broadcasts_refreshes" | "broadcasts_refreshes_to")
+                && call.block().is_none()
+            {
+                if let Some(out) = expand_broadcasts_refreshes(
+                    &call,
+                    name.as_str(),
+                    owner,
+                    file,
+                    leading_comments.clone(),
+                    span,
+                )? {
+                    return Ok(out);
+                }
+            }
         }
     }
     let mut items = vec![ingest_model_body_item(stmt, owner, file, leading_comments, class_consts)?];
     crate::dialect::replace_validation_callbacks(&mut items);
     Ok(items)
+}
+
+/// Expand turbo-rails' `broadcasts_refreshes` / `broadcasts_refreshes_to`
+/// declarations into their equivalent `after_*_commit` callbacks calling
+/// `::Turbo::StreamsChannel.broadcast_refresh_later_to` / `broadcast_refresh_to`.
+fn expand_broadcasts_refreshes(
+    call: &ruby_prism::CallNode<'_>,
+    name: &str,
+    owner: &ClassId,
+    file: &str,
+    leading_comments: Vec<Comment>,
+    span: Span,
+) -> IngestResult<Option<Vec<ModelBodyItem>>> {
+    let args: Vec<Node<'_>> = call
+        .arguments()
+        .map(|a| a.arguments().iter().collect())
+        .unwrap_or_default();
+    let mk = |node: ExprNode| Expr::new(span, node);
+    let streams_channel = || {
+        mk(ExprNode::Const {
+            path: vec![Symbol::from("::Turbo"), Symbol::from("StreamsChannel")],
+        })
+    };
+    let make_commit = |hook: &str, method: &str, target_expr: Expr, comments: Vec<Comment>| {
+        let broadcast_call = mk(ExprNode::Send {
+            recv: Some(streams_channel()),
+            method: Symbol::from(method),
+            args: vec![target_expr],
+            block: None,
+            parenthesized: true,
+        });
+        let block = mk(ExprNode::Lambda {
+            params: Vec::new(),
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: broadcast_call,
+            block_style: crate::expr::BlockStyle::Brace,
+        });
+        ModelBodyItem::Unknown {
+            expr: mk(ExprNode::Send {
+                recv: None,
+                method: Symbol::from(hook),
+                args: Vec::new(),
+                block: Some(block),
+                parenthesized: false,
+            }),
+            leading_comments: comments,
+            leading_blank_line: false,
+        }
+    };
+
+    if name == "broadcasts_refreshes" {
+        if args.len() > 1 {
+            return Ok(None);
+        }
+        let create_stream = if let Some(arg) = args.first() {
+            ingest_expr(arg, file)?
+        } else {
+            mk(ExprNode::Lit {
+                value: Literal::Str { value: crate::naming::pluralize_snake(owner.0.as_str()) },
+            })
+        };
+        return Ok(Some(vec![
+            make_commit("after_create_commit", "broadcast_refresh_later_to", create_stream, leading_comments),
+            make_commit("after_update_commit", "broadcast_refresh_later_to", mk(ExprNode::SelfRef), Vec::new()),
+            make_commit("after_destroy_commit", "broadcast_refresh_to", mk(ExprNode::SelfRef), Vec::new()),
+        ]));
+    }
+
+    // `broadcasts_refreshes_to(stream)` — symbol association/method name,
+    // literal stream string, or 0/1-param lambda.
+    if args.len() != 1 {
+        return Ok(None);
+    }
+    let stream_arg = &args[0];
+    let target_expr = if let Some(sym) = symbol_value(stream_arg) {
+        mk(ExprNode::Send {
+            recv: Some(mk(ExprNode::SelfRef)),
+            method: Symbol::from(sym.as_str()),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        })
+    } else {
+        let ingested = ingest_expr(stream_arg, file)?;
+        match &*ingested.node {
+            ExprNode::Lambda { params, rest_param, extra_params, .. }
+                if rest_param.is_none() && extra_params.is_empty() && params.len() <= 1 =>
+            {
+                let call_args = if params.is_empty() { vec![] } else { vec![mk(ExprNode::SelfRef)] };
+                mk(ExprNode::Send {
+                    recv: Some(ingested),
+                    method: Symbol::from("call"),
+                    args: call_args,
+                    block: None,
+                    parenthesized: true,
+                })
+            }
+            _ => ingested,
+        }
+    };
+    Ok(Some(vec![make_commit(
+        "after_commit",
+        "broadcast_refresh_later_to",
+        target_expr,
+        leading_comments,
+    )]))
 }
 
 /// What a `cattr_*` / `mattr_*` declaration's default does to a class

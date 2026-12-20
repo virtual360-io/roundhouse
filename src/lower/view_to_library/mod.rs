@@ -3515,12 +3515,7 @@ pub(crate) fn partial_call_contracts(
                 .collect();
             let closure: Vec<String> = closures
                 .get(&key)
-                .map(|ivs| {
-                    ivs.iter()
-                        .filter(|iv| !declared.iter().any(|d| d == iv.as_str()))
-                        .map(|s| s.as_str().to_string())
-                        .collect()
-                })
+                .map(|ivs| ivs.iter().map(|s| s.as_str().to_string()).collect())
                 .unwrap_or_default();
             out.insert(
                 spelled,
@@ -5521,8 +5516,15 @@ fn locals_apart_from_ivars(
     keys: Option<&[String]>,
 ) -> Vec<String> {
     let is_partial = split_view_name(view.name.as_str()).1.starts_with('_');
-    if !is_partial || view.strict_locals.is_some() {
+    if !is_partial {
         return Vec::new();
+    }
+    if let Some(sl) = &view.strict_locals {
+        // Keep every declared strict local separate from a same-named `@ivar`
+        // read (e.g. a yield-specialized layout partial declaring `filter: nil`
+        // whose block reads `@filter`), matching Rails where locals and ivars
+        // live in distinct namespaces.
+        return sl.iter().map(|p| p.name.as_str().to_string()).collect();
     }
     let mut apart = partial_local_names(view, record, keys.unwrap_or_default());
     if !ivar_records.contains(key) && !apart.iter().any(|n| n == record) {

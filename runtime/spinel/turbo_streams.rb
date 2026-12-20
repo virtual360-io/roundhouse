@@ -344,7 +344,12 @@ module Turbo
     end
 
     def self.broadcast_refresh_later_to(*streamables, **attributes)
-      broadcast_refresh_to(*streamables, **attributes)
+      if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })
+        nil
+      else
+        broadcast_refresh_to(*streamables, **attributes)
+      end
     end
 
     # turbo-rails `broadcast_action_to(*streamables, action:, target: nil, targets: nil, **rendering)`

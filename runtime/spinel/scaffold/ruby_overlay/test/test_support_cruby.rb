@@ -581,6 +581,75 @@ module ActiveJob
 end
 
 class TestBase
+  # CRuby Nokogiri-backed `TurboStreamElement` so `capture_turbo_stream_broadcasts`
+  # entries answer `at_css`, `css`, `text`, `inner_html`, `to_html`, and attribute
+  # reads on `<template>` payloads just like turbo-rails.
+  class TurboStreamElement
+    def initialize(action, target, html = "", node = nil)
+      @action = action
+      @target = target
+      @html = html.to_s
+      @node = node
+    end
+
+    def self.scan(html, into)
+      Nokogiri::HTML::DocumentFragment.parse(html.to_s).css("turbo-stream").each do |el|
+        into << new(el["action"], el["target"], "", el)
+      end
+      into
+    end
+
+    def [](name)
+      key = name.to_s
+      return @node[key] if @node
+      case key
+      when "action" then @action
+      when "target" then @target
+      else
+        dom_node[key]
+      end
+    end
+
+    def at_css(*args)
+      dom_node.at_css(*args)
+    end
+
+    def css(*args)
+      dom_node.css(*args)
+    end
+
+    def text
+      dom_node.text
+    end
+
+    def inner_html
+      dom_node.inner_html
+    end
+
+    def to_html
+      dom_node.to_html
+    end
+
+    def to_s
+      to_html
+    end
+
+    private
+
+    def dom_node
+      @node ||= begin
+        markup = if defined?(Broadcasts) && Broadcasts.respond_to?(:render_fragment)
+          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html)
+        else
+          target_attr = @target.nil? || @target.to_s.empty? ? "" : %( target="#{CGI.escapeHTML(@target.to_s)}")
+          body = @action.to_s == "refresh" || @action.to_s == "remove" ? "" : "<template>#{@html}</template>"
+          %(<turbo-stream action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
+        end
+        Nokogiri::HTML::DocumentFragment.parse(markup).at_css("turbo-stream")
+      end
+    end
+  end
+
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 

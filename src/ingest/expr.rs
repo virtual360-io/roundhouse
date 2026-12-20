@@ -4042,7 +4042,7 @@ fn ingest_call_block(
                     if let Some(blk) = call.block() {
                         if let Some(b) = blk.as_block_node() {
                             let is_lambda = constant_id_str(&call.name()) == "lambda";
-                            let mut lambda = ingest_block_node_as_lambda(&b, file, false, is_lambda)?;
+                            let mut lambda = ingest_block_node_as_lambda(&b, file, true, is_lambda)?;
                             if is_lambda {
                                 lambda.set_hint(Some(crate::expr::IrHint::StrictLambdaBlock));
                             }
@@ -4114,10 +4114,15 @@ fn ingest_call_block(
             message: "scoped find-or-create cannot be lowered safely: block locals and optional, post, keyword, block or anonymous-rest parameters are not represented in initialization-block IR".into(),
         });
     }
-    // `define_method(name) { |*args, &block| … }`: the block becomes a method's own block parameter, which a `def` carries.
+    // `define_method(name) { |*args, &block| … }` and `lambda`/`proc` literals
+    // keep their named `&block` parameter so block forwarding works identically
+    // to stabby `->(name, &block) { … }`.
     // `lambda`, `define_method`, and `define_singleton_method` enforce method arity on their block, so an anonymous
     // rest (`|*|`) must be preserved as a rest parameter rather than dropped to 0-arg arity.
-    let keeps_block = matches!(enclosing_method, "define_method" | "define_singleton_method");
+    let keeps_block = matches!(
+        enclosing_method,
+        "define_method" | "define_singleton_method" | "lambda" | "proc"
+    );
     let keeps_anonymous_rest = matches!(enclosing_method, "lambda" | "define_method" | "define_singleton_method");
     Ok(Some(ingest_block_node_as_lambda(&b, file, keeps_block, keeps_anonymous_rest)?))
 }

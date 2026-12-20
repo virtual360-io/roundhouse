@@ -305,9 +305,10 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     out
 }
 
-/// Parse a strict-locals default's source into a literal `Expr`. Covers
-/// the literals a header default realistically uses; anything else
-/// degrades to `nil`.
+/// Parse a strict-locals default's source into an `Expr`. Handles the common
+/// literals directly and falls back to full Ruby expression ingest for
+/// computed defaults (e.g. `persist: kind.to_s == "alert"`), degrading to
+/// `nil` only when parsing fails.
 fn parse_default_literal(s: &str) -> Expr {
     use crate::expr::{ArrayStyle, ExprNode, Literal};
     use crate::span::Span;
@@ -330,16 +331,38 @@ fn parse_default_literal(s: &str) -> Expr {
         "true" => Literal::Bool { value: true },
         "false" => Literal::Bool { value: false },
         "nil" => Literal::Nil,
-        _ if s.starts_with(':') => Literal::Sym { value: Symbol::from(&s[1..]) },
-        _ if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2) =>
+        _ if s.starts_with(':')
+            && s.len() > 1
+            && s[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'?' || b == b'!') =>
+        {
+            Literal::Sym { value: Symbol::from(&s[1..]) }
+        }
+        _ if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2 && !s[1..s.len() - 1].contains(['"', '\\', '#']))
+            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 && !s[1..s.len() - 1].contains(['\'', '\\'])) =>
         {
             Literal::Str { value: s[1..s.len() - 1].to_string() }
         }
         _ if s.parse::<i64>().is_ok() => Literal::Int { value: s.parse().unwrap() },
         // Float before the nil fallback (`1.5` fails i64 but parses f64).
         _ if s.parse::<f64>().is_ok() => Literal::Float { value: s.parse().unwrap() },
-        _ => Literal::Nil,
+        _ => {
+            let parsed = ruby_prism::parse(s.as_bytes());
+            if parsed.errors().next().is_none()
+                && let Some(prog) = parsed.node().as_program_node()
+            {
+                let mut stmts = prog.statements().body().iter();
+                if let (Some(stmt), None) = (stmts.next(), stmts.next()) {
+                    let (res, unsupported) =
+                        super::prism::scope(|| super::expr::ingest_expr(&stmt, "<strict_locals>"));
+                    if unsupported.is_empty()
+                        && let Ok(expr) = res
+                    {
+                        return expr;
+                    }
+                }
+            }
+            Literal::Nil
+        }
     };
     Expr::new(Span::synthetic(), ExprNode::Lit { value: lit })
 }

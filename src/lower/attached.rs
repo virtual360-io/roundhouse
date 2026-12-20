@@ -620,6 +620,13 @@ pub fn reload_resets(model: &Model) -> Vec<Expr> {
     for (_span, attr) in attached_attrs(model) {
         out.push(nil_assign(format!("{}_cache", attr.as_str())));
         out.push(nil_assign(format!("{}_pending", attr.as_str())));
+        out.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: crate::expr::LValue::Ivar { name: Symbol::from(format!("{}_purge", attr.as_str())) },
+                value: Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
+            },
+        ));
     }
     for (_span, attr) in many_attached_attrs(model) {
         out.push(nil_assign(format!("{}_cache", attr.as_str())));
@@ -925,7 +932,12 @@ fn push_purge_on_destroy(methods: &mut Vec<MethodDef>, model: &Model) {
 /// The type of `attachment_changes`: attribute name -> the blob the
 /// writer staged.
 pub fn attachment_changes_ty() -> Ty {
-    Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(blob_class_ty()) }
+    Ty::Hash {
+        key: std::sync::Arc::new(Ty::Str),
+        value: std::sync::Arc::new(Ty::Union {
+            variants: vec![blob_class_ty(), Ty::Nil].into(),
+        }),
+    }
 }
 
 /// ```ruby
@@ -963,6 +975,8 @@ fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
     })];
     for (_span, attr) in &attrs {
         let pending = || syn(ExprNode::Ivar { name: Symbol::from(format!("{}_pending", attr.as_str())) });
+        let purge = || syn(ExprNode::Ivar { name: Symbol::from(format!("{}_purge", attr.as_str())) });
+        let key = || syn(ExprNode::Lit { value: Literal::Str { value: attr.as_str().to_string() } });
         exprs.push(syn(ExprNode::If {
             cond: syn(ExprNode::Send {
                 recv: Some(pending()),
@@ -971,11 +985,21 @@ fn push_attachment_changes(methods: &mut Vec<MethodDef>, model: &Model) {
                 block: None,
                 parenthesized: false,
             }),
-            then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            then_branch: syn(ExprNode::If {
+                cond: purge(),
+                then_branch: syn(ExprNode::Send {
+                    recv: Some(var()),
+                    method: Symbol::from("[]="),
+                    args: vec![key(), syn(ExprNode::Lit { value: Literal::Nil })],
+                    block: None,
+                    parenthesized: false,
+                }),
+                else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            }),
             else_branch: syn(ExprNode::Send {
                 recv: Some(var()),
                 method: Symbol::from("[]="),
-                args: vec![syn(ExprNode::Lit { value: Literal::Str { value: attr.as_str().to_string() } }), pending()],
+                args: vec![key(), pending()],
                 block: None,
                 parenthesized: false,
             }),
@@ -1265,6 +1289,7 @@ pub fn attachment_loaded_name(attr: &Symbol) -> Symbol {
 fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
     let syn = |node: ExprNode| Expr::new(Span::synthetic(), node);
     let pending = Symbol::from(format!("{}_pending", attr.as_str()));
+    let purge = Symbol::from(format!("{}_purge", attr.as_str()));
     let value = Symbol::from("value");
     let local = Symbol::from("pending");
     let cache = Symbol::from(format!("{}_cache", attr.as_str()));
@@ -1273,6 +1298,7 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
     let var = |name: &Symbol| syn(ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
     let ivar = |name: &Symbol| syn(ExprNode::Ivar { name: name.clone() });
     let nil_lit = || syn(ExprNode::Lit { value: Literal::Nil });
+    let bool_lit = |b: bool| syn(ExprNode::Lit { value: Literal::Bool { value: b } });
 
     let coerce = syn(ExprNode::Send {
         recv: Some(syn(ExprNode::Const {
@@ -1283,6 +1309,24 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
         block: None,
         parenthesized: true,
     });
+    let is_clear = syn(ExprNode::BoolOp {
+        op: crate::expr::BoolOpKind::Or,
+        surface: crate::expr::BoolOpSurface::Symbol,
+        left: syn(ExprNode::Send {
+            recv: Some(var(&value)),
+            method: Symbol::from("nil?"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        }),
+        right: syn(ExprNode::Send {
+            recv: Some(var(&value)),
+            method: Symbol::from("=="),
+            args: vec![syn(ExprNode::Lit { value: Literal::Str { value: String::new() } })],
+            block: None,
+            parenthesized: false,
+        }),
+    });
     super::model_to_library::push_synth_instance_method(
         methods,
         model,
@@ -1290,9 +1334,32 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
         vec![crate::dialect::Param::positional(value.clone())],
         syn(ExprNode::Seq {
             exprs: vec![
-                syn(ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar { name: pending.clone() },
-                    value: coerce,
+                syn(ExprNode::If {
+                    cond: is_clear,
+                    then_branch: syn(ExprNode::Seq {
+                        exprs: vec![
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                value: nil_lit(),
+                            }),
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                value: bool_lit(true),
+                            }),
+                        ],
+                    }),
+                    else_branch: syn(ExprNode::Seq {
+                        exprs: vec![
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                value: coerce,
+                            }),
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                value: bool_lit(false),
+                            }),
+                        ],
+                    }),
                 }),
                 syn(ExprNode::Assign {
                     target: crate::expr::LValue::Ivar { name: cache.clone() },
@@ -1319,6 +1386,19 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
         args: vec![var(&local)],
         block: None,
         parenthesized: true,
+    });
+    let do_purge = syn(ExprNode::Send {
+        recv: Some(syn(ExprNode::Send {
+            recv: None,
+            method: attr.clone(),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        })),
+        method: Symbol::from("purge"),
+        args: vec![],
+        block: None,
+        parenthesized: false,
     });
     super::model_to_library::push_synth_instance_method(
         methods,
@@ -1359,21 +1439,29 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
                             }),
                             syn(ExprNode::If {
                                 cond: syn(ExprNode::Send {
-                        recv: Some(syn(ExprNode::Send {
-                            recv: Some(var(&staged)),
-                            method: Symbol::from("nil?"),
-                            args: vec![],
-                            block: None,
-                            parenthesized: false,
-                        })),
-                        method: Symbol::from("!"),
-                        args: vec![],
-                        block: None,
-                        parenthesized: false,
-                    }),
-                                then_branch: syn(ExprNode::Assign {
-                                    target: crate::expr::LValue::Ivar { name: pending.clone() },
-                                    value: var(&staged),
+                                    recv: Some(syn(ExprNode::Send {
+                                        recv: Some(var(&staged)),
+                                        method: Symbol::from("nil?"),
+                                        args: vec![],
+                                        block: None,
+                                        parenthesized: false,
+                                    })),
+                                    method: Symbol::from("!"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                }),
+                                then_branch: syn(ExprNode::Seq {
+                                    exprs: vec![
+                                        syn(ExprNode::Assign {
+                                            target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                            value: var(&staged),
+                                        }),
+                                        syn(ExprNode::Assign {
+                                            target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                            value: bool_lit(false),
+                                        }),
+                                    ],
                                 }),
                                 else_branch: nil_lit(),
                             }),
@@ -1381,26 +1469,50 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
                     }),
                     else_branch: nil_lit(),
                 }),
-                syn(ExprNode::Assign {
-                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local.clone() },
-                    value: ivar(&pending),
-                }),
                 syn(ExprNode::If {
-                    cond: syn(ExprNode::Send {
-                        recv: Some(var(&local)),
-                        method: Symbol::from("nil?"),
-                        args: vec![],
-                        block: None,
-                        parenthesized: false,
-                    }),
-                    then_branch: nil_lit(),
-                    else_branch: syn(ExprNode::Seq {
+                    cond: ivar(&purge),
+                    then_branch: syn(ExprNode::Seq {
                         exprs: vec![
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                value: bool_lit(false),
+                            }),
                             syn(ExprNode::Assign {
                                 target: crate::expr::LValue::Ivar { name: pending.clone() },
                                 value: nil_lit(),
                             }),
-                            attach,
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Ivar { name: cache.clone() },
+                                value: nil_lit(),
+                            }),
+                            do_purge,
+                        ],
+                    }),
+                    else_branch: syn(ExprNode::Seq {
+                        exprs: vec![
+                            syn(ExprNode::Assign {
+                                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: local.clone() },
+                                value: ivar(&pending),
+                            }),
+                            syn(ExprNode::If {
+                                cond: syn(ExprNode::Send {
+                                    recv: Some(var(&local)),
+                                    method: Symbol::from("nil?"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                }),
+                                then_branch: nil_lit(),
+                                else_branch: syn(ExprNode::Seq {
+                                    exprs: vec![
+                                        syn(ExprNode::Assign {
+                                            target: crate::expr::LValue::Ivar { name: pending.clone() },
+                                            value: nil_lit(),
+                                        }),
+                                        attach,
+                                    ],
+                                }),
+                            }),
                         ],
                     }),
                 }),
