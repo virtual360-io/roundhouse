@@ -783,12 +783,18 @@ module Db
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
     rows = nil
     names = nil
+    exec_conn = nil
+    rowid = nil
+    changed = nil
     begin
       write(sql) do |conn, s|
         stmt = conn.prepare(s)
         begin
           names = stmt.columns
           rows = stmt.execute.to_a
+          exec_conn = conn
+          rowid = conn.last_insert_row_id
+          changed = conn.changes
         rescue SQLite3::Exception => e
           Db.raise_statement_error(e.message, e.is_a?(SQLite3::BusyException))
         ensure
@@ -797,6 +803,10 @@ module Db
       end
     ensure
       record_query(sql, t0 ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : 0.0)
+      if exec_conn
+        Fiber[:rh_exec_rowid] = [exec_conn, rowid]
+        Fiber[:rh_exec_changes] = [exec_conn, changed]
+      end
     end
     hit = { rows: rows, names: names, eof: true, sql: sql }
     { stmt: nil, row: nil, cached: false, replay: hit, pos: 0, sql: sql }

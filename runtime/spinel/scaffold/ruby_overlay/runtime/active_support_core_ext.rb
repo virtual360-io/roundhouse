@@ -194,6 +194,34 @@ class String
   alias_method :starts_with?, :start_with? unless method_defined?(:starts_with?)
   alias_method :ends_with?, :end_with? unless method_defined?(:ends_with?)
 
+  unless method_defined?(:first)
+    def first(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= length
+        dup
+      elsif limit > 0
+        self[0, limit]
+      else
+        raise ArgumentError, "negative limit"
+      end
+    end
+  end
+
+  unless method_defined?(:last)
+    def last(limit = 1)
+      if limit == 0
+        ""
+      elsif limit >= length
+        dup
+      elsif limit > 0
+        self[-limit, limit]
+      else
+        raise ArgumentError, "negative limit"
+      end
+    end
+  end
+
   # AS specializes String#blank? to treat whitespace-only as blank.
   def blank?
     empty? || match?(/\A[[:space:]]*\z/)
