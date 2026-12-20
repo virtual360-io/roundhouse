@@ -149,9 +149,14 @@ module ActiveJob
   # the database when a previously enqueued job runs (raising
   # `ActiveJob::DeserializationError` if the record was deleted in the meantime,
   # matching Rails' GlobalID serialization/deserialization on enqueue).
+  # Wrapping at enqueue time (`hold_at` / `enqueue_on`) ensures the flag holds
+  # regardless of which runner executes the proc (including test harnesses that
+  # replace `ActiveJob.perform_held`).
   class << self
     alias_method :drain_without_deserialization_flag, :drain
     alias_method :perform_held_without_deserialization_flag, :perform_held
+    alias_method :hold_at_without_deserialization_flag, :hold_at
+    alias_method :enqueue_on_without_deserialization_flag, :enqueue_on
   end
 
   def self.with_enqueued_job_context
@@ -160,6 +165,16 @@ module ActiveJob
     yield
   ensure
     Fiber[:rh_performing_enqueued_job] = prev
+  end
+
+  def self.hold_at(job_name, at, work)
+    wrapped = -> { with_enqueued_job_context { work.call } }
+    hold_at_without_deserialization_flag(job_name, at, wrapped)
+  end
+
+  def self.enqueue_on(queue, work)
+    wrapped = -> { with_enqueued_job_context { work.call } }
+    enqueue_on_without_deserialization_flag(queue, wrapped)
   end
 
   def self.drain
@@ -202,8 +217,14 @@ module ActiveJob
       @_rh_in_perform = true
       enqueued = Fiber[:rh_performing_enqueued_job]
       Fiber[:rh_performing_enqueued_job] = false
+      retry_state = Fiber[:rh_job_retry_state]
+      if retry_state && @executions.nil?
+        @executions = retry_state[:executions]
+        @exception_executions = retry_state[:exception_executions]&.dup
+      end
       @arguments = kwargs.empty? ? args : (args + [kwargs])
       @executions = 1 if @executions.nil?
+      @exception_executions = {} if @exception_executions.nil?
       begin
         if enqueued
           args = args.map { |a| ActiveJob.rh_deserialize_enqueued_arg(a) }
@@ -225,7 +246,7 @@ module ActiveJob
   end
 
   class Base
-    attr_accessor :arguments, :executions
+    attr_accessor :arguments, :executions, :exception_executions
 
     def self.inherited(subclass)
       super
@@ -242,8 +263,10 @@ module ActiveJob
 
     def self.retry_on(*exceptions, wait: 3, attempts: 5, queue: nil, priority: nil, jitter: nil, report: false, &block)
       @rh_job_handlers ||= []
+      key = "[#{exceptions.map(&:to_s).join(',')}]"
       @rh_job_handlers << {
         kind: :retry,
+        key: key,
         exceptions: exceptions,
         wait: wait,
         attempts: attempts,
@@ -302,6 +325,25 @@ module ActiveJob
       end
     end
 
+    def self.rh_payload_method_name
+      :"payload_#{name.to_s.gsub('::', '__').gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase}"
+    end
+
+    def self.rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_exc_execs, args, kwargs)
+      return false unless defined?(SolidQueue::Job) && defined?(JobRegistry) && ActiveJob.respond_to?(:enqueue_payload_on)
+      return false unless kwargs.empty?
+      meth = rh_payload_method_name
+      return false unless JobRegistry.respond_to?(meth)
+      raw = JobRegistry.public_send(meth, *args)
+      data = JSON.parse(raw)
+      data["executions"] = next_exec
+      data["exception_executions"] = next_exc_execs
+      data["queue_name"] = queue_name
+      data["scheduled_at"] = Time.at(at).utc.iso8601(9)
+      ActiveJob.enqueue_payload_on(queue_name, JSON.generate(data))
+      true
+    end
+
     def self.rh_handle_job_error(job, error, args, kwargs)
       handler = rh_all_handlers.find do |h|
         h[:exceptions].any? { |spec| rh_exception_matches?(spec, error) }
@@ -315,12 +357,17 @@ module ActiveJob
 
       attempts = handler[:attempts]
       max_attempts = (attempts == :unlimited) ? Float::INFINITY : (attempts || 5).to_i
-      if job.executions < max_attempts
-        delay = rh_retry_delay(handler[:wait], job.executions)
+      counts = job.exception_executions || {}
+      handler_key = handler[:key].to_s
+      handler_tries = counts[handler_key].to_i + 1
+      if handler_tries < max_attempts
+        delay = rh_retry_delay(handler[:wait], handler_tries)
         next_exec = job.executions + 1
+        next_counts = counts.merge(handler_key => handler_tries)
         retry_proc = -> {
           retried = new
           retried.executions = next_exec
+          retried.exception_executions = next_counts.dup
           if kwargs.empty?
             retried.perform(*args)
           else
@@ -335,7 +382,9 @@ module ActiveJob
           ActiveJob.hold_at(name, at, retry_proc)
         elsif ActiveJob.drain_registered
           ActiveJob.record_performed(name)
-          ActiveJob.enqueue_at_on(at, queue_name, retry_proc)
+          unless rh_enqueue_solid_queue_retry(queue_name, at, next_exec, next_counts, args, kwargs)
+            ActiveJob.enqueue_at_on(at, queue_name, retry_proc)
+          end
         else
           retry_proc.call
         end

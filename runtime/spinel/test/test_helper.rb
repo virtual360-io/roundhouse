@@ -2992,8 +2992,22 @@ module RequestDispatch
       )
       if matched.nil?
         if Rails.application.config_test_show_exceptions == "rescuable"
-          is_json = asked.format == :json || as == :json
-          body = is_json ? %({"status":404,"error":"Not Found"}) : "<h1>404 Not Found</h1>"
+          CgiIo.parse_form_into(query.to_s, asked.query_parameters) unless query.to_s.empty?
+          query_fmt = asked.query_parameters["format"].to_s
+          ext_fmt = last_segment.include?(".") ? last_segment.split(".").last.to_s : ""
+          req_fmt = ActionDispatch::MimeNegotiation.format_name(
+            ext_fmt.empty? ? query_fmt : ext_fmt,
+            asked.env.fetch("HTTP_ACCEPT", "").to_s,
+            asked.env.fetch("HTTP_X_REQUESTED_WITH", "").to_s,
+            as == :json ? "application/json" : ""
+          )
+          asked.format = req_fmt
+          ActionController::Current.request = asked
+          @__request = asked
+          @request = asked
+          is_json = req_fmt == :json || as == :json
+          raw_body = is_json ? %({"status":404,"error":"Not Found"}) : "<h1>404 Not Found</h1>"
+          body = wire_method == "HEAD" ? "" : raw_body
           ct = is_json ? "application/json; charset=UTF-8" : "text/html; charset=utf-8"
           @__response = ActionResponse.new(
             status: 404,
@@ -3005,7 +3019,7 @@ module RequestDispatch
             headers: { "Content-Type" => ct },
           )
           @response = @__response
-          next [404, @__response.headers, [body]]
+          next [404, @__response.headers, body.empty? ? [] : [body]]
         end
         raise "No route matches #{method} #{path}"
       end

@@ -2505,13 +2505,31 @@ pub(super) fn emit_form_builder_block_inline(
                             ctx.app_has_custom_any,
                         )
                     };
-                    let opts_expr = Expr::new(
+                    let literal_opts = Expr::new(
                         Span::synthetic(),
                         ExprNode::Hash {
                             entries: opts.iter().map(|(k, v)| (k.clone(), rw(v))).collect(),
                             kwargs: false,
                         },
                     );
+                    let opts_expr = if let Some(dyn_opts) = positional.get(1).copied() {
+                        if opts.is_empty() {
+                            rw(dyn_opts)
+                        } else {
+                            Expr::new(
+                                Span::synthetic(),
+                                ExprNode::Send {
+                                    recv: Some(rw(dyn_opts)),
+                                    method: Symbol::from("merge"),
+                                    args: vec![literal_opts],
+                                    block: None,
+                                    parenthesized: true,
+                                },
+                            )
+                        }
+                    } else {
+                        literal_opts
+                    };
                     let open = view_helpers_call(
                         "form_builder_label_open",
                         vec![

@@ -260,7 +260,7 @@ fn rewrite(expr: &mut Expr, table: &BelongsTo, implicit: Option<&BelongsTo>, bin
             continue;
         }
         let nilable = matches!(&v.ty, Some(Ty::Union { variants }) if variants.iter().any(|t| matches!(t, Ty::Nil)))
-            || (bind_temps && *any_nullable_fk && matches!(&v.ty, None | Some(Ty::Untyped | Ty::Var { .. })));
+            || (bind_temps && *any_nullable_fk && !matches!(&*v.node, ExprNode::Lit { .. }));
         let plain = matches!(&*v.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
         // A nilable call is bound once to a temp inside the argument, which
         // a strict target's emitter does not render (Rust writes the

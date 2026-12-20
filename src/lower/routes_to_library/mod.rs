@@ -3089,6 +3089,19 @@ fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> 
             Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
         )
     });
+    let mut sig = fn_sig(
+        vec![(
+            Symbol::from("params"),
+            Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
+        )],
+        Ty::Str,
+    );
+    if optional_default
+        && let Ty::Fn(ref mut f) = sig
+        && let Some(p) = f.params.first_mut()
+    {
+        p.kind = crate::ty::ParamKind::Optional;
+    }
     LibraryFunction {
         module_path: module_path.to_vec(),
         name: Symbol::from("query_suffix"),
@@ -3104,13 +3117,7 @@ fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> 
             from_kwrest: false,
         }],
         body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, tail] }),
-        signature: Some(fn_sig(
-            vec![(
-                Symbol::from("params"),
-                Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
-            )],
-            Ty::Str,
-        )),
+        signature: Some(sig),
         effects: EffectSet::default(),
         is_async: false,
     }

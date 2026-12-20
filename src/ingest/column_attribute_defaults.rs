@@ -84,8 +84,14 @@ pub(crate) fn column_default(
         return None;
     }
     let default = column_default_option(options)??;
-    // Not a literal of another type (`"12"` over an integer column): the subclass path writes it uncast.
-    if let ExprNode::Lit { value } = &*default.node
+    // Not a literal (or local constant bound to a literal) of another type (`"12"` over an integer
+    // column): the subclass path writes it uncast.
+    let literal_check = match &*default.node {
+        ExprNode::Lit { value } => Some(value),
+        ExprNode::Const { path } if path.len() == 1 => local_const_literal(body, &path[0]),
+        _ => None,
+    };
+    if let Some(value) = literal_check
         && !literal_fits(value, &column.col_type)
     {
         return None;
@@ -95,9 +101,9 @@ pub(crate) fn column_default(
 
 /// Extract the `default:` expression from an `attribute` options Hash for a
 /// schema-backed column. Extends `markers::attribute_api_default` (literals and
-/// zero-arg lambdas) to also accept constant and expression defaults such as
-/// `default: DEFAULT_WIP` or `default: KINDS.keys.first`, which `readable`
-/// then validates.
+/// zero-arg lambdas) to also accept constant references such as
+/// `default: DEFAULT_WIP`, avoiding arbitrary expressions whose evaluation time
+/// differs between class load and record instantiation.
 fn column_default_option(options: &Expr) -> Option<Option<Expr>> {
     if let Some(found) = markers::attribute_api_default(options) {
         return Some(found);
@@ -111,11 +117,37 @@ fn column_default_option(options: &Expr) -> Option<Option<Expr>> {
     if !matches!(&*key.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "default") {
         return None;
     }
-    // Lambdas with parameters stay rejected; non-lambda expressions proceed to `readable`.
-    if matches!(&*value.node, ExprNode::Lambda { .. }) {
-        return None;
+    if matches!(&*value.node, ExprNode::Const { .. }) {
+        Some(Some(value.clone()))
+    } else {
+        None
     }
-    Some(Some(value.clone()))
+}
+
+/// If `name` is assigned a literal (optionally `.freeze`) directly in the model
+/// body, return that literal so `literal_fits` can validate constant defaults.
+fn local_const_literal<'a>(body: &'a [ModelBodyItem], name: &Symbol) -> Option<&'a crate::expr::Literal> {
+    body.iter().rev().find_map(|item| {
+        let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+        let ExprNode::Assign { target: crate::expr::LValue::Const { path }, value } = &*expr.node else {
+            return None;
+        };
+        if path.len() != 1 || &path[0] != name {
+            return None;
+        }
+        let inner = match &*value.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "freeze" && args.is_empty() =>
+            {
+                r
+            }
+            _ => value,
+        };
+        match &*inner.node {
+            ExprNode::Lit { value: lit } => Some(lit),
+            _ => None,
+        }
+    })
 }
 
 /// Whether a literal default is already a value of the column's type.

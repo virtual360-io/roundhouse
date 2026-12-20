@@ -2486,7 +2486,9 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.wants_to_attrs {
             methods.push(synth_to_attrs(&spec.class_id, &spec.fields, &spec.nested_fields));
         }
-        if spec.wants_except || spec.preserve_nil_index {
+        if (spec.wants_except || spec.preserve_nil_index)
+            && !spec.fields.iter().any(|f| f.as_str() == "except")
+        {
             methods.push(synth_except(spec));
         }
     }

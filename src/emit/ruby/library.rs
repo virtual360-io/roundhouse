@@ -9590,7 +9590,13 @@ fn rewrite_route_params(expr: &mut Expr, sig: &mut RecordSignals<'_>) {
             if let ExprNode::Hash { entries, kwargs: true } = &mut *last.node {
                 for (k, v) in entries.iter_mut() {
                     if let Some(model) = arg_record_model(v, sig) {
-                        let name_guess_only = !matches!(v.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if sig.all_models.contains(id.0.as_str()))
+                        let key_expects_int = matches!(
+                            &*k.node,
+                            ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
+                                if keyword_tys.and_then(|tys| tys.get(value.as_str())).map(Ty::peel_nilable) == Some(&Ty::Int)
+                        );
+                        let name_guess_only = !key_expects_int
+                            && !matches!(v.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Class { id, .. }) if sig.all_models.contains(id.0.as_str()))
                             && match &*v.node {
                                 ExprNode::Ivar { .. } => true,
                                 ExprNode::Var { name, .. } => !sig.local_records.contains_key(name.as_str()),

@@ -586,24 +586,46 @@ module ActionView
         html_opts = rest_args[2].is_a?(Hash) ? rest_args[2].dup : {}
         selected = form_opt_key?(options, :selected) ? form_opt_pop(options, :selected) : form_read_record_value(record, field_str)
         disabled_opt = form_opt_pop(options, :disabled)
+        has_include_blank = form_opt_key?(options, :include_blank)
         include_blank = form_opt_pop(options, :include_blank)
         prompt = form_opt_pop(options, :prompt)
         include_hidden = form_opt_key?(options, :include_hidden) ? form_opt_pop(options, :include_hidden) : true
+        form_opt_pop(options, :object)
+        form_opt_pop(options, :index)
+        form_opt_pop(options, :namespace)
+        # Remaining non-behavioral keys passed in the 2nd hash (e.g. `f.select f, choices, required: true`)
+        # flow into HTML attributes without overriding explicit `html_opts`.
+        options.each do |k, v|
+          html_opts[k] = v unless form_opt_key?(html_opts, k.to_sym)
+        end
         multiple = !!(html_opts[:multiple] || html_opts["multiple"])
         html_opts[:name] = form_field_name(model_name, field_str, multiple: multiple) unless form_opt_key?(html_opts, :name)
         html_opts[:id] = form_field_id(id_prefix, model_name, field_str) unless form_opt_key?(html_opts, :id)
         out = +""
         if multiple && include_hidden
           name_val = html_opts[:name] || html_opts["name"]
-          out << "<input name=\"" << html_escape(name_val.to_s) << "\" type=\"hidden\" value=\"\" autocomplete=\"off\" />"
+          hidden_attrs = { name: name_val.to_s, type: "hidden", value: "", autocomplete: "off" }
+          disabled_attr = html_opts[:disabled] || html_opts["disabled"]
+          hidden_attrs[:disabled] = disabled_attr if disabled_attr
+          out << "<input" << render_attrs(hidden_attrs) << " />"
         end
         out << "<select" << render_attrs(html_opts) << ">"
         if prompt && (selected.nil? || selected.to_s.empty?)
           prompt_text = prompt == true ? "Please select" : prompt.to_s
           out << "<option value=\"\">" << html_escape(prompt_text) << "</option>"
         end
-        if include_blank
-          blank_text = include_blank == true ? "" : html_escape(include_blank.to_s)
+        required_attr = !!(html_opts[:required] || html_opts["required"])
+        size_attr = html_opts[:size] || html_opts["size"]
+        single_row = size_attr.nil? || size_attr.to_i <= 1
+        effective_blank = if has_include_blank
+          include_blank
+        elsif required_attr && !multiple && single_row && !prompt
+          true
+        else
+          false
+        end
+        if effective_blank
+          blank_text = effective_blank == true ? "" : html_escape(effective_blank.to_s)
           out << "<option value=\"\" label=\" \">" << blank_text << "</option>"
         end
         if choices.is_a?(String)
@@ -646,11 +668,25 @@ module ActionView
         opts[:value] = checked_value
         unless form_opt_key?(opts, :checked)
           v = form_read_record_value(record, field_str)
-          opts[:checked] = "checked" if v == true || v.to_s == checked_value || (checked_value == "1" && v == 1)
+          is_checked = if v == true
+            true
+          elsif v.is_a?(Integer)
+            v == checked_value.to_i && checked_value.match?(/\A-?\d+\z/)
+          elsif !v.nil? && v != false
+            v.to_s == checked_value
+          else
+            false
+          end
+          opts[:checked] = "checked" if is_checked
         end
         out = +""
         if include_hidden && !unchecked_value.nil?
-          out << "<input name=\"" << html_escape(name.to_s) << "\" type=\"hidden\" value=\"" << html_escape(unchecked_value.to_s) << "\" autocomplete=\"off\" />"
+          hidden_attrs = { name: name.to_s, type: "hidden", value: unchecked_value.to_s, autocomplete: "off" }
+          disabled_attr = opts[:disabled] || opts["disabled"]
+          hidden_attrs[:disabled] = disabled_attr if disabled_attr
+          form_attr = opts[:form] || opts["form"]
+          hidden_attrs[:form] = form_attr if form_attr
+          out << "<input" << render_attrs(hidden_attrs) << " />"
         end
         out << "<input" << render_attrs(opts) << " />"
         out
@@ -679,9 +715,19 @@ module ActionView
         opts[:type] = input_type unless form_opt_key?(opts, :type)
         opts[:value] = val.to_s unless val.nil?
         multiple = !!(opts[:multiple] || opts["multiple"]) && method_name == "file_field"
+        include_hidden = method_name == "file_field" && form_opt_key?(opts, :include_hidden) ? !!form_opt_pop(opts, :include_hidden) : false
         opts[:name] = form_field_name(model_name, field_str, multiple: multiple) unless form_opt_key?(opts, :name)
         opts[:id] = form_field_id(id_prefix, model_name, field_str) unless form_opt_key?(opts, :id)
-        "<input#{render_attrs(opts)} />"
+        out = +""
+        if multiple && include_hidden
+          name_val = opts[:name] || opts["name"]
+          hidden_attrs = { name: name_val.to_s, type: "hidden", value: "", autocomplete: "off" }
+          disabled_attr = opts[:disabled] || opts["disabled"]
+          hidden_attrs[:disabled] = disabled_attr if disabled_attr
+          out << "<input" << render_attrs(hidden_attrs) << " />"
+        end
+        out << "<input" << render_attrs(opts) << " />"
+        out
       end
     end
   end
