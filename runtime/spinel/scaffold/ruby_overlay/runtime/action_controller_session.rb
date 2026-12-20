@@ -48,11 +48,13 @@ end
 if defined?(ActionController::Base)
   module ActionController
     class ResponseBodyString < String
-      def sum(init = nil, &block)
+      DEFAULT_SUM = Object.new.freeze
+
+      def sum(init = DEFAULT_SUM, &block)
         if block
-          [self].sum(init.nil? ? 0 : init, &block)
+          [self].sum(init.equal?(DEFAULT_SUM) ? 0 : init, &block)
         else
-          init.nil? ? super() : super(init)
+          init.equal?(DEFAULT_SUM) ? super() : super(init)
         end
       end
     end

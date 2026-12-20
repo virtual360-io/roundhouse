@@ -1904,7 +1904,13 @@ module ActionView
     # sibling single-field inputs whose options hash is computed at render time).
     def self.form_input_tag(ty, name, id, value_attr, opts)
       given = opts.to_h
+      if given.key?(:type) && attr_falsy?(given[:type])
+        given.delete(:type)
+      end
       attrs = render_attrs(given)
+      if !given.key?(:size) && given.key?(:maxlength) && !given[:maxlength].nil?
+        attrs = attrs + %( size="#{html_escape(given[:maxlength].to_s)}")
+      end
       attrs = attrs + %( type="#{html_escape(ty)}") unless given.key?(:type)
       attrs = attrs + value_attr unless given.key?(:value)
       attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
@@ -1915,10 +1921,23 @@ module ActionView
     # Runtime-resolved `<textarea ...>...</textarea>` for `form.text_area :x, **opts`.
     def self.form_text_area_tag(name, id, escaped_body, opts)
       given = opts.to_h
+      body = escaped_body
+      if given.key?(:value)
+        body = given[:value].nil? ? "" : html_escape(given[:value].to_s)
+        given.delete(:value)
+      end
+      if given.key?(:size)
+        if !given[:size].nil?
+          parts = given[:size].to_s.split("x")
+          given[:cols] = parts[0] unless given.key?(:cols)
+          given[:rows] = parts[1] if parts.length > 1 && !given.key?(:rows)
+        end
+        given.delete(:size)
+      end
       attrs = render_attrs(given)
       attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
       attrs = attrs + %( id="#{html_escape(id)}") unless given.key?(:id) || id.empty?
-      "<textarea#{attrs}>\n#{escaped_body}</textarea>"
+      "<textarea#{attrs}>\n#{body}</textarea>"
     end
 
     # ` value="…"` for a `form.color_field` with no `value:` (Rails

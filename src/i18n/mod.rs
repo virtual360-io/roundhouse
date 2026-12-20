@@ -1271,7 +1271,13 @@ fn custom_model_name_override(model: &crate::dialect::Model) -> Option<String> {
 
     fn extract(e: &Expr) -> Option<String> {
         match &*e.node {
-            ExprNode::Seq { exprs } => exprs.last().and_then(extract),
+            ExprNode::Seq { exprs } => {
+                if exprs.len() == 1 {
+                    extract(&exprs[0])
+                } else {
+                    None
+                }
+            }
             ExprNode::Return { value } => extract(value),
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
                 if method.as_str() == "new" =>
@@ -1310,7 +1316,8 @@ fn custom_model_name_override(model: &crate::dialect::Model) -> Option<String> {
 
     model
         .methods()
-        .find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name" && m.params.is_empty())
+        .filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name" && m.params.is_empty())
+        .last()
         .and_then(|m| extract(&m.body))
 }
 

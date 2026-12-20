@@ -4547,6 +4547,51 @@ fn synth_attributes_snapshot(
             ],
         },
     );
+    let dup_if_array = |value: Expr| -> Expr {
+        // Match `ActiveRecord::Base#_attributes_snapshot`: dup every Array value
+        // (schema arrays, JSON/serialized columns, and attribute API values) so
+        // in-place array mutations still register as dirty changes.
+        let v_sym = Symbol::from("__rh_snap_v");
+        let v_read = Expr::new(
+            Span::synthetic(),
+            ExprNode::Var { id: crate::ident::VarId(0), name: v_sym.clone() },
+        );
+        let is_arr = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(v_read.clone()),
+                method: Symbol::from("is_a?"),
+                args: vec![Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const { path: vec![Symbol::from("Array")] },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let duped = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(v_read.clone()),
+                method: Symbol::from("dup"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Let {
+                id: crate::ident::VarId(0),
+                name: v_sym,
+                value,
+                body: Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If { cond: is_arr, then_branch: duped, else_branch: v_read },
+                ),
+            },
+        )
+    };
     let entries: Vec<(Expr, Expr)> = table
         .columns
         .iter()
@@ -4572,47 +4617,14 @@ fn synth_attributes_snapshot(
                         implicit: false,
                     },
                 );
-            } else if c.array {
-                // Match `ActiveRecord::Base#_attributes_snapshot`: dup Array values
-                // so in-place array mutations still register as dirty changes.
-                let v_sym = Symbol::from("__rh_snap_v");
-                let v_read = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: v_sym.clone() });
-                let is_arr = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: Some(v_read.clone()),
-                        method: Symbol::from("is_a?"),
-                        args: vec![Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Array")] })],
-                        block: None,
-                        parenthesized: true,
-                    },
-                );
-                let duped = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: Some(v_read.clone()),
-                        method: Symbol::from("dup"),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                value = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Let {
-                        id: crate::ident::VarId(0),
-                        name: v_sym,
-                        value,
-                        body: Expr::new(
-                            Span::synthetic(),
-                            ExprNode::If { cond: is_arr, then_branch: duped, else_branch: v_read },
-                        ),
-                    },
-                );
             }
-            (super::lit_str(c.name.as_str().to_string()), value)
+            (super::lit_str(c.name.as_str().to_string()), dup_if_array(value))
         })
-        .chain(attribute_api_reads(model, table, runtime_relation, true))
+        .chain(
+            attribute_api_reads(model, table, runtime_relation, true)
+                .into_iter()
+                .map(|(k, v)| (k, dup_if_array(v))),
+        )
         .collect();
 
     let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };

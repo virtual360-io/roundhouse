@@ -19417,28 +19417,33 @@ fn extract_helper_module_prepends(
     file: &str,
     classes: &[LibraryClass],
 ) -> Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)> {
-    fn const_path(node: &ruby_prism::Node<'_>) -> Option<Vec<String>> {
+    fn const_path(node: &ruby_prism::Node<'_>) -> Option<(bool, Vec<String>)> {
         if let Some(r) = node.as_constant_read_node() {
-            return Some(vec![super::util::constant_id_str(&r.name()).to_string()]);
+            return Some((false, vec![super::util::constant_id_str(&r.name()).to_string()]));
         }
         if let Some(p) = node.as_constant_path_node() {
-            let mut segs = match p.parent() {
+            let (rooted, mut segs) = match p.parent() {
                 Some(parent) => const_path(&parent)?,
-                None => Vec::new(),
+                None => (true, Vec::new()),
             };
             if let Some(name) = p.name() {
                 segs.push(super::util::constant_id_str(&name).to_string());
-                return Some(segs);
+                return Some((rooted, segs));
             }
         }
         None
     }
 
     fn resolve_mod(
+        rooted: bool,
         written: &[String],
         enclosing: &[String],
         classes: &[LibraryClass],
     ) -> Option<crate::ident::ClassId> {
+        if rooted {
+            let joined = written.join("::");
+            return classes.iter().find(|c| c.name.0.as_str() == joined).map(|lc| lc.name.clone());
+        }
         // Walk from innermost enclosing namespace outward, then top-level.
         for depth in (0..=enclosing.len()).rev() {
             let mut full: Vec<&str> = enclosing[..depth].iter().map(String::as_str).collect();
@@ -19451,6 +19456,46 @@ fn extract_helper_module_prepends(
         None
     }
 
+    fn parse_prepend_call(
+        node: &ruby_prism::Node<'_>,
+    ) -> Option<((bool, Vec<String>), (bool, Vec<String>))> {
+        let call = node.as_call_node()?;
+        if super::util::constant_id_str(&call.name()) != "prepend" || call.block().is_some() {
+            return None;
+        }
+        let recv = call.receiver()?;
+        let model_path = const_path(&recv)?;
+        let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [arg] = args.as_slice() else { return None };
+        let mod_path = const_path(arg)?;
+        Some((model_path, mod_path))
+    }
+
+    fn is_ancestors_include_guard(
+        pred: &ruby_prism::Node<'_>,
+        expected_model: &(bool, Vec<String>),
+        expected_mod: &(bool, Vec<String>),
+    ) -> bool {
+        let Some(inc) = pred.as_call_node() else { return false };
+        if super::util::constant_id_str(&inc.name()) != "include?" || inc.block().is_some() {
+            return false;
+        }
+        let Some(inc_recv) = inc.receiver().and_then(|r| r.as_call_node()) else { return false };
+        let list_method = super::util::constant_id_str(&inc_recv.name());
+        if (list_method != "ancestors" && list_method != "included_modules")
+            || inc_recv.arguments().is_some()
+            || inc_recv.block().is_some()
+        {
+            return false;
+        }
+        let Some(model_node) = inc_recv.receiver() else { return false };
+        let Some(pred_model) = const_path(&model_node) else { return false };
+        let args: Vec<_> = inc.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [arg] = args.as_slice() else { return false };
+        let Some(pred_mod) = const_path(arg) else { return false };
+        &pred_model == expected_model && &pred_mod == expected_mod
+    }
+
     fn check_stmt(
         stmt: &ruby_prism::Node<'_>,
         enclosing: &[String],
@@ -19458,26 +19503,26 @@ fn extract_helper_module_prepends(
         classes: &[LibraryClass],
         out: &mut Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
     ) {
-        if let Some(u) = stmt.as_unless_node() {
-            if let Some(stmts) = u.statements() {
-                let body: Vec<_> = stmts.body().iter().collect();
-                if body.len() == 1 {
-                    check_stmt(&body[0], enclosing, file, classes, out);
-                }
+        let parsed = if let Some(u) = stmt.as_unless_node() {
+            if u.else_clause().is_some() {
+                return;
             }
-            return;
-        }
-        let Some(call) = stmt.as_call_node() else { return };
-        if super::util::constant_id_str(&call.name()) != "prepend" || call.block().is_some() {
-            return;
-        }
-        let Some(recv) = call.receiver() else { return };
-        let Some(model_segs) = const_path(&recv) else { return };
-        let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
-        let [arg] = args.as_slice() else { return };
-        let Some(mod_segs) = const_path(arg) else { return };
-        let Some(resolved) = resolve_mod(&mod_segs, enclosing, classes) else { return };
-        let model = crate::ident::ClassId(Symbol::from(model_segs.join("::")));
+            let Some(stmts) = u.statements() else { return };
+            let body: Vec<_> = stmts.body().iter().collect();
+            let [inner] = body.as_slice() else { return };
+            let Some((model_path, mod_path)) = parse_prepend_call(inner) else { return };
+            if !is_ancestors_include_guard(&u.predicate(), &model_path, &mod_path) {
+                return;
+            }
+            (model_path, mod_path)
+        } else {
+            let Some(p) = parse_prepend_call(stmt) else { return };
+            p
+        };
+        let ((model_rooted, model_segs), (mod_rooted, mod_segs)) = parsed;
+        let Some(resolved) = resolve_mod(mod_rooted, &mod_segs, enclosing, classes) else { return };
+        let model = resolve_mod(model_rooted, &model_segs, enclosing, classes)
+            .unwrap_or_else(|| crate::ident::ClassId(Symbol::from(model_segs.join("::"))));
         let span = super::util::node_span(stmt, file);
         if !out.iter().any(|(m, md, _)| m == &model && md == &resolved) {
             out.push((model, resolved, span));
@@ -19499,18 +19544,24 @@ fn extract_helper_module_prepends(
         };
         for stmt in stmts {
             if let Some(m) = stmt.as_module_node() {
-                if let Some(segs) = const_path(&m.constant_path()) {
-                    let prev = enclosing.len();
+                if let Some((rooted, segs)) = const_path(&m.constant_path()) {
+                    let prev = enclosing.clone();
+                    if rooted {
+                        enclosing.clear();
+                    }
                     enclosing.extend(segs);
                     walk_body(m.body(), enclosing, file, classes, out);
-                    enclosing.truncate(prev);
+                    *enclosing = prev;
                 }
             } else if let Some(c) = stmt.as_class_node() {
-                if let Some(segs) = const_path(&c.constant_path()) {
-                    let prev = enclosing.len();
+                if let Some((rooted, segs)) = const_path(&c.constant_path()) {
+                    let prev = enclosing.clone();
+                    if rooted {
+                        enclosing.clear();
+                    }
                     enclosing.extend(segs);
                     walk_body(c.body(), enclosing, file, classes, out);
-                    enclosing.truncate(prev);
+                    *enclosing = prev;
                 }
             } else {
                 check_stmt(&stmt, enclosing, file, classes, out);
@@ -19524,13 +19575,13 @@ fn extract_helper_module_prepends(
     if let Some(prog) = result.node().as_program_node() {
         for stmt in prog.statements().body().iter() {
             if let Some(m) = stmt.as_module_node() {
-                if let Some(segs) = const_path(&m.constant_path()) {
+                if let Some((_, segs)) = const_path(&m.constant_path()) {
                     enclosing.extend(segs);
                     walk_body(m.body(), &mut enclosing, file, classes, &mut out);
                     enclosing.clear();
                 }
             } else if let Some(c) = stmt.as_class_node() {
-                if let Some(segs) = const_path(&c.constant_path()) {
+                if let Some((_, segs)) = const_path(&c.constant_path()) {
                     enclosing.extend(segs);
                     walk_body(c.body(), &mut enclosing, file, classes, &mut out);
                     enclosing.clear();

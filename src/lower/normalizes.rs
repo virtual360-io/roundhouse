@@ -492,17 +492,17 @@ fn rename_param(e: &mut Expr, param: &Symbol, target: &Symbol) {
     }
     match &mut *e.node {
         ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
-            for p in extra_params.iter_mut() {
-                if let Some(d) = &mut p.default {
-                    rename_param(d, param, target);
-                }
-            }
             let shadowed = params.contains(param)
                 || rest_param.as_ref() == Some(param)
                 || extra_params.iter().any(|p| &p.name == param)
                 || block_param.as_ref() == Some(param)
                 || block_locals.contains(param);
             if !shadowed {
+                for p in extra_params.iter_mut() {
+                    if let Some(d) = &mut p.default {
+                        rename_param(d, param, target);
+                    }
+                }
                 rename_param(body, param, target);
             }
             return;

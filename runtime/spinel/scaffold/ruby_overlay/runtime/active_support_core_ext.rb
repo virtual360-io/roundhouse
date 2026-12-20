@@ -1808,11 +1808,19 @@ if defined?(ActionText::Content)
         nodes = attachments
         return [] if nodes.empty?
 
+        pre_resolved = []
         blob_ids = []
         nodes.each do |att|
-          next unless att.resolved_model_name == "ActiveStorage::Blob"
-          id = att.resolved_id
-          blob_ids << id if id && id != 0
+          built = ActionText::Content.content_type_attachable(att)
+          if !built.nil?
+            pre_resolved << built
+          else
+            pre_resolved << nil
+            if att.resolved_model_name == "ActiveStorage::Blob"
+              id = att.resolved_id
+              blob_ids << id if id && id != 0
+            end
+          end
         end
         blob_ids.uniq!
 
@@ -1827,12 +1835,15 @@ if defined?(ActionText::Content)
         end
 
         out = []
-        nodes.each do |att|
-          model_name = att.resolved_model_name
-          rec = if model_name == "ActiveStorage::Blob"
-            blobs_by_id[att.resolved_id] || ActionText::Attachables::MissingAttachable.new(att["sgid"])
-          else
-            att.attachable
+        nodes.each_with_index do |att, idx|
+          rec = pre_resolved[idx]
+          if rec.nil?
+            model_name = att.resolved_model_name
+            rec = if model_name == "ActiveStorage::Blob"
+              blobs_by_id[att.resolved_id] || ActionText::Attachables::MissingAttachable.new(att["sgid"])
+            else
+              att.attachable
+            end
           end
           out << rec unless rec.nil?
         end

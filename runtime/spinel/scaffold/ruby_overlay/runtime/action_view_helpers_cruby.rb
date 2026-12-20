@@ -872,52 +872,48 @@ module ActionController
     end
 
     def self.form_input_tag(ty, name, id, value_attr, opts)
-      has_type = false
-      has_value = false
-      has_name = false
-      has_id = false
-      has_size = false
-      maxlength = ""
       out = {}
       if opts.is_a?(Hash)
         opts.each do |k, v|
-          ks = k.to_s
-          if ks == "type"
-            if !v.nil? && v != false
-              has_type = true
-              out[k] = v
-            end
-          else
-            has_value = true if ks == "value"
-            has_name = true if ks == "name"
-            has_id = true if ks == "id"
-            has_size = true if ks == "size"
-            maxlength = v.to_s if ks == "maxlength" && !v.nil?
-            out[k] = v
-          end
+          out[k.to_s] = v
         end
       end
-      size_attr = (!has_size && !maxlength.empty?) ? %( size="#{html_escape(maxlength)}") : ""
-      type_attr = has_type ? "" : %( type="#{html_escape(ty)}")
-      val_part = has_value ? "" : value_attr
-      name_attr = (has_name || name.empty?) ? "" : %( name="#{html_escape(name)}")
-      id_attr = (has_id || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      if out.key?("type") && (out["type"].nil? || out["type"] == false)
+        out.delete("type")
+      end
+      maxlength = out["maxlength"]
+      size_attr = (!out.key?("size") && !maxlength.nil? && !maxlength.to_s.empty?) ? %( size="#{html_escape(maxlength.to_s)}") : ""
+      type_attr = out.key?("type") ? "" : %( type="#{html_escape(ty)}")
+      val_part = out.key?("value") ? "" : value_attr
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
       "<input#{render_attrs(out)}#{size_attr}#{type_attr}#{val_part}#{name_attr}#{id_attr} />"
     end
 
     def self.form_text_area_tag(name, id, escaped_body, opts)
-      has_name = false
-      has_id = false
+      out = {}
       if opts.is_a?(Hash)
-        opts.each do |k, _|
-          ks = k.to_s
-          has_name = true if ks == "name"
-          has_id = true if ks == "id"
+        opts.each do |k, v|
+          out[k.to_s] = v
         end
       end
-      name_attr = (has_name || name.empty?) ? "" : %( name="#{html_escape(name)}")
-      id_attr = (has_id || id.empty?) ? "" : %( id="#{html_escape(id)}")
-      "<textarea#{opts.is_a?(Hash) ? render_attrs(opts) : ""}#{name_attr}#{id_attr}>\n#{escaped_body}</textarea>"
+      body = if out.key?("value")
+        raw_val = out.delete("value")
+        raw_val.nil? ? "" : html_escape(raw_val.to_s)
+      else
+        escaped_body
+      end
+      if out.key?("size")
+        size = out.delete("size")
+        unless size.nil?
+          parts = size.to_s.split("x", 2)
+          out["cols"] = parts[0] unless out.key?("cols")
+          out["rows"] = parts[1] if parts.length > 1 && !out.key?("rows")
+        end
+      end
+      name_attr = (out.key?("name") || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
     end
   end
 end
