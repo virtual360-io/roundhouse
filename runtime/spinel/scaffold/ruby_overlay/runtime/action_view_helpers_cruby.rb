@@ -7,6 +7,8 @@
 # `out = out + ...` concatenation. Under CRuby those are 45 comparisons
 # per attribute, 32 scans per URL value, and a new String per attribute
 # appended; every sidebar room link goes through them all. Same output.
+require "cgi/escape"
+
 module ActionView
   module ViewHelpers
     # Rails' BOOLEAN_ATTRIBUTES — the shared `boolean_attr?` chain, as a set.
@@ -105,6 +107,10 @@ module ActionView
       name
     end
 
+    def self.escape_attr_value(s)
+      CGI.escapeHTML(s.to_s)
+    end
+
     def self.render_attrs(attrs)
       return "" if attrs.empty?
       out = +""
@@ -114,18 +120,18 @@ module ActionView
         # A blank name is no attribute, as in the shared body.
         next if name.empty?
         if v.is_a?(Hash) && name == "class"
-          out << " class=\"" << html_escape(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
+          out << " class=\"" << escape_attr_value(v.filter_map { |ck, cv| ck.to_s if cv && !ck.to_s.empty? }.join(" ")) << "\""
         elsif v.is_a?(Hash)
           v.each do |inner_k, inner_v|
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << html_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << escape_attr_value(inner_v.to_s) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
         else
-          out << " " << name << "=\"" << html_escape(attr_value_text(name, v)) << "\""
+          out << " " << name << "=\"" << escape_attr_value(attr_value_text(name, v)) << "\""
         end
       end
       out

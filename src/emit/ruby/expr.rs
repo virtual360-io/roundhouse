@@ -152,10 +152,16 @@ fn is_runtime_path_read(e: &Expr) -> bool {
 /// to the original RHS.
 fn emit_coerced_rest_multi_write(exprs: &[Expr]) -> Option<String> {
     fn is_uncoerced_mw_start(exprs: &[Expr], i: usize) -> Option<Symbol> {
-        let ExprNode::Assign { target: LValue::Var { name: tmp, .. }, .. } = &*exprs[i].node else {
+        let ExprNode::Assign { target: LValue::Var { name: tmp, .. }, value } = &*exprs[i].node else {
             return None;
         };
         if !tmp.as_str().starts_with("__mw_") {
+            return None;
+        }
+        // An explicit Array literal (`a, *b, c = [1, 2, 3, 4]`) is already an
+        // Array and needs no runtime coercion (which also preserves IR
+        // round-trip stability on literal rest multi-writes).
+        if matches!(&*value.node, ExprNode::Array { .. }) {
             return None;
         }
         // Nested rest desugar already emits `__mc_<stem> = Array.try_convert(__mw_<stem>)`.

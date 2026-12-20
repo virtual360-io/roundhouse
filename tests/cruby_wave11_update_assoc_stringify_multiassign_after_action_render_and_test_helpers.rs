@@ -348,6 +348,10 @@ class Wave11ViewTest < ActionView::TestCase
     assert_equal "<p>Hello</p>", content_tag(:p, "Hello")
     assert_equal '<p class="note">Hi &lt;b&gt;</p>', content_tag(:p, "Hi <b>", class: "note")
 
+    nested_attr = tag.div(title: tag.a("x", href: '" onmouseover=alert(1) '))
+    refute_includes nested_attr, '" onmouseover='
+    assert_includes nested_attr, "&lt;a href=&quot;"
+
     escaped_block = render(layout: "shared/panel", locals: { kind: "info" }) { "<script>x</script>" }
     assert_includes escaped_block, "&lt;script&gt;x&lt;/script&gt;"
     refute_includes escaped_block, "<script>"

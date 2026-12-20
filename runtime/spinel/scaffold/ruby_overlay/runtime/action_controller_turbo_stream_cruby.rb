@@ -30,10 +30,12 @@ module Turbo
 
       def refresh(request_id: nil, **attrs)
         attr_str = +""
-        attr_str << " request-id=\"#{ActionView::ViewHelpers.html_escape(request_id.to_s)}\"" unless request_id.nil?
+        attr_str << " request-id=\"#{ActionView::ViewHelpers.escape_attr_value(request_id.to_s)}\"" unless request_id.nil?
         attrs.each do |k, v|
           next if v.nil?
-          attr_str << " #{k.to_s.tr("_", "-")}=\"#{ActionView::ViewHelpers.html_escape(v.to_s)}\""
+          name = ActionView::ViewHelpers.attribute_name(k)
+          next if name.empty?
+          attr_str << " #{name}=\"#{ActionView::ViewHelpers.escape_attr_value(v.to_s)}\""
         end
         SafeString.new("<turbo-stream action=\"refresh\"#{attr_str}></turbo-stream>")
       end
@@ -68,9 +70,9 @@ module Turbo
 
       def build_tag(action_name, target: nil, targets: nil, content: nil)
         attr = if targets
-          "targets=\"#{ActionView::ViewHelpers.html_escape(targets)}\""
+          "targets=\"#{ActionView::ViewHelpers.escape_attr_value(targets)}\""
         else
-          "target=\"#{ActionView::ViewHelpers.html_escape(target.to_s)}\""
+          "target=\"#{ActionView::ViewHelpers.escape_attr_value(target.to_s)}\""
         end
         if content.nil?
           SafeString.new("<turbo-stream action=\"#{action_name}\" #{attr}></turbo-stream>")
@@ -110,7 +112,9 @@ module ActionController
         elsif !html.nil?
           return rh_base_render(html.to_s, status: status, content_type: content_type || "text/html", location: location)
         else
-          body = ""
+          # Preserve baseline ArgumentError when an unmodeled `render(...)` option
+          # (e.g. `render(layout: "other")`) reaches the runtime without a body.
+          return rh_base_render(status: status, content_type: content_type, location: location)
         end
       end
       rh_base_render(body, status: status, content_type: content_type, location: location)

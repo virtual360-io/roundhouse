@@ -343,7 +343,14 @@ pub(super) fn synthesize_process_action(
                 }
             }
         }
-        stmts.push(dispatch);
+        // Flatten a top-level `Seq` so `case_dispatch` and trailing `after_action`
+        // callbacks stay top-level statements in `process_action` (which other
+        // emitters such as Elixir rely on to bind the `case` result before
+        // running `after_action` callbacks).
+        match *dispatch.node {
+            ExprNode::Seq { exprs } => stmts.extend(exprs),
+            _ => stmts.push(dispatch),
+        }
     }
     // Fold `prepend_around_action` and `prepend_after_action` from the back:
     // - `prepend_around_action` wraps everything after it in its block (with
