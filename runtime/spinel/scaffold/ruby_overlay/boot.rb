@@ -441,21 +441,52 @@ if defined?(RouteHelpers)
     def method_missing(name, *args, **kwargs, &block)
       if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
         RouteHelpers.public_send(name, *args, **kwargs, &block)
+      elsif name.end_with?("_url")
+        path_name = :"#{name[0..-5]}_path"
+        if RouteHelpers.respond_to?(path_name)
+          defaults = if defined?(Rails) && Rails.respond_to?(:application) &&
+              Rails.application.respond_to?(:default_url_options)
+            Rails.application.default_url_options || {}
+          else
+            {}
+          end
+          host = kwargs[:host] || defaults[:host] || "example.com"
+          protocol = kwargs[:protocol] || defaults[:protocol] || "http"
+          port = kwargs[:port] || defaults[:port]
+          path_kwargs = kwargs.reject { |k, _| k == :host || k == :protocol || k == :port || k == :only_path }
+          path = if path_kwargs.empty?
+            RouteHelpers.public_send(path_name, *args, &block)
+          else
+            RouteHelpers.public_send(path_name, *args, **path_kwargs, &block)
+          end
+          return path if kwargs[:only_path]
+          proto = protocol.to_s.sub(%r{://\z}, "")
+          origin = port ? "#{proto}://#{host}:#{port}" : "#{proto}://#{host}"
+          "#{origin}#{path}"
+        else
+          super
+        end
       else
         super
       end
     end
 
     def respond_to_missing?(name, include_private = false)
-      ((name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)) || super
+      return true if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
+      return true if name.end_with?("_url") && RouteHelpers.respond_to?(:"#{name[0..-5]}_path")
+      super
     end
   end
   mod_name = Module.instance_method(:name)
   ObjectSpace.each_object(Module) do |mod|
-    next if mod.is_a?(Class)
+    next if mod.is_a?(Class) || mod.frozen?
     mname = mod_name.bind_call(mod)
     next unless mname && mname.end_with?("Helper") &&
       !mname.start_with?("ActionView::", "ActionController::", "ActiveSupport::", "ActiveRecord::")
-    mod.extend(rh_helper_routes)
+    begin
+      mod.extend(rh_helper_routes)
+    rescue FrozenError
+      nil
+    end
   end
 end
