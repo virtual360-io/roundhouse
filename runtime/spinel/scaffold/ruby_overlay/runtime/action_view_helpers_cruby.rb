@@ -870,6 +870,55 @@ module ActionController
       end
       proxy
     end
+
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      has_type = false
+      has_value = false
+      has_name = false
+      has_id = false
+      has_size = false
+      maxlength = ""
+      out = {}
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          ks = k.to_s
+          if ks == "type"
+            if !v.nil? && v != false
+              has_type = true
+              out[k] = v
+            end
+          else
+            has_value = true if ks == "value"
+            has_name = true if ks == "name"
+            has_id = true if ks == "id"
+            has_size = true if ks == "size"
+            maxlength = v.to_s if ks == "maxlength" && !v.nil?
+            out[k] = v
+          end
+        end
+      end
+      size_attr = (!has_size && !maxlength.empty?) ? %( size="#{html_escape(maxlength)}") : ""
+      type_attr = has_type ? "" : %( type="#{html_escape(ty)}")
+      val_part = has_value ? "" : value_attr
+      name_attr = (has_name || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (has_id || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<input#{render_attrs(out)}#{size_attr}#{type_attr}#{val_part}#{name_attr}#{id_attr} />"
+    end
+
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      has_name = false
+      has_id = false
+      if opts.is_a?(Hash)
+        opts.each do |k, _|
+          ks = k.to_s
+          has_name = true if ks == "name"
+          has_id = true if ks == "id"
+        end
+      end
+      name_attr = (has_name || name.empty?) ? "" : %( name="#{html_escape(name)}")
+      id_attr = (has_id || id.empty?) ? "" : %( id="#{html_escape(id)}")
+      "<textarea#{opts.is_a?(Hash) ? render_attrs(opts) : ""}#{name_attr}#{id_attr}>\n#{escaped_body}</textarea>"
+    end
   end
 end
 

@@ -320,6 +320,8 @@ module ActionView
     # (rust2 `HashMap<String, Value>`, TS `Record<string, …>`), and
     # Crystal's already-Symbol-keyed callers finally match the param.
     def self.render_attrs: (Hash[Symbol, untyped] attrs) -> String
+    def self.form_input_tag: (String ty, String name, String id, String value_attr, Hash[Symbol, untyped] opts) -> String
+    def self.form_text_area_tag: (String name, String id, String escaped_body, Hash[Symbol, untyped] opts) -> String
     def self.attr_value_text: (String name, untyped v) -> String
     # Rails' ERB::Util.xml_name_escape on an attribute name (ASCII
     # rule exact; a non-ASCII character becomes "_").

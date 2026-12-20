@@ -4737,7 +4737,7 @@ fn target_files_inner(
         && !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Spinel | BuildTarget::Ruby | BuildTarget::Jruby)
         && (!app.i18n_table.is_empty() || !app.i18n_runtime_sites.is_empty())
     {
-        files.push(("config/i18n_translations".to_string(), i18n_table_text(app)));
+        files.push(("config/i18n_translations".to_string(), i18n_table_text(app, false)));
     }
 
     // Ruby-family trees ship the framework runtime as verbatim text, so
@@ -7858,7 +7858,7 @@ fn apply_cable_connection(files: &mut [(String, String)], app: &App) {
 /// `app.i18n_table` as `I18n.load_translation_table` reads it: each
 /// distinct entry once (`E`), and per site, locale, environment and key
 /// the index of its entry (`T`), so no entry is spelled per locale.
-fn i18n_table_text(app: &App) -> String {
+fn i18n_table_text(app: &App, include_catalog: bool) -> String {
     let mut index: crate::det::HashMap<&Vec<String>, usize> = crate::det::HashMap::default();
     let mut entries = String::new();
     let mut lines = String::new();
@@ -7879,8 +7879,9 @@ fn i18n_table_text(app: &App) -> String {
     }
     let mut out = entries;
     out.push_str(&lines);
-    // The whole catalog and each locale's fallback chain, for `I18n.translate_runtime`: only when a call is left to it.
-    if !app.i18n_runtime_sites.is_empty() {
+    // The whole catalog and each locale's fallback chain, for `I18n.translate_runtime`: only when a call is left to it,
+    // or on the Ruby family when locale entries exist so runtime `I18n.t` / `I18n.l` / `I18n.exists?` work out of the box.
+    if include_catalog || !app.i18n_runtime_sites.is_empty() {
         let catalog = app.i18n.or_rails_default();
         let mut locales = catalog.locales();
         for other in &catalog.others {
@@ -13223,8 +13224,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     apply_content_helper_attributes(&mut files, app);
     apply_content_helper_tags(&mut files, app);
     apply_i18n_locales(&mut files, app);
-    if !app.i18n_table.is_empty() || !app.i18n_runtime_sites.is_empty() {
-        files.push(("config/i18n_translations".to_string(), i18n_table_text(app)));
+    if !app.i18n_table.is_empty() || !app.i18n_runtime_sites.is_empty() || !app.i18n.is_empty() {
+        files.push(("config/i18n_translations".to_string(), i18n_table_text(app, true)));
     }
     // The `only:`-as-finder specializations, also in the shared base:
     // `runtime/global_id_locator.rb` is ONE file that both the spinel

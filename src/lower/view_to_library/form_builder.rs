@@ -68,6 +68,13 @@ pub(super) fn emit_form_builder_inline(
             | FormBuilderMethod::SearchField
             | FormBuilderMethod::TelephoneField
     );
+    let has_dynamic_opts = flatten
+        && args.len() >= 2
+        && args[1..].iter().any(|a| !matches!(&*a.node, ExprNode::Hash { .. }) && merged_opts(a).is_none());
+    if has_dynamic_opts {
+        let out = emit_dynamic_input_field(kind, args.first(), &args[1..], binding, ctx);
+        return wrap_field_errors(out, kind, args.first(), binding, ctx);
+    }
     let (positional, opts) = split_args(args, flatten);
     let opts: Vec<(Expr, Expr)> = opts.into_iter().map(|(k, v)| (k, ground_merged(v, ctx))).collect();
     let out = match kind {
@@ -3627,6 +3634,94 @@ fn emit_label(
     }
     parts.push(InterpPart::Text { value: "</label>".to_string() });
     vec![accumulator_append_call(string_interp(parts), ctx)]
+}
+
+/// Runtime-resolved input / textarea for `form.text_field :field, **helper(...)`
+/// (and sibling single-field inputs whose options include a splatted or computed Hash).
+fn emit_dynamic_input_field(
+    kind: FormBuilderMethod,
+    field: Option<&Expr>,
+    opt_args: &[Expr],
+    binding: &FormBuilderBinding,
+    ctx: &ViewCtx,
+) -> Vec<Expr> {
+    let Some(field_sym) = field_symbol(field) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let field_name = field_sym.as_str();
+    let default_name = if binding.model_name.is_empty() {
+        field_name.to_string()
+    } else {
+        format!("{}[{field_name}]", binding.model_name)
+    };
+    let default_id = super::field_id(&binding.id_prefix, &binding.model_name, field_name);
+
+    let mut merged: Option<Expr> = None;
+    if matches!(kind, FormBuilderMethod::HiddenField) && ctx.hidden_autocomplete {
+        merged = Some(Expr::new(
+            Span::synthetic(),
+            ExprNode::Hash {
+                entries: vec![(lit_sym(Symbol::from("autocomplete")), lit_str("off".to_string()))],
+                kwargs: false,
+            },
+        ));
+    }
+    for arg in opt_args {
+        let mut expr = match &*arg.node {
+            ExprNode::KeywordSplat { value } => value.clone(),
+            _ => arg.clone(),
+        };
+        expr = super::walker::rewrite_helpers_in_expr(&expr, ctx);
+        if let ExprNode::Hash { entries, kwargs } = &mut *expr.node {
+            *kwargs = false;
+            for (_, v) in entries.iter_mut() {
+                *v = ground_merged(v.clone(), ctx);
+            }
+        }
+        merged = Some(match merged {
+            None => expr,
+            Some(prev) => Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(prev),
+                    method: Symbol::from("merge"),
+                    args: vec![expr],
+                    block: None,
+                    parenthesized: true,
+                },
+            ),
+        });
+    }
+    let opts_expr = merged.unwrap_or_else(|| {
+        Expr::new(Span::synthetic(), ExprNode::Hash { entries: vec![], kwargs: false })
+    });
+
+    if matches!(kind, FormBuilderMethod::TextArea) {
+        let body = view_helpers_call("escape_or_empty", vec![field_value_read(binding, field_sym, ctx)]);
+        let call = view_helpers_call(
+            "form_text_area_tag",
+            vec![lit_str(default_name), lit_str(default_id), body, opts_expr],
+        );
+        return vec![accumulator_append_call(call, ctx)];
+    }
+
+    let (ty, value_attr) = match kind {
+        FormBuilderMethod::TextField => ("text", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::HiddenField => ("hidden", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::PasswordField => ("password", lit_str(String::new())),
+        FormBuilderMethod::EmailField => ("email", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::UrlField => ("url", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::NumberField => ("number", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::RangeField => ("range", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::SearchField => ("search", record_value_attr(binding, &field_sym, ctx)),
+        FormBuilderMethod::TelephoneField => ("tel", record_value_attr(binding, &field_sym, ctx)),
+        _ => ("text", record_value_attr(binding, &field_sym, ctx)),
+    };
+    let call = view_helpers_call(
+        "form_input_tag",
+        vec![lit_str(ty.to_string()), lit_str(default_name), lit_str(default_id), value_attr, opts_expr],
+    );
+    vec![accumulator_append_call(call, ctx)]
 }
 
 /// `<input type="text" name="<model_name>[<field>]" id="<model_name>_<field>"<value_attr><opts>>`

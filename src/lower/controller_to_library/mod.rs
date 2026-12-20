@@ -2750,6 +2750,8 @@ fn build_filter_preamble(
                     if matches!(filter.kind, FilterKind::Around) {
                         let target = &filter.target;
                         wraps.entries.retain(|entry| !matches!(entry, process_action::WrapEntry::Around(a) if &a.target == target));
+                        preamble.retain(|p| !matches!(p, PreambleStmt::Call { filter, .. }
+                            if matches!(filter.kind, FilterKind::Around) && &filter.target == target));
                         prepends.retain(|p| !matches!(p, PreambleStmt::Call { filter, .. }
                             if matches!(filter.kind, FilterKind::Around) && &filter.target == target));
                     }
@@ -2760,7 +2762,11 @@ fn build_filter_preamble(
                     if matches!(f.kind, FilterKind::Around) && f.prepend {
                         prepends.push(PreambleStmt::Call { filter: f, halt_check: false });
                     } else if matches!(f.kind, FilterKind::Around) {
-                        wraps.entries.push(process_action::WrapEntry::Around(f));
+                        // Place `around_action` in `preamble` at its declaration position so
+                        // `synthesize_process_action` wraps every subsequent `before_action`,
+                        // `rate_limit`, action, and `after_action` (with `halts_as_branches`),
+                        // matching Rails' ActiveSupport::Callbacks order.
+                        preamble.push(PreambleStmt::Call { filter: f, halt_check: false });
                     } else if f.prepend {
                         prepends.push(PreambleStmt::PrependedAfter(Box::new(PreambleStmt::Call { filter: f, halt_check: false })));
                     } else {
@@ -2784,7 +2790,15 @@ fn build_filter_preamble(
                     }
                     let is_after = target.is_after();
                     let is_prepend = target.is_prepend();
-                    let halt_check = can_respond(&target.body);
+                    let halt_check = can_respond_within(
+                        &target.body,
+                        &|name, visit| {
+                            if let Some(a) = find_target(name) {
+                                visit(&a.body);
+                            }
+                        },
+                        &mut std::collections::BTreeSet::new(),
+                    );
                     let stmt = PreambleStmt::Block {
                         body: target.body,
                         only: target.only,
@@ -3309,14 +3323,6 @@ fn body_renders_partial(e: &Expr) -> bool {
     let mut found = false;
     e.node.for_each_child(&mut |c| found = found || body_renders_partial(c));
     found
-}
-
-/// Does this filter body contain a respond-capable call (render /
-/// redirect_to / head / render_404)? Scopes the `return if performed?`
-/// halting check to filters that need it — pure-assignment filters
-/// (and every blog controller) add no dispatch noise.
-fn can_respond(body: &Expr) -> bool {
-    can_respond_within(body, &|_, _| {}, &mut std::collections::BTreeSet::new())
 }
 
 /// Whether this body can render/redirect/head — DIRECTLY, or through a

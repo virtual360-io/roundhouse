@@ -1353,11 +1353,27 @@ fn class_body_statement(
         let preserve_kw = def.parameters().is_some_and(|pn| {
             !pn.keywords().is_empty() && pn.keyword_rest().is_some()
         });
-        let m = if preserve_kw {
+        let mut m = if preserve_kw {
             ingest_library_method_with_keywords(&def, name, file, true)?
         } else {
             ingest_test_helper_method(&def, name, file)?
         };
+        // `helper_kwargs` cannot flatten call sites of methods with `*rest` or
+        // `**kwrest` (e.g. `def inbox_params(card = @card, **extra)` called as
+        // `inbox_params(to: @done.id)`), so keep their source Ruby keyword params.
+        if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+            for p in &mut m.params {
+                if p.from_keyword {
+                    p.from_keyword = false;
+                    p.keyword = true;
+                } else if p.from_kwrest {
+                    p.from_kwrest = false;
+                    p.keyword = true;
+                    p.rest = true;
+                    p.default = None;
+                }
+            }
+        }
         acc.helpers.push(m);
         return Ok(true);
     }

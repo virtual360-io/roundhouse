@@ -4941,7 +4941,7 @@ pub(super) fn str_method(method: &Symbol) -> Ty {
         return ty;
     }
     match method.as_str() {
-        "bytesize" => Ty::Int,
+        "bytesize" | "sum" => Ty::Int,
         "chomp" | "chop" | "reverse" | "to_s"
         | "capitalize" | "swapcase" | "squeeze" | "dup" | "clone"
         | "tr" | "tr_s" | "delete" | "gsub" | "sub" | "lstrip" | "rstrip"

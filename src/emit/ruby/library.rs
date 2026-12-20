@@ -3465,6 +3465,23 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
                 reset_on_reload(lc, &name);
             }
         }
+        // Also memoize direct `has_one` readers on persisted records (unsaved
+        // records already return `nil` before the query via `unsaved_owner_guard`).
+        // The `has_one` writer, `build_`/`create_`/`create_!`, `reload_<name>`,
+        // and `_adapter_reload` already update or clear `@<name>_loaded`.
+        let has_one_names: Vec<Symbol> = model
+            .associations()
+            .filter_map(|a| match a {
+                Association::HasOne { name, through: None, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        for name in has_one_names {
+            if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
+                ensure_cache_guard(lc, &name);
+                memoize_reader(lc, &name);
+            }
+        }
     }
 }
 
@@ -3532,10 +3549,13 @@ fn memoize_reader(lc: &mut LibraryClass, name: &Symbol) {
         return;
     };
     let ExprNode::Seq { exprs } = &mut *m.body.node else { return };
-    // Exactly the synthesized shape: the loaded-guard, then one
-    // expression that produces the record. Anything else is a
-    // hand-written reader and is left alone.
-    if exprs.len() != 2 {
+    // Synthesized shape: the loaded-guard, optional unsaved-owner early-return
+    // guard (for `has_one`), then the query statements (either a single
+    // Relation expression or an Arel-lowered multi-statement `Db.prepare` /
+    // `begin ... ensure ... end` / `results.first`). Bail out if any statement
+    // after the prefix guards contains a `return` (which would indicate a
+    // hand-written reader or non-standard early exit).
+    if exprs.len() < 2 {
         return;
     }
     let guard_matches = matches!(&*exprs[0].node,
@@ -3543,18 +3563,38 @@ fn memoize_reader(lc: &mut LibraryClass, name: &Symbol) {
     if !guard_matches {
         return;
     }
-    let span = exprs[1].span;
-    let query = exprs[1].clone();
+    let prefix_len = if exprs.len() >= 3
+        && matches!(
+            &*exprs[1].node,
+            ExprNode::If { then_branch, .. } if matches!(&*then_branch.node, ExprNode::Return { .. })
+        ) {
+        2
+    } else {
+        1
+    };
+    fn contains_return(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Return { .. });
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && contains_return(c) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+    if exprs[prefix_len..].iter().any(contains_return) {
+        return;
+    }
+    let Some(query) = exprs.pop() else { return };
+    let span = query.span;
     let syn = |n| Expr::new(span, n);
-    *exprs = vec![
-        exprs[0].clone(),
-        syn(ExprNode::Assign { target: LValue::Ivar { name: cache.clone() }, value: query }),
-        syn(ExprNode::Assign {
-            target: LValue::Ivar { name: loaded },
-            value: syn(ExprNode::Lit { value: Literal::Bool { value: true } }),
-        }),
-        syn(ExprNode::Ivar { name: cache }),
-    ];
+    exprs.push(syn(ExprNode::Assign { target: LValue::Ivar { name: cache.clone() }, value: query }));
+    exprs.push(syn(ExprNode::Assign {
+        target: LValue::Ivar { name: loaded },
+        value: syn(ExprNode::Lit { value: Literal::Bool { value: true } }),
+    }));
+    exprs.push(syn(ExprNode::Ivar { name: cache }));
 }
 
 /// `def <name>=(value)` gains `@<name>_loaded = false` as its first
@@ -15889,7 +15929,7 @@ fn apply_string_keyed_attrs_lowering(lcs: &mut [LibraryClass], app: &App) {
         let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
         // Not `initialize` alone: `update(attrs)` reads the same Symbol keys (Devise's `update_with_password(params)`).
         // Only the generated `update`: one the model writes takes its arguments as it reads them.
-        for init in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance && (m.name.as_str() == "initialize" || (m.name.as_str() == "update" && m.name_span.is_synthetic()))) {
+        for init in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance && (m.name.as_str() == "initialize" || (matches!(m.name.as_str(), "update" | "update!") && m.name_span.is_synthetic()))) {
         if init.params.first().is_none_or(|p| p.name.as_str() != "attrs") {
             continue;
         }

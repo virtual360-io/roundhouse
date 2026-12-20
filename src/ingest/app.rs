@@ -3122,7 +3122,7 @@ end
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
                     }
-                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs)| cs.iter())).collect();
+                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
                     let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
                     splice_test_helpers(&mut tm, &helpers);
                     carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
@@ -3294,7 +3294,7 @@ end
                 // superclass and the modules every test case includes, so
                 // a name they define is not copied over from those.
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
-                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs)| cs.iter())).collect();
+                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
                 let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
                 splice_test_helpers(&mut tm, &helpers);
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
@@ -19295,7 +19295,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
     dir: &Path,
     shared: &[LibraryClass],
     test_files: &[PathBuf],
-) -> IngestResult<Vec<(crate::ident::ClassId, Vec<LibraryClass>)>> {
+) -> IngestResult<Vec<(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)>> {
     let mut candidates: Vec<(PathBuf, bool)> = test_helper_dir_files(vfs, dir)?
         .into_iter()
         .map(|f| (f, false))
@@ -19357,7 +19357,8 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                 restore_source_keywords(&mut m.params);
             }
         }
-        out.push((top, classes));
+        let prepends = extract_helper_module_prepends(&source, &entry.display().to_string(), &classes);
+        out.push((top, classes, prepends));
     }
     // Top-level helper modules defined directly in `test/test_helper.rb`
     // (e.g. `module WithoutStuckSessionRule`) that individual tests `include`.
@@ -19374,7 +19375,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         || name.contains("::")
                         || RAILS_TEST_BASES.iter().any(|(b, _)| *b == name)
                         || shared.iter().any(|s| s.name == lc.name)
-                        || out.iter().any(|(m, _)| *m == lc.name)
+                        || out.iter().any(|(m, _, _)| *m == lc.name)
                     {
                         continue;
                     }
@@ -19382,7 +19383,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         restore_source_keywords(&mut m.params);
                     }
                     let top = lc.name.clone();
-                    out.push((top, vec![lc]));
+                    out.push((top, vec![lc], Vec::new()));
                 }
             }
         }
@@ -19408,19 +19409,154 @@ fn restore_source_keywords(params: &mut [crate::dialect::Param]) {
     }
 }
 
+/// Extract `Model.prepend(Mod)` (including `Model.prepend(Mod) unless Model.ancestors.include?(Mod)`)
+/// statements from a carried test-support module body so emitted test files apply the prepend
+/// right after defining the nested module.
+fn extract_helper_module_prepends(
+    source: &[u8],
+    file: &str,
+    classes: &[LibraryClass],
+) -> Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)> {
+    fn const_path(node: &ruby_prism::Node<'_>) -> Option<Vec<String>> {
+        if let Some(r) = node.as_constant_read_node() {
+            return Some(vec![super::util::constant_id_str(&r.name()).to_string()]);
+        }
+        if let Some(p) = node.as_constant_path_node() {
+            let mut segs = match p.parent() {
+                Some(parent) => const_path(&parent)?,
+                None => Vec::new(),
+            };
+            if let Some(name) = p.name() {
+                segs.push(super::util::constant_id_str(&name).to_string());
+                return Some(segs);
+            }
+        }
+        None
+    }
+
+    fn resolve_mod(
+        written: &[String],
+        enclosing: &[String],
+        classes: &[LibraryClass],
+    ) -> Option<crate::ident::ClassId> {
+        // Walk from innermost enclosing namespace outward, then top-level.
+        for depth in (0..=enclosing.len()).rev() {
+            let mut full: Vec<&str> = enclosing[..depth].iter().map(String::as_str).collect();
+            full.extend(written.iter().map(String::as_str));
+            let joined = full.join("::");
+            if let Some(lc) = classes.iter().find(|c| c.name.0.as_str() == joined) {
+                return Some(lc.name.clone());
+            }
+        }
+        None
+    }
+
+    fn check_stmt(
+        stmt: &ruby_prism::Node<'_>,
+        enclosing: &[String],
+        file: &str,
+        classes: &[LibraryClass],
+        out: &mut Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
+    ) {
+        if let Some(u) = stmt.as_unless_node() {
+            if let Some(stmts) = u.statements() {
+                let body: Vec<_> = stmts.body().iter().collect();
+                if body.len() == 1 {
+                    check_stmt(&body[0], enclosing, file, classes, out);
+                }
+            }
+            return;
+        }
+        let Some(call) = stmt.as_call_node() else { return };
+        if super::util::constant_id_str(&call.name()) != "prepend" || call.block().is_some() {
+            return;
+        }
+        let Some(recv) = call.receiver() else { return };
+        let Some(model_segs) = const_path(&recv) else { return };
+        let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+        let [arg] = args.as_slice() else { return };
+        let Some(mod_segs) = const_path(arg) else { return };
+        let Some(resolved) = resolve_mod(&mod_segs, enclosing, classes) else { return };
+        let model = crate::ident::ClassId(Symbol::from(model_segs.join("::")));
+        let span = super::util::node_span(stmt, file);
+        if !out.iter().any(|(m, md, _)| m == &model && md == &resolved) {
+            out.push((model, resolved, span));
+        }
+    }
+
+    fn walk_body(
+        node: Option<ruby_prism::Node<'_>>,
+        enclosing: &mut Vec<String>,
+        file: &str,
+        classes: &[LibraryClass],
+        out: &mut Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
+    ) {
+        let Some(body) = node else { return };
+        let stmts: Vec<_> = if let Some(s) = body.as_statements_node() {
+            s.body().iter().collect()
+        } else {
+            vec![body]
+        };
+        for stmt in stmts {
+            if let Some(m) = stmt.as_module_node() {
+                if let Some(segs) = const_path(&m.constant_path()) {
+                    let prev = enclosing.len();
+                    enclosing.extend(segs);
+                    walk_body(m.body(), enclosing, file, classes, out);
+                    enclosing.truncate(prev);
+                }
+            } else if let Some(c) = stmt.as_class_node() {
+                if let Some(segs) = const_path(&c.constant_path()) {
+                    let prev = enclosing.len();
+                    enclosing.extend(segs);
+                    walk_body(c.body(), enclosing, file, classes, out);
+                    enclosing.truncate(prev);
+                }
+            } else {
+                check_stmt(&stmt, enclosing, file, classes, out);
+            }
+        }
+    }
+
+    let result = super::prism::parse(source, file);
+    let mut out = Vec::new();
+    let mut enclosing = Vec::new();
+    if let Some(prog) = result.node().as_program_node() {
+        for stmt in prog.statements().body().iter() {
+            if let Some(m) = stmt.as_module_node() {
+                if let Some(segs) = const_path(&m.constant_path()) {
+                    enclosing.extend(segs);
+                    walk_body(m.body(), &mut enclosing, file, classes, &mut out);
+                    enclosing.clear();
+                }
+            } else if let Some(c) = stmt.as_class_node() {
+                if let Some(segs) = const_path(&c.constant_path()) {
+                    enclosing.extend(segs);
+                    walk_body(c.body(), &mut enclosing, file, classes, &mut out);
+                    enclosing.clear();
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Carry test-support modules that `tm` either `include`s or references by
 /// constant name (e.g. `QueryCountDiff.message(...)`, `HtmlNormalizer.call(...)`).
 /// Included modules also expose their `test_*` methods and, when they call
 /// assertion helpers, get their instance methods spliced onto `tm` so assertions
 /// lower cleanly.
-fn carry_included_test_helpers(tm: &mut TestModule, helpers: &[(crate::ident::ClassId, Vec<LibraryClass>)]) {
+fn carry_included_test_helpers(
+    tm: &mut TestModule,
+    helpers: &[(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)],
+) {
     let mut ignored = crate::det::HashSet::default();
     let mut referenced_consts = crate::det::HashSet::default();
     collect_test_module_consts(tm, &mut ignored, &mut referenced_consts);
 
     loop {
         let mut grew = false;
-        for (module, classes) in helpers {
+        for (module, classes, prepends) in helpers {
             let is_included = tm.includes.contains(module);
             let is_referenced = referenced_consts.contains(&module.0);
             if !is_included && !is_referenced {
@@ -19436,6 +19572,12 @@ fn carry_included_test_helpers(tm: &mut TestModule, helpers: &[(crate::ident::Cl
                         collect_referenced_names(v, &mut ignored, &mut referenced_consts);
                     }
                     tm.inner_classes.push(lc.clone());
+                    grew = true;
+                }
+            }
+            for (model, mod_id, span) in prepends {
+                if !tm.prepends.iter().any(|(m, md, _)| m == model && md == mod_id) {
+                    tm.prepends.push((model.clone(), mod_id.clone(), *span));
                     grew = true;
                 }
             }

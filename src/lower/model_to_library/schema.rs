@@ -1065,6 +1065,9 @@ pub(super) fn push_schema_methods(
 
     // def attributes; { col: @col, ... } excluding id; end
     methods.push(synth_attributes(owner, table, model, runtime_relation));
+    if let Some(snap) = synth_attributes_snapshot(owner, table, model, runtime_relation) {
+        methods.push(snap);
+    }
     if let Some(settle) = synth_settle_held_columns(owner, table, model) {
         methods.push(settle);
     }
@@ -4514,6 +4517,138 @@ fn synth_attributes(owner: &ClassId, table: &Table, model: &Model, runtime_relat
             mutates_self: false,
             block_param: None,
     }
+}
+
+/// On Ruby-family models with `encrypts`, override `_attributes_snapshot` so
+/// Dirty baseline capture during hydration rescues `ActiveRecord::Encryption::Errors::Base`
+/// and falls back to the stored ciphertext instead of crashing SQL loading before
+/// the caller ever reads the encrypted attribute.
+fn synth_attributes_snapshot(
+    owner: &ClassId,
+    table: &Table,
+    model: &Model,
+    runtime_relation: super::RuntimeRelation,
+) -> Option<MethodDef> {
+    if runtime_relation != super::RuntimeRelation::Present {
+        return None;
+    }
+    let encrypted = crate::lower::encrypts::encrypted_columns(model);
+    if encrypted.is_empty() {
+        return None;
+    }
+    let enc_error = Expr::new(
+        Span::synthetic(),
+        ExprNode::Const {
+            path: vec![
+                Symbol::from("ActiveRecord"),
+                Symbol::from("Encryption"),
+                Symbol::from("Errors"),
+                Symbol::from("Base"),
+            ],
+        },
+    );
+    let entries: Vec<(Expr, Expr)> = table
+        .columns
+        .iter()
+        .map(|c| {
+            let col_ty = super::ty_of_column_slot(c);
+            let raw = col_ivar(c, col_ty.clone());
+            let mut value = enum_label_read(model, c).unwrap_or_else(|| {
+                let slot = ColumnSlot::classify(c, model);
+                slot.attributes_read().unwrap_or_else(|| raw.clone())
+            });
+            if encrypted.contains(&c.name) {
+                value = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::BeginRescue {
+                        body: value,
+                        rescues: vec![crate::expr::RescueClause {
+                            classes: vec![enc_error.clone()],
+                            binding: None,
+                            body: raw,
+                        }],
+                        else_branch: None,
+                        ensure: None,
+                        implicit: false,
+                    },
+                );
+            } else if c.array {
+                // Match `ActiveRecord::Base#_attributes_snapshot`: dup Array values
+                // so in-place array mutations still register as dirty changes.
+                let v_sym = Symbol::from("__rh_snap_v");
+                let v_read = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: v_sym.clone() });
+                let is_arr = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(v_read.clone()),
+                        method: Symbol::from("is_a?"),
+                        args: vec![Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Array")] })],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let duped = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(v_read.clone()),
+                        method: Symbol::from("dup"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                value = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Let {
+                        id: crate::ident::VarId(0),
+                        name: v_sym,
+                        value,
+                        body: Expr::new(
+                            Span::synthetic(),
+                            ExprNode::If { cond: is_arr, then_branch: duped, else_branch: v_read },
+                        ),
+                    },
+                );
+            }
+            (super::lit_str(c.name.as_str().to_string()), value)
+        })
+        .chain(attribute_api_reads(model, table, runtime_relation, true))
+        .collect();
+
+    let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
+    let hash = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: false }),
+        hash_ty.clone(),
+    );
+    let body = if settled_columns(table, model).is_empty() {
+        hash
+    } else {
+        let settle = with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: None, method: Symbol::from("_settle_held_columns"), args: Vec::new(), block: None, parenthesized: false },
+            ),
+            Ty::Nil,
+        );
+        with_ty(seq(vec![settle, hash]), hash_ty.clone())
+    };
+    Some(MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("_attributes_snapshot"),
+        receiver: MethodReceiver::Instance,
+        params: Vec::new(),
+        body,
+        signature: Some(fn_sig(vec![], hash_ty)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    })
 }
 
 fn settled_columns(table: &Table, model: &Model) -> Vec<Expr> {
