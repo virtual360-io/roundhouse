@@ -70,11 +70,114 @@ fn push_schema_symbol_list(
 }
 
 /// `def self.decode_plucked(column, value)`: a plucked stored array
-/// column's JSON text, decoded as hydration decodes it; every other value
-/// as read. Only a model with a stored array column overrides `Base`'s
-/// identity, so only its tree names `ArrayColumn`.
-fn push_decode_plucked(methods: &mut Vec<MethodDef>, owner: &ClassId, table: &Table) {
-    push_array_column_switch(methods, owner, table, "decode_plucked", |col| array_load_method(col), |col| super::ty_of_column_stored(col));
+/// column's JSON text (or, when the runtime carries `RoundhouseJsonColumn`,
+/// a `t.json`/`t.jsonb` column's JSON text), decoded as hydration decodes
+/// it; every other value as read. Only a model with such a column overrides
+/// `Base`'s identity, so only its tree names `ArrayColumn` /
+/// `RoundhouseJsonColumn`.
+fn push_decode_plucked(
+    methods: &mut Vec<MethodDef>,
+    owner: &ClassId,
+    table: &Table,
+    runtime_relation: super::RuntimeRelation,
+) {
+    let array_cols: Vec<&Column> = table.columns.iter().filter(|c| c.array_stored).collect();
+    let json_cols: Vec<&Column> = if runtime_relation == super::RuntimeRelation::Present {
+        table
+            .columns
+            .iter()
+            .filter(|c| !c.array_stored && matches!(c.col_type, crate::schema::ColumnType::Json))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if array_cols.is_empty() && json_cols.is_empty() {
+        return;
+    }
+    let column = Symbol::from("column");
+    let value = Symbol::from("value");
+    let mut body = with_ty(var_ref(value.clone()), Ty::Untyped);
+    let col_eq = |col: &Column| {
+        let name = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(var_ref(column.clone())),
+                method: Symbol::from("to_s"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        with_ty(
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(with_ty(name, Ty::Str)),
+                    method: Symbol::from("=="),
+                    args: vec![lit_str(col.name.as_str().to_string())],
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+            Ty::Bool,
+        )
+    };
+    let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+    for col in json_cols.into_iter().rev() {
+        let load = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(&ClassId(Symbol::from("RoundhouseJsonColumn")))),
+                method: Symbol::from("load"),
+                args: vec![with_ty(var_ref(value.clone()), str_or_nil.clone())],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: load, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    for col in array_cols.into_iter().rev() {
+        let load = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(class_const(&ClassId(Symbol::from("ArrayColumn")))),
+                method: Symbol::from(array_load_method(col)),
+                args: vec![with_ty(var_ref(value.clone()), super::ty_of_column_stored(col))],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        body = with_ty(
+            Expr::new(Span::synthetic(), ExprNode::If { cond: col_eq(col), then_branch: load, else_branch: body }),
+            Ty::Untyped,
+        );
+    }
+    methods.push(MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: Symbol::from("decode_plucked"),
+        receiver: MethodReceiver::Class,
+        params: vec![Param::positional(column.clone()), Param::positional(value.clone())],
+        body,
+        signature: Some(fn_sig(
+            vec![
+                (column, Ty::Union { variants: vec![Ty::Str, Ty::Sym].into() }),
+                (value, Ty::Untyped),
+            ],
+            Ty::Untyped,
+        )),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    });
 }
 
 /// `def self.encode_written(column, value)`: an Array a bulk write
@@ -869,7 +972,7 @@ pub(super) fn push_schema_methods(
     if table.columns.iter().any(|c| json_coder.contains(&c.name)) {
         push_schema_symbol_list(methods, owner, "schema_json_coder_columns", table, |c| json_coder.contains(&c.name));
     }
-    push_decode_plucked(methods, owner, table);
+    push_decode_plucked(methods, owner, table, runtime_relation);
     push_encode_written(methods, owner, table);
     push_schema_symbol_list(methods, owner, "schema_time_columns", table, |c| {
         matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Time)

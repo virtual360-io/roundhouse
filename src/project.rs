@@ -6536,6 +6536,13 @@ fn ruby_family_runtime_files(
     // ship Roundhouse's pure-Ruby `runtime/gems/*` packages on Ruby/JRuby trees.
     apply_ruby_gem_package(&mut files, app, "rails_pulse")?;
     apply_ruby_gem_package(&mut files, app, "paper_trail")?;
+    // Carry raw `db/migrate/*.rb` files for the Ruby target so migration
+    // tests (`require Rails.root.join("db/migrate/...")`) can load and
+    // execute them against `ActiveRecord::Migration` at runtime.
+    let migrate_dir = fixture.join("db/migrate");
+    if migrate_dir.is_dir() {
+        walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
+    }
     // `CableSolid`: config/cable.yml's solid_cable, over the sqlite3 gem
     // the CRuby Db shim loads. JRuby has no sqlite3 gem, so its tree
     // keeps the façade and broadcasts stay in each process there.

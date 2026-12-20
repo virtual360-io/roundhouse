@@ -387,19 +387,23 @@ module RequestDispatch
     def dispatch_controller_action(controller, action)
       @html_document = nil
       @__select_root = nil
-      if ActiveSupport::Notifications.process_listening?
-        processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
-        action_exception = nil
-        begin
+      begin
+        if ActiveSupport::Notifications.process_listening?
+          processing = ActiveSupport::Notifications.start_processing(controller.class.name, action.to_s)
+          action_exception = nil
+          begin
+            super
+          rescue Exception => ex
+            action_exception = ex
+            raise
+          ensure
+            ActiveSupport::Notifications.process_action(controller.class.name, action.to_s, processing, controller, action_exception) unless processing == 0.0
+          end
+        else
           super
-        rescue Exception => ex
-          action_exception = ex
-          raise
-        ensure
-          ActiveSupport::Notifications.process_action(controller.class.name, action.to_s, processing, controller, action_exception) unless processing == 0.0
         end
-      else
-        super
+      ensure
+        ActiveSupport.reset_current_attributes!
       end
     end
   end
@@ -451,12 +455,18 @@ require_relative "../runtime/active_support_testing_time_helpers"
 # once that teardown returns or raises, so a stub cannot outlive its
 # test into the next one's fixture reset (which runs before `setup`).
 module RoundhouseAfterTeardown
+  def setup
+    ActiveSupport.reset_current_attributes!
+    super
+  end
+
   def teardown
     super
   ensure
     ActiveJob::PERFORMED_CRUBY.clear if defined?(ActiveJob::PERFORMED_CRUBY)
     @html_document = nil
     @__select_root = nil
+    ActiveSupport.reset_current_attributes!
     after_teardown
   end
 end

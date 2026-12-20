@@ -2521,6 +2521,14 @@ end
             });
         }
     }
+    if app.gem_lock.as_ref().and_then(|lock| lock.version_of("turbo-rails")).is_some_and(turbo_rails_broadcast_delta)
+        && let Ok(mut synth) = crate::runtime_src::parse_methods("def config_turbo_broadcast_delta\n  true\nend\n")
+    {
+        app.rails_application
+            .get_or_insert_with(crate::ingest::rails_application_class)
+            .methods
+            .append(&mut synth);
+    }
 
     // Top-level constants an initializer defines that are not mixins —
     // kept or dropped after every app file is read (see
@@ -18725,6 +18733,20 @@ pub(super) fn show_exceptions_method(source: &[u8], file: &str) -> Option<String
     Some(format!(
         "def config_test_show_exceptions\n__value = :all\n{program}case __value\nwhen :none, false then \"none\"\nwhen :rescuable then \"rescuable\"\nelse \"all\"\nend\nend\n"
     ))
+}
+
+/// Whether a locked `turbo-rails` version is `>= 2.0.21`, where
+/// `capture_turbo_stream_broadcasts` with a block captures only the delta
+/// emitted during the block instead of the cumulative stream log.
+fn turbo_rails_broadcast_delta(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().unwrap_or(0)
+    });
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch) >= (2, 0, 21)
 }
 
 pub(super) fn extract_config_time_zone(source: &[u8]) -> Option<String> {

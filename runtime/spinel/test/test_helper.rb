@@ -1670,10 +1670,16 @@ class TestBase
   # which turbo-rails JSON-decodes and parses, answering every
   # `<turbo-stream>` element in it.
   def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
     block.call if block
     stream = turbo_stream_name(streamables)
     elements = []
-    Broadcasts.log.each do |entry|
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
       next unless entry[:stream] == stream
       if entry[:action] == :message
         payload = entry[:payload].to_s

@@ -77,6 +77,7 @@ fn ingest_test_classes(
     super::sources::register(file, &String::from_utf8_lossy(source));
     let result = super::prism::parse(source, file);
     let root = result.node();
+    let file_requires = collect_migration_requires(&root, file);
     let mut top_classes: Vec<ScopedClass<'_>> = Vec::new();
     collect_top_level_classes(&root, &[], &mut top_classes);
     if top_classes.is_empty() {
@@ -97,7 +98,7 @@ fn ingest_test_classes(
             return Ok(Vec::new());
         };
         test_nodes.push(helper_nodes.remove(first));
-        return ingest_test_class(&test_nodes[0], &helper_nodes, file).map(|tm| vec![tm]);
+        return ingest_test_class(&test_nodes[0], &helper_nodes, &file_requires, file).map(|tm| vec![tm]);
     }
     // A later class in this file on one of these (or reopening it) sees
     // it left out or kept. Only for this file: the caller's lists are
@@ -106,7 +107,7 @@ fn ingest_test_classes(
     let modules: IngestResult<Vec<TestModule>> = test_nodes
         .iter()
         .map(|class| {
-            let tm = ingest_test_class(class, &helper_nodes, file)?;
+            let tm = ingest_test_class(class, &helper_nodes, &file_requires, file)?;
             let name = tm.name.0.as_str().to_string();
             TEST_CONCERNS.with(|c| {
                 let mut c = c.borrow_mut();
@@ -123,9 +124,97 @@ fn ingest_test_classes(
     modules
 }
 
+fn collect_migration_requires(root: &Node<'_>, file: &str) -> Vec<String> {
+    let Some(program) = root.as_program_node() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for stmt in program.statements().body().iter() {
+        let Some(call) = stmt.as_call_node() else { continue };
+        if call.receiver().is_some() {
+            continue;
+        }
+        let Some(args) = call.arguments() else { continue };
+        let arg_list: Vec<_> = args.arguments().iter().collect();
+        if arg_list.len() != 1 {
+            continue;
+        }
+        let candidate = match call.name().as_slice() {
+            b"require" => rails_root_join_path(&arg_list[0]),
+            b"require_relative" => arg_list[0]
+                .as_string_node()
+                .and_then(|s| {
+                    std::str::from_utf8(s.unescaped())
+                        .ok()
+                        .and_then(|rel| resolve_relative_migration_path(file, rel))
+                }),
+            _ => None,
+        };
+        if let Some(path) = candidate.and_then(normalize_migration_path)
+            && !out.contains(&path)
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn rails_root_join_path(node: &Node<'_>) -> Option<String> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"join" {
+        return None;
+    }
+    let recv = call.receiver()?.as_call_node()?;
+    if recv.name().as_slice() != b"root" {
+        return None;
+    }
+    let rails = recv.receiver()?;
+    let path = constant_path_of(&rails)?;
+    if path.as_slice() != ["Rails"] {
+        return None;
+    }
+    let args = call.arguments()?;
+    let mut parts = Vec::new();
+    for arg in args.arguments().iter() {
+        let s = arg.as_string_node()?;
+        parts.push(std::str::from_utf8(s.unescaped()).ok()?.to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn resolve_relative_migration_path(file: &str, rel: &str) -> Option<String> {
+    let base = std::path::Path::new(file).parent().unwrap_or_else(|| std::path::Path::new(""));
+    let joined = base.join(rel);
+    Some(joined.to_string_lossy().replace('\\', "/"))
+}
+
+fn normalize_migration_path(raw: String) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    let trimmed = joined.strip_suffix(".rb").unwrap_or(&joined);
+    if trimmed.starts_with("db/migrate/") && trimmed.len() > "db/migrate/".len() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 fn ingest_test_class(
     (scope, class): &ScopedClass<'_>,
     top_level_helper_nodes: &[ScopedClass<'_>],
+    file_requires: &[String],
     file: &str,
 ) -> IngestResult<TestModule> {
     let mut name_path = scope.clone();
@@ -338,6 +427,7 @@ fn ingest_test_class(
         includes,
         prepends,
         unharnessed: unharnessed_base.map(|b| ClassId(Symbol::from(b.as_str()))),
+        file_requires: file_requires.to_vec(),
     })
 }
 

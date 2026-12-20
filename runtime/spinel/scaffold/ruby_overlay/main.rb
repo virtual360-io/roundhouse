@@ -503,6 +503,8 @@ module Main
       content_type: content_type, location: location, set_cookies: set_cookies,
       extra_headers: extra_headers)
     nil
+  ensure
+    ActiveSupport.reset_current_attributes!
   end
 
   # Rack entry point — the Puma serving path (config.ru). Returns a
@@ -532,6 +534,8 @@ module Main
     headers["x-request-id"] = env["action_dispatch.request_id"].to_s
     headers["x-runtime"] = ActionDispatch::Runtime.header_value(started) unless headers.key?("x-runtime")
     [status, headers, body]
+  ensure
+    ActiveSupport.reset_current_attributes!
   end
 
   # SIGNED — see the spinel main.rb twin: `roundhouse.session.in` is the

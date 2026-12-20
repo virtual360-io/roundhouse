@@ -12800,6 +12800,113 @@ fn emit_library_class_decl_inner(
         writeln!(s).unwrap();
     }
 
+    // On CRuby, a model's included concern may override a column/enum/association
+    // accessor and call `super` (e.g. `def wait_for_merge=(v); @flag = true; super; end`).
+    // In Rails, generated attribute/association accessors live in an anonymous module
+    // included *before* concerns, so the concern sits ahead of them in the ancestor
+    // chain. Synthesized accessors emitted directly on the model class would sit ahead
+    // of every `include` and shadow the concern completely. Move any colliding synthetic
+    // instance accessor into `GeneratedAttributeMethods` included before the class's
+    // `include`s so the MRO matches Rails.
+    let mut generated_for_super: Vec<usize> = Vec::new();
+    if app.native_library_keywords
+        && !lc.is_module
+        && !lc.includes.is_empty()
+        && app.models.iter().any(|m| m.name == lc.name)
+    {
+        let mut concern_methods: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        let mut seen_mods: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+        let mut queue: Vec<ClassId> = lc.includes.clone();
+        while let Some(inc_id) = queue.pop() {
+            if !seen_mods.insert(inc_id.clone()) {
+                continue;
+            }
+            let found = classes
+                .iter()
+                .chain(app.library_classes.iter())
+                .find(|c| c.name == inc_id);
+            if let Some(mod_lc) = found {
+                for m in &mod_lc.methods {
+                    if m.receiver == MethodReceiver::Instance {
+                        concern_methods.insert(m.name.clone());
+                    }
+                }
+                for next_inc in &mod_lc.includes {
+                    queue.push(next_inc.clone());
+                }
+            }
+        }
+        if !concern_methods.is_empty() {
+            for (index, m) in lc.methods.iter().enumerate() {
+                if m.receiver != MethodReceiver::Instance || !m.name_span.is_synthetic() {
+                    continue;
+                }
+                let mname = m.name.as_str();
+                if mname.starts_with('_')
+                    || matches!(
+                        mname,
+                        "initialize"
+                            | "validate"
+                            | "valid?"
+                            | "before_validation"
+                            | "after_validation"
+                            | "before_save"
+                            | "after_save"
+                            | "before_create"
+                            | "after_create"
+                            | "before_update"
+                            | "after_update"
+                            | "before_destroy"
+                            | "after_destroy"
+                            | "after_commit"
+                            | "after_create_commit"
+                            | "after_update_commit"
+                            | "after_destroy_commit"
+                            | "after_initialize"
+                            | "after_touch"
+                            | "reload"
+                    )
+                {
+                    continue;
+                }
+                if !concern_methods.contains(&m.name) {
+                    continue;
+                }
+                if lc.conditional_definitions.iter().any(|c| c.contains(m)) {
+                    continue;
+                }
+                if lc.methods.iter().any(|other| {
+                    other.receiver == MethodReceiver::Instance
+                        && other.name == m.name
+                        && !other.name_span.is_synthetic()
+                }) {
+                    continue;
+                }
+                generated_for_super.push(index);
+            }
+        }
+    }
+    if !generated_for_super.is_empty() {
+        let mod_name = if lc.constants.iter().any(|(c, _)| c.as_str() == "GeneratedAttributeMethods")
+            || nested.borrow().names.iter().any(|n| n.as_str() == "GeneratedAttributeMethods")
+        {
+            "RoundhouseGeneratedAttributeMethods"
+        } else {
+            "GeneratedAttributeMethods"
+        };
+        let inner_pad = format!("{body_pad}  ");
+        writeln!(s, "{body_pad}module {mod_name}").unwrap();
+        for (slot, &index) in generated_for_super.iter().enumerate() {
+            if slot > 0 {
+                writeln!(s).unwrap();
+            }
+            render_library_method(&mut s, &lc.methods[index], &inner_pad);
+        }
+        writeln!(s, "{body_pad}end").unwrap();
+        writeln!(s, "{body_pad}include {mod_name}").unwrap();
+        writeln!(s).unwrap();
+    }
+
     // An include whose `self.included(base)` hook calls class methods of
     // this class, or names its methods by symbol, runs after them, as in
     // the source (see `hooked_include_position`); the rest open the body.
@@ -13107,14 +13214,17 @@ fn emit_library_class_decl_inner(
     // source `@ivar` writes; emit them before the interleaved body.
     if ordered_body {
         let mut first = true;
-        for m in lc.methods.iter().filter(|m| !method_in_ordered_body(m)) {
+        for (index, m) in lc.methods.iter().enumerate().filter(|(_, m)| !method_in_ordered_body(m)) {
+            if generated_for_super.binary_search(&index).is_ok() {
+                continue;
+            }
             if !first {
                 writeln!(s).unwrap();
             }
             first = false;
             render_method(&mut s, m);
         }
-        if lc.methods.iter().any(|m| !method_in_ordered_body(m)) && !body.is_empty() {
+        if lc.methods.iter().enumerate().any(|(index, m)| !method_in_ordered_body(m) && generated_for_super.binary_search(&index).is_err()) && !body.is_empty() {
             writeln!(s).unwrap();
         }
     }
@@ -13200,7 +13310,7 @@ fn emit_library_class_decl_inner(
                 writeln!(s, "{body_pad}{}", include_line(inc)).unwrap();
                 writeln!(s).unwrap();
             }
-            if moved_methods.binary_search(&index).is_ok() {
+            if moved_methods.binary_search(&index).is_ok() || generated_for_super.binary_search(&index).is_ok() {
                 continue;
             }
             render_method(&mut s, m);

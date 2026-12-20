@@ -15,6 +15,35 @@ const REQUIRE_METHOD: &str = r#"
   end
 "#;
 
+/// `ActionController::Parameters#merge`: a String-keyed Hash combining
+/// the permitted values with `other`, which may be a Hash or another
+/// Params object.
+const MERGE_METHOD: &str = r#"
+  def merge(other)
+    values = {}
+    self.to_h.each do |key, value|
+      values[key.to_s] = value
+    end
+    other.to_h.each do |key, value|
+      values[key.to_s] = value
+    end
+    values
+  end
+"#;
+
+/// [`MERGE_METHOD`] for the record form of the params class.
+pub(super) fn merge_method(spec: &ParamsSpec) -> MethodDef {
+    let owner = spec.class_id.0.as_str();
+    let source = format!("class {owner}{MERGE_METHOD}end\n");
+    let signatures = format!("class {owner}\n  def merge: (untyped) -> Hash[String, untyped]\nend\n");
+    let mut method = crate::runtime_src::parse_library_with_rbs(source.as_bytes(), &signatures, "<params_merge>")
+        .expect("params merge template")
+        .into_iter().flat_map(|class| class.methods)
+        .next().expect("params merge method");
+    method.enclosing_class = Some(spec.class_id.0.clone());
+    method
+}
+
 /// [`REQUIRE_METHOD`] for the record form of the params class, whose
 /// `[]` reads the fields.
 pub(super) fn require_method(spec: &ParamsSpec) -> MethodDef {
@@ -144,6 +173,10 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   end
 "#);
         signatures.push_str("  def as_json: () -> Hash[String, Roundhouse::ParamValue]\n");
+    }
+    if spec.wants_merge && !spec.fields.iter().any(|f| f.as_str() == "merge") {
+        source.push_str(MERGE_METHOD);
+        signatures.push_str("  def merge: (untyped) -> Hash[String, untyped]\n");
     }
     // The receiver of a String inflection grounded on a `[]` read: the
     // String itself, or the NoMethodError the inflection raises in Rails

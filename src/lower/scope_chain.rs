@@ -2095,6 +2095,32 @@ pub fn automatic_inverse(models: &[Model], owner: &Model, assoc: &Association) -
     }
 }
 
+/// Explicit `inverse_of: :name` on a `has_many` or `has_one` (including
+/// scoped associations and ones with an explicit `foreign_key:`): Rails
+/// seats the named `belongs_to` on `target` directly instead of running
+/// automatic-inverse inference.
+pub fn explicit_inverse(models: &[Model], owner: &Model, assoc: &Association) -> Option<Symbol> {
+    let (Association::HasMany { target, through: None, inverse_of: Some(inverse), .. }
+    | Association::HasOne { target, through: None, inverse_of: Some(inverse), .. }) = assoc
+    else {
+        return None;
+    };
+    let declared = models
+        .iter()
+        .find(|tm| &tm.name == target)?
+        .associations()
+        .filter(|ta| ta.name() == inverse)
+        .last()?;
+    match declared {
+        Association::BelongsTo { name: bt, target: bt_target, polymorphic: false, .. }
+            if bt_target == &owner.name =>
+        {
+            Some(bt.clone())
+        }
+        _ => None,
+    }
+}
+
 /// The `has_one` on the target that Rails finds as `owner`'s `belongs_to`
 /// automatic inverse: named after the declaring model (`Captain
 /// belongs_to :fleet` -> `Fleet has_one :captain`), on the same foreign

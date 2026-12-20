@@ -511,9 +511,10 @@ pub(crate) fn expand(app: &mut App) {
     }
 }
 
-/// `has_many :x, autosave: true` without `accepts_nested_attributes_for`
-/// (which already generates it): the same validation and save of the
-/// loaded children the app changed, after the declaration.
+/// `has_many :x, autosave: true` (without `accepts_nested_attributes_for`,
+/// which already generates it) and `belongs_to :x, autosave: true`: the
+/// same validation and save of the loaded target the app changed, after
+/// the declaration.
 pub(crate) fn expand_autosave(app: &mut App) {
     let sources = app.sources.clone();
     for model in &mut app.models {
@@ -538,6 +539,25 @@ pub(crate) fn expand_autosave(app: &mut App) {
                     );
                     ingest_source(&src, &model.name)
                 }
+                ModelBodyItem::Association {
+                    assoc: crate::dialect::Association::BelongsTo { name, foreign_key, polymorphic: false, .. },
+                    ..
+                } if !defined.iter().any(|d| *d == format!("__autosave_{}_save", name.as_str()))
+                    && declares_autosave(&sources, item.span()) =>
+                {
+                    let skip_validate = declared_option(&sources, item.span(), "validate") == Some(false);
+                    let src = format!(
+                        "class {}\n{}end\n",
+                        model.name.0.as_str().replace("::", "__"),
+                        belongs_to_autosave_source(
+                            name.as_str(),
+                            foreign_key.as_str(),
+                            &humanize(name.as_str()),
+                            skip_validate,
+                        )
+                    );
+                    ingest_source(&src, &model.name)
+                }
                 _ => None,
             };
             model.body.push(item);
@@ -546,6 +566,25 @@ pub(crate) fn expand_autosave(app: &mut App) {
             }
         }
     }
+}
+
+/// The autosave half of a `belongs_to ..., autosave: true`: a loaded
+/// parent that is new or changed is validated with the owner (unless
+/// `validate: false`) and saved before the owner so the owner carries
+/// its id.
+fn belongs_to_autosave_source(name: &str, foreign_key: &str, human: &str, skip_validate: bool) -> String {
+    let valid_block = if skip_validate {
+        String::new()
+    } else {
+        let copied = copied_errors(name, human, "");
+        format!(
+            "  def __autosave_{name}_valid\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    return if child.valid?\n    added = []\n{copied}  end\n\n  validate :__autosave_{name}_valid\n\n"
+        )
+    };
+    let save_call = if skip_validate { "save!(validate: false)" } else { "save!" };
+    format!(
+        "{valid_block}  def __autosave_{name}_save\n    return unless {name}_loaded?\n    child = {name}\n    return if child.nil?\n    return unless child.new_record? || child.changed?\n    child.{save_call}\n    self.{foreign_key} = child.id if self.{foreign_key} != child.id\n  end\n\n  before_save :__autosave_{name}_save\n\n"
+    )
 }
 
 /// Does the declaration at `span` pass `autosave: true`?

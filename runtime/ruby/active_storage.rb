@@ -893,8 +893,14 @@ module ActiveStorage
       # The poster goes with its video — Rails' `has_one_attached
       # :preview_image` cascades the same way.
       preview_image.purge
-      Blob.service.delete(@key)
+      # Delete the DB row before the service bytes, matching Rails'
+      # `ActiveStorage::Blob#purge` (`destroy` then `delete`): a blob
+      # still referenced by another attachment raises InvalidForeignKey
+      # and is left intact.
       ActiveRecord.adapter.delete("active_storage_blobs", @id)
+      Blob.service.delete(@key)
+      nil
+    rescue ActiveRecord::InvalidForeignKey
       nil
     end
 

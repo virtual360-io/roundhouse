@@ -2688,6 +2688,12 @@ pub struct TestModule {
     /// the app ingest leaves it out with a warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unharnessed: Option<ClassId>,
+    /// Top-level `require Rails.root.join("db/migrate/...")` /
+    /// `require_relative ".../db/migrate/..."` targets (root-relative
+    /// paths without `.rb`) loaded by this test file. Emitted on CRuby
+    /// where raw `db/migrate/*.rb` files are carried beside the tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_requires: Vec<String>,
 }
 
 impl TestModule {

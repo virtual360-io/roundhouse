@@ -3003,7 +3003,9 @@ pub(super) fn rewrite_redirect_to(
                     )
                 }
                 ExprNode::Send { recv: None, method: m, args: m_args, block: m_block, parenthesized }
-                    if m.as_str().ends_with("_path") && !shadowed.contains(m) =>
+                    if m.as_str().ends_with("_path")
+                        && !shadowed.contains(m)
+                        && route_helper_query_splat_index(m.as_str(), m_args, route_helpers).is_none() =>
                 {
                     Expr::new(
                         first.span,

@@ -839,6 +839,15 @@ module Rails
       "all"
     end
 
+    # Whether `capture_turbo_stream_broadcasts` with a block returns only
+    # the broadcasts emitted during the block (`turbo-rails >= 2.0.21`)
+    # instead of the cumulative stream log (`turbo-rails <= 2.0.20`).
+    # Ingest overrides this to `true` when `Gemfile.lock` pins
+    # `turbo-rails >= 2.0.21`.
+    def config_turbo_broadcast_delta
+      false
+    end
+
     # `config.filter_parameters`: the keys `request.filtered_parameters`
     # masks (Rails' `rails new` initializer lists `:passw`, `:token`,
     # ...). Same framework-default shape as `config_time_zone` above:
