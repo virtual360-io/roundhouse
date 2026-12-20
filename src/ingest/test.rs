@@ -1359,9 +1359,11 @@ fn class_body_statement(
             ingest_test_helper_method(&def, name, file)?
         };
         // `helper_kwargs` cannot flatten call sites of methods with `*rest` or
-        // `**kwrest` (e.g. `def inbox_params(card = @card, **extra)` called as
-        // `inbox_params(to: @done.id)`), so keep their source Ruby keyword params.
-        if m.params.iter().any(|p| p.from_kwrest || p.rest) {
+        // `**kwrest` alongside other parameters (e.g. `def inbox_params(card = @card, **extra)`
+        // called as `inbox_params(to: @done.id)`), so keep their source Ruby keyword params.
+        // A bare consuming `def foo(**details)` with no other parameters still flattens as
+        // `kwsplat_lowering` expects.
+        if m.params.len() > 1 && m.params.iter().any(|p| p.from_kwrest || p.rest) {
             for p in &mut m.params {
                 if p.from_keyword {
                     p.from_keyword = false;

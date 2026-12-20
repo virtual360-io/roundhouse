@@ -3456,7 +3456,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
             if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
             }
-            memoize_reader(lc, &name);
+            memoize_reader(lc, &name, true);
             invalidate_on_fk_write(lc, &name, &fk);
             if let Some(type_col) = &type_col {
                 invalidate_on_fk_write(lc, &name, type_col);
@@ -3480,7 +3480,7 @@ pub(crate) fn apply_belongs_to_memoization(lcs: &mut [LibraryClass], app: &App) 
         for name in has_one_names {
             if !model.methods().any(|m| m.name == name && m.receiver == MethodReceiver::Instance) {
                 ensure_cache_guard(lc, &name);
-                memoize_reader(lc, &name);
+                memoize_reader(lc, &name, false);
             }
         }
     }
@@ -3539,7 +3539,7 @@ fn ensure_cache_guard(lc: &mut LibraryClass, name: &Symbol) {
 /// keeps this robust: the reader's second half differs per association
 /// (a `Db.prepare` for most, a preloaded read for others) and this pass
 /// does not need to know which.
-fn memoize_reader(lc: &mut LibraryClass, name: &Symbol) {
+fn memoize_reader(lc: &mut LibraryClass, name: &Symbol, cache_nil: bool) {
     let cache = Symbol::from(format!("{}_cache", name.as_str()));
     let loaded = Symbol::from(format!("{}_loaded", name.as_str()));
     let Some(m) = lc
@@ -3591,10 +3591,25 @@ fn memoize_reader(lc: &mut LibraryClass, name: &Symbol) {
     let span = query.span;
     let syn = |n| Expr::new(span, n);
     exprs.push(syn(ExprNode::Assign { target: LValue::Ivar { name: cache.clone() }, value: query }));
-    exprs.push(syn(ExprNode::Assign {
+    let mark_loaded = syn(ExprNode::Assign {
         target: LValue::Ivar { name: loaded },
         value: syn(ExprNode::Lit { value: Literal::Bool { value: true } }),
-    }));
+    });
+    if cache_nil {
+        exprs.push(mark_loaded);
+    } else {
+        exprs.push(syn(ExprNode::If {
+            cond: syn(ExprNode::Send {
+                recv: Some(syn(ExprNode::Ivar { name: cache.clone() })),
+                method: Symbol::from("nil?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            }),
+            then_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            else_branch: mark_loaded,
+        }));
+    }
     exprs.push(syn(ExprNode::Ivar { name: cache }));
 }
 
