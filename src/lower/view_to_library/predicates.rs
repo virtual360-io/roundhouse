@@ -145,7 +145,7 @@ pub(super) fn rewrite_predicates(
                             rewritten_recv,
                             crate::ty::Ty::Str,
                         );
-                        let mut stripped = send(Some(guarded), "strip", Vec::new(), None, false);
+                        let mut stripped = send(Some(guarded), "strip", Vec::new(), None, true);
                         stripped.ty = Some(crate::ty::Ty::Str);
                         let mut empty_call = send(Some(stripped), "empty?", Vec::new(), None, false);
                         empty_call.ty = Some(crate::ty::Ty::Bool);

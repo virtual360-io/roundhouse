@@ -1622,6 +1622,9 @@ fn map_builtin_method(recv: &str, method: &str, ty: Option<&Ty>, args_s: &[Strin
         "push" if one_arg && is_array => format!("{recv}.append({})", args_s[0]),
         "upcase" if no_args && is_str => format!("{recv}.upper()"),
         "downcase" if no_args && is_str => format!("{recv}.lower()"),
+        "strip" if no_args && is_str => format!("{recv}.strip()"),
+        "lstrip" if no_args && is_str => format!("{recv}.lstrip()"),
+        "rstrip" if no_args && is_str => format!("{recv}.rstrip()"),
         "start_with?" if one_arg && is_str => format!("{recv}.startswith({})", args_s[0]),
         "end_with?" if one_arg && is_str => format!("{recv}.endswith({})", args_s[0]),
         // Ruby `String#tr(from, to)` — pad a shorter `to` with its last
@@ -1725,6 +1728,7 @@ fn emit_recv(r: &Expr) -> String {
         ExprNode::Send { recv: Some(_), method, args, .. } => {
             args.len() == 1 && is_py_binop(method.as_str())
         }
+        ExprNode::BoolOp { .. } | ExprNode::If { .. } => true,
         _ => false,
     };
     if wrap { format!("({s})") } else { s }
