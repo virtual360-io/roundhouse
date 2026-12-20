@@ -2502,6 +2502,7 @@ pub(super) fn emit_form_builder_block_inline(
                             &ctx.nullable_locals,
                             &ctx.reference_reads,
                             &ctx.nilable_scalar_reads,
+                            ctx.app_has_custom_any,
                         )
                     };
                     let opts_expr = Expr::new(
@@ -4529,8 +4530,7 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
         | FormBuilderMethod::Button
         | FormBuilderMethod::FieldsFor
         | FormBuilderMethod::CollectionSelect
-        | FormBuilderMethod::CollectionCheckBoxes
-        | FormBuilderMethod::TimeSelect => None,
+        | FormBuilderMethod::CollectionCheckBoxes => None,
     }
 }
 
@@ -4547,6 +4547,7 @@ fn emit_dynamic_form_field(
             &ctx.nullable_locals,
             &ctx.reference_reads,
             &ctx.nilable_scalar_reads,
+            ctx.app_has_custom_any,
         )
     };
     let record_expr = if binding.model_name.is_empty() || binding.recordless {
