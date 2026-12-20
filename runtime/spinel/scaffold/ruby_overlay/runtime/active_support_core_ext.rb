@@ -663,11 +663,7 @@ class Hash
     def deep_transform_keys(&block)
       result = {}
       each do |k, v|
-        result[yield(k)] = case v
-        when Hash then v.deep_transform_keys(&block)
-        when Array then v.map { |e| e.is_a?(Hash) ? e.deep_transform_keys(&block) : e }
-        else v
-        end
+        result[yield(k)] = _rh_deep_transform_value(v, &block)
       end
       result
     end
@@ -675,14 +671,28 @@ class Hash
     def deep_transform_keys!(&block)
       keys.each do |k|
         v = delete(k)
-        self[yield(k)] = case v
-        when Hash then v.deep_transform_keys!(&block)
-        when Array then v.map! { |e| e.is_a?(Hash) ? e.deep_transform_keys!(&block) : e }
-        else v
-        end
+        self[yield(k)] = _rh_deep_transform_value!(v, &block)
       end
       self
     end
+
+    def _rh_deep_transform_value(value, &block)
+      case value
+      when Hash then value.deep_transform_keys(&block)
+      when Array then value.map { |e| _rh_deep_transform_value(e, &block) }
+      else value
+      end
+    end
+    private :_rh_deep_transform_value
+
+    def _rh_deep_transform_value!(value, &block)
+      case value
+      when Hash then value.deep_transform_keys!(&block)
+      when Array then value.map! { |e| _rh_deep_transform_value!(e, &block) }
+      else value
+      end
+    end
+    private :_rh_deep_transform_value!
 
     def deep_stringify_keys
       deep_transform_keys(&:to_s)

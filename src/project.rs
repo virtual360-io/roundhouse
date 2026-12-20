@@ -17259,7 +17259,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
             || rel.starts_with("images/"))
             && !name.ends_with(".rb")
     }
-    fn secret(rel: &str, name: &str) -> bool {
+    fn secret(rel: &str, name: &str, is_dir: bool) -> bool {
         let lower = name.to_ascii_lowercase();
         if ["secret", "password", "master.key"].iter().any(|word| lower.contains(word))
             || [".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".ejson", ".enc", ".der"]
@@ -17270,7 +17270,7 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         }
         if lower.contains("credential") {
             let is_helper_script =
-                (rel.starts_with("images/") || rel.starts_with("script/")) && !lower.contains('.');
+                !is_dir && (rel.starts_with("images/") || rel.starts_with("script/")) && !lower.contains('.');
             return !is_helper_script;
         }
         false
@@ -17284,10 +17284,11 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = format!("{prefix}{name}");
-            if name.starts_with('.') || secret(&rel, &name) {
+            let Ok(ty) = entry.file_type() else { continue };
+            let entry_is_dir = ty.is_dir() || (ty.is_symlink() && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            if name.starts_with('.') || secret(&rel, &name, entry_is_dir) {
                 continue;
             }
-            let Ok(ty) = entry.file_type() else { continue };
             // A symlinked data file is carried by its contents when it
             // resolves to a regular file inside the app; a link that leaves
             // the app (or a symlinked directory) is not followed.
@@ -17303,9 +17304,10 @@ fn walk_data_files_into(root: &Path, out: &mut Vec<(String, String)>) -> Result<
                     let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
                     let inside_rel = parts.join("/");
                     let excluded = parts.iter().enumerate().any(|(i, part)| {
+                        let part_is_dir = i + 1 < parts.len();
                         part.starts_with('.')
-                            || secret(&inside_rel, part)
-                            || (i + 1 < parts.len() && SKIP_DIRS.contains(&part.as_str()))
+                            || secret(&inside_rel, part, part_is_dir)
+                            || (part_is_dir && SKIP_DIRS.contains(&part.as_str()))
                             || (i == 0 && parts.len() > 1 && (part == "sorbet" || part == "out"))
                     });
                     !excluded

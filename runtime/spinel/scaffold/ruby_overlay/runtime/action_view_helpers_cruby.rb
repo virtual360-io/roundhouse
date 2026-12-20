@@ -161,6 +161,7 @@ module ActionView
       object_val = nil
       as_name = nil
       spacer_template = nil
+      partial_layout = nil
       if options.is_a?(String) || options.is_a?(Symbol)
         path = options.to_s
         locals.merge!(locals_arg) if locals_arg.is_a?(Hash)
@@ -181,6 +182,7 @@ module ActionView
         end
         as_name = opts[:as].to_s if opts.key?(:as) && !opts[:as].nil?
         spacer_template = opts[:spacer_template].to_s if opts.key?(:spacer_template) && !opts[:spacer_template].nil?
+        partial_layout = opts[:layout].to_s if opts.key?(:layout) && opts[:layout] && !opts[:layout].to_s.empty?
         opts.each { |k, v| locals[k] = v unless %i[partial locals formats variants object collection as spacer_template layout].include?(k) }
       elsif opts.key?(:layout)
         path = opts[:layout].to_s
@@ -200,6 +202,11 @@ module ActionView
       path = "#{caller_dir}/#{path}" if caller_dir && !caller_dir.empty? && !path.include?("/")
       mod, meth = resolve_view_method(path)
       local_name = (as_name && !as_name.empty?) ? as_name : path.to_s.split("/").last.to_s.sub(/\A_/, "")
+      wrap_layout = if partial_layout
+        layout_path = (caller_dir && !caller_dir.empty? && !partial_layout.include?("/")) ? "#{caller_dir}/#{partial_layout}" : partial_layout
+        l_mod, l_meth = resolve_view_method(layout_path)
+        lambda { |rendered, item_locals| invoke_view_method(l_mod, l_meth, item_locals, ctrl) { SafeString.new(rendered.to_s) } }
+      end
       if has_collection
         return SafeString.new("") if collection.nil?
         items = collection.respond_to?(:to_a) ? collection.to_a : Array(collection)
@@ -212,14 +219,17 @@ module ActionView
         parts = []
         items.each_with_index do |item, idx|
           item_locals = locals.merge(local_name.to_sym => item, :"#{local_name}_counter" => idx)
-          parts << invoke_view_method(mod, meth, item_locals, ctrl, &block).to_s
+          rendered = invoke_view_method(mod, meth, item_locals, ctrl, &block)
+          rendered = wrap_layout.call(rendered, item_locals) if wrap_layout
+          parts << rendered.to_s
         end
         return SafeString.new(spacer_html ? parts.join(spacer_html) : parts.join)
       end
       if has_object
         locals = locals.merge(local_name.to_sym => object_val)
       end
-      invoke_view_method(mod, meth, locals, ctrl, &block)
+      rendered = invoke_view_method(mod, meth, locals, ctrl, &block)
+      wrap_layout ? wrap_layout.call(rendered, locals) : rendered
     end
 
     def self.resolve_view_method(path)
@@ -256,7 +266,7 @@ module ActionView
         if str_locals.key?(key)
           [true, str_locals[key]]
         elsif key == "yield_body" && block
-          safe_yield = (yielded.is_a?(SafeString) || (yielded.respond_to?(:html_safe?) && yielded.html_safe?)) ?
+          safe_yield = html_safe_value?(yielded) ?
             SafeString.new(yielded.to_s) :
             SafeString.new(html_escape(yielded))
           [true, safe_yield]
@@ -311,9 +321,13 @@ module ActionView
       result.is_a?(SafeString) ? result : SafeString.new(result.to_s)
     end
 
+    def self.html_safe_value?(value)
+      value.respond_to?(:html_safe?) && !!value.html_safe?
+    end
+
     def self.erb_escape(value)
       return "" if value.nil?
-      return value.to_s if value.is_a?(SafeString) || (value.respond_to?(:html_safe?) && value.html_safe?)
+      return value.to_s if html_safe_value?(value)
       html_escape(value)
     end
 
@@ -344,14 +358,14 @@ module ActionView
         if block
           body = block.call
           opts = content_or_options.is_a?(Hash) ? content_or_options : {}
-          if !escape || body.is_a?(SafeString) || (body.respond_to?(:html_safe?) && body.html_safe?)
+          if !escape || ActionView::ViewHelpers.html_safe_value?(body)
             SafeString.new(ActionView::ViewHelpers.content_tag_html(name, body.to_s, opts))
           else
             SafeString.new(ActionView::ViewHelpers.content_tag(name, body, opts))
           end
         else
           opts = options.is_a?(Hash) ? options : {}
-          if !escape || content_or_options.is_a?(SafeString) || (content_or_options.respond_to?(:html_safe?) && content_or_options.html_safe?)
+          if !escape || ActionView::ViewHelpers.html_safe_value?(content_or_options)
             SafeString.new(ActionView::ViewHelpers.content_tag_html(name, content_or_options.to_s, opts))
           else
             SafeString.new(ActionView::ViewHelpers.content_tag(name, content_or_options, opts))
@@ -395,12 +409,19 @@ module ActionView
       end
     end
 
+    # Build the ERB binding in a helper whose only local is `target` so
+    # caller-provided `locals:` cannot shadow `compiled` or `target` inside
+    # `render_erb_inline`.
+    def self.erb_binding_for(target)
+      target.instance_eval { binding }
+    end
+
     def self.render_erb_inline(template, locals: {}, context: nil, controller: nil)
       require "erb"
       rewritten = rewrite_erb_capture_blocks(template)
       compiled = ERB.new(rewritten, trim_mode: "-", eoutvar: "@_rh_erbout").src
       target = context || InlineErbContext.new(controller)
-      b = target.instance_eval { binding }
+      b = erb_binding_for(target)
       locals.each { |k, v| b.local_variable_set(k.to_sym, v) }
       b.local_variable_set(:_rh_erb_stack, [])
       had_prev = target.instance_variable_defined?(:@_rh_erbout)
@@ -450,8 +471,14 @@ module ActionView
               out << tok
             end
           else
-            if inner.match?(/\bdo(?:\s*\|[^|]*\|)?\z|\A(?:if|unless|case|while|until|for|begin)\b/)
-              stack << :plain
+            # Strip quoted literals before counting openers/closers so a
+            # self-contained statement (`<% if true; n = 1; end %>`) is not
+            # miscounted as an unclosed block scope.
+            cleaned = inner.gsub(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/, "")
+            opens = cleaned.scan(/\b(?:do|if|unless|case|while|until|for|begin)\b/).length
+            closes = cleaned.scan(/\bend\b/).length
+            if opens > closes && inner.match?(/\bdo(?:\s*\|[^|]*\|)?\z|\A(?:if|unless|case|while|until|for|begin)\b/)
+              (opens - closes).times { stack << :plain }
             end
             out << tok
           end
@@ -496,12 +523,12 @@ module ActionView
       attr_html = attrs.empty? ? "" : ActionView::ViewHelpers.render_attrs(attrs)
       if block
         inner = block.call
-        body = inner.is_a?(SafeString) ? inner.to_s : ActionView::ViewHelpers.html_escape(inner.to_s)
+        body = ActionView::ViewHelpers.html_safe_value?(inner) ? inner.to_s : ActionView::ViewHelpers.html_escape(inner.to_s)
         SafeString.new("<#{tag_name}#{attr_html}>#{body}</#{tag_name}>")
       elsif content.nil? && VOID_ELEMENTS.include?(tag_name)
         SafeString.new("<#{tag_name}#{attr_html}>")
       else
-        body = content.nil? ? "" : (content.is_a?(SafeString) ? content.to_s : ActionView::ViewHelpers.html_escape(content.to_s))
+        body = content.nil? ? "" : (ActionView::ViewHelpers.html_safe_value?(content) ? content.to_s : ActionView::ViewHelpers.html_escape(content.to_s))
         SafeString.new("<#{tag_name}#{attr_html}>#{body}</#{tag_name}>")
       end
     end

@@ -41,6 +41,10 @@ pub(super) enum PreambleStmt {
         unless_cond_expr: Option<Expr>,
         halt_check: bool,
     },
+    /// A `prepend_after_action` (named or block), hoisted in `prepends`
+    /// alongside `prepend_around_action` so both prepend kinds keep their
+    /// exact relative registration order.
+    PrependedAfter(Box<PreambleStmt>),
     /// Always-on head of `process_action` — not a before_action.
     Lead { body: Expr },
 }
@@ -123,6 +127,7 @@ pub(super) fn lower_dispatcher_bodies(
                     *expr = lower(expr);
                 }
             }
+            PreambleStmt::PrependedAfter(inner) => lower_stmt(inner, lower),
             PreambleStmt::Lead { .. } => {}
         }
     }
@@ -152,14 +157,19 @@ pub(super) fn dispatcher_bodies<'a>(
     let filter_guards =
         |f: &'a Filter| [&f.if_cond_expr, &f.unless_cond_expr].into_iter().flatten();
     let mut out: Vec<&Expr> = Vec::new();
-    let collect_stmt = |stmt: &'a PreambleStmt, out: &mut Vec<&'a Expr>| match stmt {
-        PreambleStmt::Call { filter, .. } => out.extend(filter_guards(filter)),
-        PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
-            out.push(body);
-            out.extend([if_cond_expr, unless_cond_expr].into_iter().flatten());
+    fn collect_stmt<'a>(stmt: &'a PreambleStmt, out: &mut Vec<&'a Expr>) {
+        match stmt {
+            PreambleStmt::Call { filter, .. } => {
+                out.extend([&filter.if_cond_expr, &filter.unless_cond_expr].into_iter().flatten());
+            }
+            PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
+                out.push(body);
+                out.extend([if_cond_expr, unless_cond_expr].into_iter().flatten());
+            }
+            PreambleStmt::PrependedAfter(inner) => collect_stmt(inner, out),
+            PreambleStmt::Lead { body } => out.push(body),
         }
-        PreambleStmt::Lead { body } => out.push(body),
-    };
+    }
     for stmt in preamble {
         collect_stmt(stmt, &mut out);
     }
@@ -215,13 +225,55 @@ pub(super) fn synthesize_process_action(
         None
     };
 
-    // Each `prepend_around_action`, with the index in `stmts` where its
-    // block begins; folded once the statements after it are built.
-    let mut prepended_arounds: Vec<(usize, &Filter)> = Vec::new();
+    enum PrependedWrap<'a> {
+        Around(&'a Filter),
+        After(&'a PreambleStmt),
+    }
+    fn after_stmt_of(a: &PreambleStmt, param: &str) -> Expr {
+        match a {
+            PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, param),
+            PreambleStmt::Block {
+                body,
+                only,
+                except,
+                if_cond,
+                unless_cond,
+                if_cond_expr,
+                unless_cond_expr,
+                ..
+            } => match cond_from_guards(
+                only,
+                except,
+                if_cond,
+                unless_cond,
+                if_cond_expr,
+                unless_cond_expr,
+                param,
+            ) {
+                Some(cond) => syn(ExprNode::If {
+                    cond,
+                    then_branch: body.clone(),
+                    else_branch: empty_seq(),
+                }),
+                None => body.clone(),
+            },
+            PreambleStmt::PrependedAfter(inner) => after_stmt_of(inner, param),
+            PreambleStmt::Lead { body } => body.clone(),
+        }
+    }
+
+    // Each `prepend_around_action` and `prepend_after_action`, with the index
+    // in `stmts` where its scope begins; folded in reverse once the statements
+    // after it are built so relative prepend registration order is preserved.
+    let mut prepended_wraps: Vec<(usize, PrependedWrap<'_>)> = Vec::new();
     for p in preamble {
         let (stmt, halt_check) = match p {
             PreambleStmt::Call { filter, .. } if matches!(filter.kind, FilterKind::Around) => {
-                prepended_arounds.push((stmts.len(), filter));
+                prepended_wraps.push((stmts.len(), PrependedWrap::Around(filter)));
+                continue;
+            }
+            PreambleStmt::PrependedAfter(inner) => {
+                prepended_wraps.push((stmts.len(), PrependedWrap::After(inner)));
                 continue;
             }
             PreambleStmt::Call { filter, halt_check } => {
@@ -275,36 +327,7 @@ pub(super) fn synthesize_process_action(
         for entry in wraps.entries.iter().rev() {
             match entry {
                 WrapEntry::After(a) => {
-                    let after_stmt = match a {
-                        PreambleStmt::Call { filter, .. } => filter_dispatch_stmt(filter, param),
-                        PreambleStmt::Block {
-                            body,
-                            only,
-                            except,
-                            if_cond,
-                            unless_cond,
-                            if_cond_expr,
-                            unless_cond_expr,
-                            ..
-                        } => match cond_from_guards(
-                            only,
-                            except,
-                            if_cond,
-                            unless_cond,
-                            if_cond_expr,
-                            unless_cond_expr,
-                            param,
-                        ) {
-                            Some(cond) => syn(ExprNode::If {
-                                cond,
-                                then_branch: body.clone(),
-                                else_branch: empty_seq(),
-                            }),
-                            None => body.clone(),
-                        },
-                        // `Lead` is preamble-only; after filters never carry one.
-                        PreambleStmt::Lead { body } => body.clone(),
-                    };
+                    let after_stmt = after_stmt_of(a, param);
                     if let ExprNode::Seq { exprs } = &mut *dispatch.node {
                         exprs.push(after_stmt);
                     } else {
@@ -322,19 +345,26 @@ pub(super) fn synthesize_process_action(
         }
         stmts.push(dispatch);
     }
-    // A `prepend_around_action` runs everything registered after it,
-    // the action and its after filters too, by yielding: those
-    // statements become its block, innermost first. A halted chain
-    // inside it ends the block, not the dispatcher, so the around's
-    // code after `yield` still runs, as Rails' halted chain returns to
-    // it.
-    for (at, f) in prepended_arounds.into_iter().rev() {
-        let inner = halts_as_branches(stmts.split_off(at));
-        let wrapped = around_call(f, inner.clone());
-        stmts.push(match filter_cond(f, param) {
-            Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),
-            None => wrapped,
-        });
+    // Fold `prepend_around_action` and `prepend_after_action` from the back:
+    // - `prepend_around_action` wraps everything after it in its block (with
+    //   a halted chain inside ending the block, not the dispatcher).
+    // - `prepend_after_action` runs after everything inside its scope (so one
+    //   registered after a `prepend_around_action` lands outside it and still
+    //   runs even if the around does not yield).
+    for (at, wrap) in prepended_wraps.into_iter().rev() {
+        match wrap {
+            PrependedWrap::Around(f) => {
+                let inner = halts_as_branches(stmts.split_off(at));
+                let wrapped = around_call(f, inner.clone());
+                stmts.push(match filter_cond(f, param) {
+                    Some(cond) => syn(ExprNode::If { cond, then_branch: wrapped, else_branch: inner }),
+                    None => wrapped,
+                });
+            }
+            PrependedWrap::After(a) => {
+                stmts.push(after_stmt_of(a, param));
+            }
+        }
     }
     // Rails writes the CSP header in middleware, after the controller —
     // including an around_action that served a cached page and did not
@@ -1905,23 +1935,26 @@ fn case_dispatch(
 // ---------------------------------------------------------------------------
 
 fn chain_mentions_csp(preamble: &[PreambleStmt], wraps: &WrapFilters) -> bool {
-    let stmt_mentions_csp = |stmt: &PreambleStmt| match stmt {
-        PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
-            expr_calls(body, "content_security_policy")
-                || if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
-                || unless_cond_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_calls(e, "content_security_policy"))
+    fn stmt_mentions_csp(stmt: &PreambleStmt) -> bool {
+        match stmt {
+            PreambleStmt::Block { body, if_cond_expr, unless_cond_expr, .. } => {
+                expr_calls(body, "content_security_policy")
+                    || if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
+                    || unless_cond_expr
+                        .as_ref()
+                        .is_some_and(|e| expr_calls(e, "content_security_policy"))
+            }
+            PreambleStmt::Call { filter, .. } => {
+                filter.if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
+                    || filter
+                        .unless_cond_expr
+                        .as_ref()
+                        .is_some_and(|e| expr_calls(e, "content_security_policy"))
+            }
+            PreambleStmt::PrependedAfter(inner) => stmt_mentions_csp(inner),
+            PreambleStmt::Lead { body } => expr_calls(body, "content_security_policy"),
         }
-        PreambleStmt::Call { filter, .. } => {
-            filter.if_cond_expr.as_ref().is_some_and(|e| expr_calls(e, "content_security_policy"))
-                || filter
-                    .unless_cond_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_calls(e, "content_security_policy"))
-        }
-        PreambleStmt::Lead { body } => expr_calls(body, "content_security_policy"),
-    };
+    }
     preamble.iter().any(stmt_mentions_csp)
         || wraps.entries.iter().any(|entry| match entry {
             WrapEntry::After(stmt) => stmt_mentions_csp(stmt),
