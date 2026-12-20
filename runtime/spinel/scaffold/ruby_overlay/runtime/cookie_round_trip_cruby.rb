@@ -85,6 +85,7 @@ if defined?(ActionController::CookieJar)
         def concat_raw(value)
           concat(value.to_s) unless value.nil?
         end
+        alias_method :concat_raw_expr=, :concat_raw
 
         def concat_escaped(value)
           return if value.nil?
@@ -94,14 +95,18 @@ if defined?(ActionController::CookieJar)
             concat(ActionView::ViewHelpers.html_escape(value.to_s))
           end
         end
+        alias_method :concat_escaped_expr=, :concat_escaped
       end
 
       class AutoescapingErbCompiler < ::ERB::Compiler
+        # Use setter assignment (matching Rails' Erubi `@output_buffer.append=`)
+        # so block-opening ERB expressions (`<%= render layout: ... do %>`)
+        # compile to valid Ruby syntax.
         def add_insert_cmd(out, content)
           if content.start_with?("=")
-            out.push("_erbout.concat_raw((#{content[1..]}))")
+            out.push("@_erbout.concat_raw_expr = #{content[1..]}")
           else
-            out.push("_erbout.concat_escaped((#{content}))")
+            out.push("@_erbout.concat_escaped_expr = #{content}")
           end
         end
       end
@@ -133,6 +138,72 @@ if defined?(ActionController::CookieJar)
           include ActionView::Helpers::TagHelper if defined?(ActionView::Helpers::TagHelper)
           include ActionView::Helpers::FormOptionsHelper if defined?(ActionView::Helpers::FormOptionsHelper)
 
+          def capture(*a, &blk)
+            return "" unless blk
+            prev = @_erbout
+            buf = ::ActionController::Base::InlineSafeBuffer.new
+            @_erbout = buf
+            begin
+              val = blk.call(*a)
+              out = buf.empty? && val.is_a?(String) ? val : buf.to_s
+            ensure
+              @_erbout = prev
+            end
+            ActionView::ViewHelpers.raw(out)
+          end
+
+          def content_tag(name, content_or_options = nil, options = nil, &blk)
+            if blk
+              opts = content_or_options.is_a?(Hash) ? content_or_options : (options || {})
+              ActionView::ViewHelpers.raw(ActionView::ViewHelpers.content_tag_html(name, capture(&blk).to_s, opts))
+            else
+              ActionView::ViewHelpers.raw(ActionView::ViewHelpers.content_tag(name, content_or_options, options || {}))
+            end
+          end
+
+          def render(target = nil, partial: nil, layout: nil, locals: {}, **kw, &blk)
+            view_name = (layout || partial || (target.is_a?(String) ? target : nil)).to_s
+            raise ArgumentError, "render requires a partial or layout name" if view_name.empty?
+            parts = view_name.split("/")
+            stem = parts.pop.sub(/\A_/, "")
+            mod = ::Views
+            parts.each do |seg|
+              const_name = seg.split("_").map(&:capitalize).join
+              mod = mod.const_get(const_name, false)
+            end
+            meth = mod.method(stem)
+            merged_locals = {}
+            locals.each { |k, v| merged_locals[k.to_sym] = v } if locals.is_a?(Hash)
+            kw.each { |k, v| merged_locals[k.to_sym] = v }
+            captured = blk ? capture(&blk) : nil
+            pos_args = []
+            kw_args = {}
+            meth.parameters.each do |kind, pname|
+              case kind
+              when :req
+                pos_args << (pname == :yield_body && !merged_locals.key?(pname) ? captured : merged_locals[pname])
+              when :opt
+                if merged_locals.key?(pname)
+                  pos_args << merged_locals[pname]
+                elsif pname == :yield_body && !captured.nil?
+                  pos_args << captured
+                else
+                  pos_args << nil
+                end
+              when :keyreq
+                kw_args[pname] = (pname == :yield_body && !merged_locals.key?(pname) ? captured : merged_locals[pname])
+              when :key
+                if merged_locals.key?(pname)
+                  kw_args[pname] = merged_locals[pname]
+                elsif pname == :yield_body && !captured.nil?
+                  kw_args[pname] = captured
+                end
+              end
+            end
+            rendered = kw_args.empty? ? meth.call(*pos_args) : meth.call(*pos_args, **kw_args)
+            ActionView::ViewHelpers.raw(rendered.to_s)
+          end
+
           def method_missing(name, *a, **kw, &blk)
             if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(name)
               return kw.empty? ? ActionView::ViewHelpers.public_send(name, *a, &blk) : ActionView::ViewHelpers.public_send(name, *a, **kw, &blk)
@@ -155,9 +226,9 @@ if defined?(ActionController::CookieJar)
           locals.each { |k, v| b.local_variable_set(k.to_sym, v) }
         end
         compiler = AutoescapingErbCompiler.new("-")
-        compiler.put_cmd = "_erbout.concat_raw"
-        compiler.pre_cmd = ["_erbout = ::ActionController::Base::InlineSafeBuffer.new"]
-        compiler.post_cmd = ["_erbout"]
+        compiler.put_cmd = "@_erbout.concat_raw"
+        compiler.pre_cmd = ["@_erbout = ::ActionController::Base::InlineSafeBuffer.new"]
+        compiler.post_cmd = ["@_erbout"]
         compiled, = compiler.compile(source.to_s)
         eval(compiled, b).to_s # rubocop:disable Security/Eval -- ERB template execution
       end

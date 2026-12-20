@@ -123,7 +123,9 @@ class Wave20aTest < ActionDispatch::IntegrationTest
       assert_equal 2, streams.length
       assert_equal "refresh", streams[0]["action"]
       assert_equal "req-42", streams[0]["request-id"]
+      assert streams[0].children.empty?
       assert_equal "#panel", streams[1]["targets"]
+      refute streams[1].children.empty?
       assert_equal 2, events.length
       assert_equal "demo", events.first[:broadcasting]
     ensure
@@ -158,6 +160,12 @@ class Wave20aTest < ActionDispatch::IntegrationTest
       locals: { label: "<img src=x onerror=alert(1)>", trusted: ActionView::ViewHelpers.raw("<b>safe</b>"), raw_val: "<em>raw</em>" }
     )
     assert_equal "<span>&lt;img src=x onerror=alert(1)&gt;</span><i><b>safe</b></i><p><em>raw</em></p>", rendered
+
+    block_rendered = ApplicationController.render(
+      inline: "<%= content_tag(:div, class: \"box\") do %><%= label %><% end %>",
+      locals: { label: "<b>escaped</b>" }
+    )
+    assert_equal "<div class=\"box\">&lt;b&gt;escaped&lt;/b&gt;</div>", block_rendered
 
     # highlight preserves Regexp case-sensitivity and handles plain `>` text outside tags
     assert_equal "foo <mark>Foo</mark> > bar", ActionView::ViewHelpers.highlight("foo Foo > bar", /Foo/, sanitize: false)

@@ -740,7 +740,18 @@ class TestBase
         elsif tag_named?(html, lt + 1, "turbo-stream")
           attrs = {}
           at = read_attributes(html, lt + 13, attrs)
-          el = new(attrs["action"], attrs["target"])
+          inner = ""
+          close_tag = html.index("</turbo-stream>", at)
+          if close_tag
+            raw_inner = html[at...close_tag]
+            if (m = raw_inner.match(/\A\s*<template[^>]*>(.*)<\/template>\s*\z/m))
+              inner = m[1]
+            else
+              inner = raw_inner
+            end
+            at = close_tag + 15
+          end
+          el = new(attrs["action"], attrs["target"], inner)
           el.instance_variable_set(:@extra_attrs, attrs)
           into << el
         elsif after == "/" || letter?(after)
@@ -779,6 +790,16 @@ class TestBase
 
     def inner_html
       @html
+    end
+
+    def children
+      return [] if @html.empty?
+      if defined?(::Nokogiri)
+        frag = ::Nokogiri::HTML::DocumentFragment.parse(to_html)
+        node = frag.first_element_child
+        return node ? node.children : []
+      end
+      [@html]
     end
   end
 
