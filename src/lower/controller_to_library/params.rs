@@ -1008,11 +1008,16 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 } else if method.as_str() == "merge"
                     && args.len() == 1
                     && block.is_none()
+                    && match_reverse_merge(expr).is_none()
+                    && !(match_permit_call(recv).is_some()
+                        && matches!(&*args[0].node, ExprNode::Hash { .. }))
                     && !matches!(&*args[0].node, ExprNode::Hash { kwargs: true, .. })
                 {
                     // Non-destructive `params.merge(other_hash)` returns a merged Hash via `to_h`
                     // without mutating or writing record fields, so it stays compatible with `value_map`
                     // and opts into it on the Ruby family to preserve provided/nested keys.
+                    // Setter-lowered permit-chain merges (`permit(...).merge({...})` and
+                    // `{...}.merge(permit(...))`) stay in record form so their generated setters exist.
                     calls.push((class, method.clone()));
                 } else if matches!(method.as_str(), "merge" | "merge!"
                     | "reverse_merge" | "reverse_merge!" | "delete" | "[]=")

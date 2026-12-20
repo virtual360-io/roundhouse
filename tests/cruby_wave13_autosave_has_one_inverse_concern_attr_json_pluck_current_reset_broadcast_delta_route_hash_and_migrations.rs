@@ -130,6 +130,11 @@ const WAVE13_CONTROLLER: &str = r##"class Wave13Controller < ApplicationControll
     render plain: "#{article.title}|#{article.body}"
   end
 
+  def create_literal_merged
+    article = Article.create!(literal_merged_params)
+    render plain: "#{article.title}|#{article.body}"
+  end
+
   def bounce
     article = Article.find(params[:id])
     redirect_to article_path(article, request.query_parameters)
@@ -139,6 +144,10 @@ const WAVE13_CONTROLLER: &str = r##"class Wave13Controller < ApplicationControll
 
   def merged_params
     params.require(:article).permit(:title, :unused)
+  end
+
+  def literal_merged_params
+    params.require(:article).permit(:title).merge({ body: "from_literal" })
   end
 
   def extra_origin
@@ -254,6 +263,10 @@ class Wave13Test < ActionDispatch::IntegrationTest
     assert_response :success
     assert_equal "Merged|from_origin", response.body
 
+    post "/wave13/create_literal_merged", params: { article: { title: "LiteralMerged" } }
+    assert_response :success
+    assert_equal "LiteralMerged|from_literal", response.body
+
     article = Article.last
     get "/wave13/bounce/#{article.id}?tab=notes&q=hi"
     assert_response :redirect
@@ -340,7 +353,7 @@ fn wave13_all_eleven_fixes_end_to_end() {
         .edit(
             "config/routes.rb",
             "Rails.application.routes.draw do\n",
-            "Rails.application.routes.draw do\n  get \"/wave13/set_actor\", to: \"wave13#set_actor\"\n  get \"/wave13/read_actor\", to: \"wave13#read_actor\"\n  post \"/wave13/create_merged\", to: \"wave13#create_merged\"\n  get \"/wave13/bounce/:id\", to: \"wave13#bounce\"\n",
+            "Rails.application.routes.draw do\n  get \"/wave13/set_actor\", to: \"wave13#set_actor\"\n  get \"/wave13/read_actor\", to: \"wave13#read_actor\"\n  post \"/wave13/create_merged\", to: \"wave13#create_merged\"\n  post \"/wave13/create_literal_merged\", to: \"wave13#create_literal_merged\"\n  get \"/wave13/bounce/:id\", to: \"wave13#bounce\"\n",
         )
         .run_test("test/models/wave13_test.rb");
 
