@@ -1375,7 +1375,7 @@ if defined?(ActiveSupport::Notifications)
         "ActionController::ParameterMissing" => 400,
         "ActionController::BadRequest" => 400,
         "ActionController::UnknownFormat" => 406,
-        "ActionView::MissingTemplate" => 406,
+        "ActionController::MissingExactTemplate" => 406,
         "ActiveRecord::RecordInvalid" => 422,
         "ActiveRecord::RecordNotSaved" => 422,
         "ActionController::InvalidAuthenticityToken" => 422,

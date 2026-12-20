@@ -1200,8 +1200,15 @@ fn expand_broadcasts_refreshes(
         let create_stream = if let Some(arg) = args.first() {
             ingest_expr(arg, file)?
         } else {
+            let plural_name = crate::naming::pluralize_snake(
+                &owner
+                    .0
+                    .as_str()
+                    .trim_start_matches("::")
+                    .replace("::", "_"),
+            );
             mk(ExprNode::Lit {
-                value: Literal::Str { value: crate::naming::pluralize_snake(owner.0.as_str()) },
+                value: Literal::Str { value: plural_name },
             })
         };
         return Ok(Some(vec![

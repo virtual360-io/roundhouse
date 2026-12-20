@@ -380,6 +380,17 @@ class Wave14Test < ActionDispatch::IntegrationTest
     assert judge.attachment_changes.key?("face_image")
     judge.save!
     refute judge.reload.face_image.attached?
+
+    blob2 = ActiveStorage::Blob.create_and_upload!(
+      io: StringIO.new("\x89PNG\r\n\x1a\n" + "1" * 32),
+      filename: "face2.png",
+      content_type: "image/png"
+    )
+    judge.face_image = nil
+    judge.face_image.attach(blob2)
+    judge.save!
+    assert judge.reload.face_image.attached?
+    assert_equal "face2.png", judge.face_image.filename.to_s
   end
 
   test "RequestDispatch expands bracketed params, negotiates request.format, and instruments status/duration" do

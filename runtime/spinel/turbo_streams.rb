@@ -345,6 +345,7 @@ module Turbo
 
     def self.broadcast_refresh_later_to(*streamables, **attributes)
       if defined?(ActiveJob) && ActiveJob.enqueue_only
+        ActiveJob.record_performed("Turbo::Streams::BroadcastStreamJob")
         ActiveJob.hold_at("Turbo::Streams::BroadcastStreamJob", 0.0, -> { broadcast_refresh_to(*streamables, **attributes) })
         nil
       else

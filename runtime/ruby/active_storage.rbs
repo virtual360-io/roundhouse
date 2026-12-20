@@ -261,11 +261,13 @@ module ActiveStorage
     @variations: Array[ActiveStorage::Variation]
     # The blob that `attach` keeps for a record that is not saved yet.
     @staged: ActiveStorage::Blob?
+    @replaced: bool
     def initialize: (String record_type, Integer? record_id, String name, Array[ActiveStorage::Variation] variations) -> void
     def variations: () -> Array[ActiveStorage::Variation]
     def record_id: () -> Integer?
     def take_staged: () -> ActiveStorage::Blob?
     def stage_blob: (ActiveStorage::Blob blob) -> nil
+    def take_replaced: () -> bool
     def load_row: () -> nil
     def _preload_row: (Integer attachment_id, ActiveStorage::Blob? blob) -> nil
     def attached?: () -> bool

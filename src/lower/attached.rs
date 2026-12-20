@@ -1465,6 +1465,20 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
                                 }),
                                 else_branch: nil_lit(),
                             }),
+                            syn(ExprNode::If {
+                                cond: syn(ExprNode::Send {
+                                    recv: Some(var(&cached)),
+                                    method: Symbol::from("take_replaced"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                }),
+                                then_branch: syn(ExprNode::Assign {
+                                    target: crate::expr::LValue::Ivar { name: purge.clone() },
+                                    value: bool_lit(false),
+                                }),
+                                else_branch: nil_lit(),
+                            }),
                         ],
                     }),
                     else_branch: nil_lit(),
@@ -1473,6 +1487,7 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
                     cond: ivar(&purge),
                     then_branch: syn(ExprNode::Seq {
                         exprs: vec![
+                            do_purge,
                             syn(ExprNode::Assign {
                                 target: crate::expr::LValue::Ivar { name: purge.clone() },
                                 value: bool_lit(false),
@@ -1485,7 +1500,6 @@ fn push_writer_and_save(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symb
                                 target: crate::expr::LValue::Ivar { name: cache.clone() },
                                 value: nil_lit(),
                             }),
-                            do_purge,
                         ],
                     }),
                     else_branch: syn(ExprNode::Seq {
