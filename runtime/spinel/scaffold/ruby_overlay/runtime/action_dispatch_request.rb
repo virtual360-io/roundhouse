@@ -551,7 +551,24 @@ module ActionDispatch
     def if_none_match_etags
       header = @env["HTTP_IF_NONE_MATCH"].to_s
       return [] if header.empty?
-      header.split(",").map(&:strip).reject(&:empty?)
+      etags = []
+      current = +""
+      in_quotes = false
+      header.each_char do |ch|
+        if ch == "\""
+          in_quotes = !in_quotes
+          current << ch
+        elsif ch == "," && !in_quotes
+          token = current.strip
+          etags << token unless token.empty?
+          current = +""
+        else
+          current << ch
+        end
+      end
+      token = current.strip
+      etags << token unless token.empty?
+      etags
     end
   end
 end

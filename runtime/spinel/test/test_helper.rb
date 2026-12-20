@@ -3410,10 +3410,11 @@ module RequestDispatch
   # direct-upload test PUTs bytes under a `"Content-Type"` header.
   def env_key(name)
     if name == name.upcase && !name.include?("-") && (
+         ActionDispatch::Http::Headers::CGI_VARIABLES.include?(name) ||
          name.start_with?("HTTP_") || name.start_with?("REQUEST_") || name.start_with?("PATH_") ||
          name.start_with?("QUERY_") || name.start_with?("SCRIPT_") || name.start_with?("SERVER_") ||
          name.start_with?("REMOTE_") || name.start_with?("RACK_") || name.start_with?("ACTION_DISPATCH") ||
-         name.start_with?("ORIGINAL_") || name == "CONTENT_TYPE" || name == "CONTENT_LENGTH" || name == "HTTPS"
+         name.start_with?("ORIGINAL_")
        )
       return name
     end

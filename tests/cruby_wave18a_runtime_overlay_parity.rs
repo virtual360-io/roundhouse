@@ -92,8 +92,8 @@ raise "Date#in_time_zone failed: #{d_zoned.iso8601}" unless d_zoned.year == 2026
 
 # 3. ActionController::Base#url_from and ActionDispatch::Request#if_none_match_etags
 require_relative "app/controllers/articles_controller"
-req = ActionDispatch::Request.new({ "HTTP_HOST" => "app.example.com", "HTTP_IF_NONE_MATCH" => 'W/"abc", "def"' }, {})
-raise "if_none_match_etags failed" unless req.if_none_match_etags == ['W/"abc"', '"def"']
+req = ActionDispatch::Request.new({ "HTTP_HOST" => "app.example.com", "HTTP_IF_NONE_MATCH" => 'W/"a,b", "def"' }, {})
+raise "if_none_match_etags failed: #{req.if_none_match_etags.inspect}" unless req.if_none_match_etags == ['W/"a,b"', '"def"']
 ctrl = ArticlesController.new
 ctrl.request = req
 raise "url_from relative failed" unless ctrl.url_from("/cards/1?q=2") == "/cards/1?q=2"
@@ -111,11 +111,16 @@ items = [Item.new(1, "Todo", false), Item.new(2, "Done", true)]
 fb = ActionView::Helpers::FormBuilder.new("board", host, ActionView::Base.new, {})
 html = fb.collection_check_boxes(:item_ids, items, :id, :label) do |opt|
   extra = opt.object.locked ? { disabled: true, aria: { describedby: "done-hint" } } : {}
-  "<label>#{opt.check_box(extra)} #{opt.text}</label>"
+  opt.label { opt.checkbox(extra) + " ".html_safe + opt.text }
 end
 raise "collection_check_boxes should be html_safe" unless html.html_safe?
 raise "missing hidden input: #{html}" unless html.include?('type="hidden" name="board[item_ids][]"')
 raise "missing checked+disabled: #{html}" unless html.include?('checked="checked"') && html.include?('disabled="disabled"') && html.include?('aria-describedby="done-hint"')
+# Untrusted plain string returned from block must be HTML-escaped before html_safe
+xss_items = [Item.new(1, "<img src=x onerror=alert(1)>", false)]
+xss_html = fb.collection_check_boxes(:item_ids, xss_items, :id, :label) { |opt| opt.text }
+raise "XSS not escaped: #{xss_html}" if xss_html.include?("<img")
+raise "escaped text missing: #{xss_html}" unless xss_html.include?("&lt;img")
 link_html = ActionView::ViewHelpers.link_to("/cards/1", class: "pill") { "Open & Go" }
 raise "block link_to failed: #{link_html}" unless link_html == '<a class="pill" href="/cards/1">Open &amp; Go</a>' && link_html.html_safe?
 
@@ -138,6 +143,13 @@ raise "first_or_create! failed" unless created.id == found_again.id && found_aga
 batched = []
 Article.order(:id).find_each(batch_size: 2) { |a| batched << a.id }
 raise "find_each(batch_size:) failed" unless batched.size == 4
+bounded = []
+Article.find_each(start: a2.id, finish: a2.id) { |a| bounded << a.id }
+raise "find_each(start:, finish:) failed: #{bounded.inspect}" unless bounded == [a2.id]
+bounded_enum = Article.find_each(start: a2.id, finish: a3.id).map(&:id)
+raise "find_each enum bounds failed: #{bounded_enum.inspect}" unless bounded_enum == [a2.id, a3.id]
+block_created = Article.where(title: "grp-d").first_or_create! { |a| a.body = "from block before save" }
+raise "first_or_create! block failed: #{block_created.body.inspect}" unless block_created.body == "from block before save" && block_created.persisted?
 
 # 6. Arel::Attribute#sum
 sum_node = Article.arel_table[:id].sum
@@ -152,16 +164,28 @@ Article.transaction do
   raise "open_transactions inside txn failed" unless conn.open_transactions == 1
   raise "current_transaction.joinable? failed" unless conn.current_transaction.joinable?
 end
-conn.update("UPDATE articles SET title = 'grp-c-updated' WHERE id = #{created.id}")
-raise "connection.update failed" unless Article.find(created.id).title == "grp-c-updated"
+rows_updated = conn.update("UPDATE articles SET title = 'grp-c-updated' WHERE id = #{created.id}")
+raise "connection.update failed: #{rows_updated.inspect}" unless rows_updated == 1 && Article.find(created.id).title == "grp-c-updated"
+conn.execute("CREATE TABLE fk_parents (id INTEGER PRIMARY KEY)")
+conn.execute("CREATE TABLE fk_children (id INTEGER PRIMARY KEY)")
+conn.add_reference(:fk_children, :fk_parent, foreign_key: { to_table: :fk_parents, on_delete: :nullify })
+fks = conn.foreign_keys(:fk_children)
+raise "add_reference foreign_key not created: #{fks.inspect}" unless fks.size == 1 && fks.first.to_table == "fk_parents" && fks.first.column == "fk_parent_id" && fks.first.on_delete == :nullify
 called = false
 ActiveRecord::Migration.suppress_messages { called = true }
 raise "Migration.suppress_messages failed" unless called
 
 # 8. UploadedTempfile#read(len, outbuf) & ActiveStorage::Blob#open
 tf = ActionDispatch::Http::UploadedTempfile.new("hello world", "sample.txt")
+frozen_buf = "".freeze
+begin
+  tf.read(2, frozen_buf)
+  raise "expected FrozenError"
+rescue FrozenError
+  # @pos must stay at 0
+end
 buf = +""
-raise "read 2-arg failed" unless tf.read(5, buf) == "hello" && buf == "hello"
+raise "read 2-arg after FrozenError failed" unless tf.read(5, buf) == "hello" && buf == "hello"
 tf.rewind
 dest = StringIO.new
 IO.copy_stream(tf, dest)

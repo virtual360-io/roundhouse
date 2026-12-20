@@ -64,11 +64,11 @@ module ActionDispatch
         raise IOError, "closed stream" if @closed
         if length.nil?
           out = @data.byteslice(@pos, @data.bytesize - @pos).to_s
-          @pos = @data.bytesize
           if outbuf.nil?
+            @pos = @data.bytesize
             out
           else
-            outbuf.replace(out)
+            outbuf.replace(out).tap { @pos = @data.bytesize }
           end
         else
           if length == 0
@@ -79,11 +79,11 @@ module ActionDispatch
             return nil
           end
           out = @data.byteslice(@pos, length).to_s
-          @pos += out.bytesize
           if outbuf.nil?
+            @pos += out.bytesize
             out
           else
-            outbuf.replace(out)
+            outbuf.replace(out).tap { @pos += out.bytesize }
           end
         end
       end

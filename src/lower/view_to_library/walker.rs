@@ -1696,14 +1696,20 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()),
                     )
                 };
-                // A helper a gem mixes into the view (`simple_form_for`): Rails' method, on a view context, whose block's
-                // capture is the template's markup, a safe buffer.
+                // A helper a gem mixes into the view (`simple_form_for`) or a FormBuilder
+                // method that falls through to the runtime builder (`collection_check_boxes`
+                // with dynamic options): Rails' method, whose ERB block captures markup into
+                // a safe buffer.
                 let on_view_context = recv.is_none()
                     && ctx.view_context_helpers.contains(method.as_str())
                     && !ctx.app_helper_names.contains(method.as_str());
+                let on_form_builder = recv
+                    .as_ref()
+                    .and_then(|r| super::form_with::form_param_ref_name(r))
+                    .is_some_and(|name| ctx.form_records.iter().any(|b| b.form_param == name));
                 let mut cap_stmts = vec![assign_accumulator_string_new(cap)];
                 cap_stmts.extend(walk_body(body, &cap_ctx));
-                cap_stmts.push(if on_view_context {
+                cap_stmts.push(if on_view_context || on_form_builder {
                     Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(accumulator_result_ref(cap)), method: Symbol::from("html_safe"), args: Vec::new(), block: None, parenthesized: false })
                 } else {
                     accumulator_result_ref(cap)

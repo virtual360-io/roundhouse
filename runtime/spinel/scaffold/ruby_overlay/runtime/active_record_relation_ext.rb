@@ -305,7 +305,11 @@ module ActiveRecord
     alias_method :rh_shared_find_each, :find_each
     def find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
       return enum_for(:find_each, start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order) unless block_given?
-      rh_shared_find_each(order: order, &block)
+      rel = self
+      pk = "#{@table}.#{@model.primary_key}"
+      rel = rel.where("#{pk} >= ?", start) unless start.nil?
+      rel = rel.where("#{pk} <= ?", finish) unless finish.nil?
+      rel.send(:rh_shared_find_each, order: order, &block)
     end
 
     alias_method :rh_shared_detect, :detect
@@ -445,7 +449,7 @@ module ActiveRecord
     alias_method :rh_shared_unscope, :unscope
 
     def unscope(*parts, **kwargs)
-      rel = spawn
+      rel = unloaded_spawn
       parts.each do |part|
         if part.is_a?(Hash)
           part.each do |k, v|
@@ -488,9 +492,9 @@ module ActiveRecord
         @joins = []
       when :includes, :preload, :eager_load
         own_lists
-        @preloads = [] if defined?(@preloads)
+        @includes = []
       when :from
-        @from_sql = nil if defined?(@from_sql)
+        @from = nil
       when :lock, :readonly
         nil
       else
@@ -502,7 +506,12 @@ module ActiveRecord
 
     # Rails' `ActiveRecord::Relation#first_or_create!(attributes = nil, &block)`.
     def first_or_create!(attributes = nil, &block)
-      first || create!(attributes, &block)
+      record = first
+      return record unless record.nil?
+      created = @model.new(scope_attributes.merge(attributes || {}))
+      yield created if block_given?
+      created.save!
+      created
     end
 
     def as_json(options = nil)
@@ -1263,13 +1272,13 @@ module ActiveRecord
       "\"#{name.to_s.gsub('"', '""')}\""
     end
 
-    def update(sql, _name = nil, _binds = [])
-      execute(sql)
+    def update(sql, name = nil, binds = [])
+      exec_update(sql, name, binds)
     end
 
-    def insert(sql, _name = nil, _pk = nil, _id_value = nil, _sequence_name = nil, _binds = [])
-      execute(sql)
-      ActiveRecord.adapter.respond_to?(:last_insert_rowid) ? ActiveRecord.adapter.last_insert_rowid : nil
+    def insert(sql, name = nil, _pk = nil, id_value = nil, _sequence_name = nil, binds = [])
+      exec_update(sql, name, binds)
+      id_value || select_value("SELECT last_insert_rowid()")
     end
 
     def foreign_keys(table)
@@ -1287,10 +1296,10 @@ module ActiveRecord
     end
 
     def add_reference(table, ref_name, type: :integer, foreign_key: false, index: true, null: true, polymorphic: false, **_options)
-      col_name = "#{ref_name}_id"
-      if foreign_key
-        alter_table(table) {}
+      if foreign_key && polymorphic
+        raise ArgumentError, "Cannot add a foreign key on a polymorphic reference"
       end
+      col_name = "#{ref_name}_id"
       sql_type = case type.to_sym
       when :string then "varchar"
       when :integer, :bigint then "integer"
@@ -1298,6 +1307,17 @@ module ActiveRecord
       end
       sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name(col_name)} #{sql_type}"
       sql << " NOT NULL" if null == false
+      if foreign_key
+        fk_opts = foreign_key.is_a?(Hash) ? foreign_key : {}
+        to_table = fk_opts[:to_table] || fk_opts["to_table"] || ActiveSupport::Inflector.pluralize(ref_name.to_s)
+        pk = fk_opts[:primary_key] || fk_opts["primary_key"] || "id"
+        on_delete = fk_action_sql(fk_opts[:on_delete] || fk_opts["on_delete"])
+        on_update = fk_action_sql(fk_opts[:on_update] || fk_opts["on_update"])
+        sql << " REFERENCES #{quote_table_name(to_table)} (#{quote_column_name(pk)})"
+        sql << " ON DELETE #{on_delete}" if on_delete
+        sql << " ON UPDATE #{on_update}" if on_update
+        alter_table(table) {}
+      end
       execute(sql)
       if polymorphic
         poly_sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name("#{ref_name}_type")} varchar"
@@ -1314,6 +1334,16 @@ module ActiveRecord
 
     private
 
+    def fk_action_sql(action)
+      return nil if action.nil?
+      case action.to_sym
+      when :cascade then "CASCADE"
+      when :nullify then "SET NULL"
+      when :restrict then "RESTRICT"
+      else raise ArgumentError, "Unsupported foreign key action: #{action.inspect}"
+      end
+    end
+
     def normalize_fk_action(action)
       case action.to_s.upcase
       when "CASCADE" then :cascade
@@ -1321,6 +1351,12 @@ module ActiveRecord
       when "RESTRICT" then :restrict
       else nil
       end
+    end
+  end
+
+  class Base
+    def self.find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
+      all.find_each(start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order, &block)
     end
   end
 

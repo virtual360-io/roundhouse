@@ -858,8 +858,14 @@ if defined?(ActionCable::Connection::TestCase)
           )
           @__socket = sock
           conn = ActionCable::Connection.build(jar)
-          env = {}
-          headers.each { |k, v| env[k.to_s] = v } if headers.is_a?(Hash)
+          path_str = path.to_s
+          path_info, query_string = path_str.split("?", 2)
+          env = {
+            "REQUEST_METHOD" => "GET",
+            "PATH_INFO" => path_info.empty? ? "/cable" : path_info,
+            "QUERY_STRING" => query_string.to_s
+          }
+          ActionDispatch::Http::Headers.new(env).merge!(headers) if headers.is_a?(Hash)
           req = ActionDispatch::Request.new(env, params.is_a?(Hash) ? params : {})
           if session.is_a?(Hash)
             sess = ActionDispatch::Session.new

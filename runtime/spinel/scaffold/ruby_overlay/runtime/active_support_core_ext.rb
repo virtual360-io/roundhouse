@@ -68,8 +68,8 @@ module Enumerable
   def many?(&block)
     cnt = 0
     if block
-      any? do |element|
-        cnt += 1 if yield element
+      any? do |*elements|
+        cnt += 1 if yield(*elements)
         cnt > 1
       end
     else
