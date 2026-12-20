@@ -3038,14 +3038,7 @@ fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> 
             ty,
         )
     };
-    let query_var = with_ty(
-        Expr::new(
-            Span::synthetic(),
-            ExprNode::Var { id: VarId(0), name: Symbol::from("query") },
-        ),
-        Ty::Str,
-    );
-    let rendered = call(
+    let body = call(
         Some(Expr::new(
             Span::synthetic(),
             ExprNode::Const {
@@ -3055,32 +3048,8 @@ fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> 
                 ],
             },
         )),
-        "to_route_query",
+        "route_query_suffix",
         vec![params_ref],
-        Ty::Str,
-    );
-    let assign = Expr::new(
-        Span::synthetic(),
-        ExprNode::Assign {
-            target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from("query") },
-            value: rendered,
-        },
-    );
-    let with_question = call(
-        Some(lit_str("?".to_string())),
-        "+",
-        vec![query_var.clone()],
-        Ty::Str,
-    );
-    let tail = with_ty(
-        Expr::new(
-            Span::synthetic(),
-            ExprNode::If {
-                cond: call(Some(query_var), "empty?", vec![], Ty::Bool),
-                then_branch: lit_str(String::new()),
-                else_branch: with_question,
-            },
-        ),
         Ty::Str,
     );
     let default = optional_default.then(|| {
@@ -3116,7 +3085,7 @@ fn build_query_suffix_helper(module_path: &[Symbol], optional_default: bool) -> 
             from_keyword: false,
             from_kwrest: false,
         }],
-        body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![assign, tail] }),
+        body,
         signature: Some(sig),
         effects: EffectSet::default(),
         is_async: false,

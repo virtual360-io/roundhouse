@@ -7555,6 +7555,28 @@ fn reference_reader_names(app: &App) -> crate::det::HashSet<String> {
             }
         }
     }
+    // Partial locals holding an ActiveRecord model instance (e.g. `evaluator`,
+    // `judge` in a form partial) do not respond to `empty?`; treat a model's
+    // singular param/leaf name as a record reference whenever it does not
+    // collide with any schema column name.
+    let schema_cols: crate::det::HashSet<&str> = app
+        .schema
+        .tables
+        .values()
+        .flat_map(|t| t.columns.iter().map(|c| c.name.as_str()))
+        .collect();
+    for m in &app.models {
+        let param_key = app.model_param_key(m.name.0.as_str());
+        if !schema_cols.contains(param_key.as_str()) {
+            out.insert(param_key);
+        }
+        if let Some((_, leaf)) = m.name.0.as_str().rsplit_once("::") {
+            let leaf_snake = snake_case(leaf);
+            if !schema_cols.contains(leaf_snake.as_str()) {
+                out.insert(leaf_snake);
+            }
+        }
+    }
     out
 }
 

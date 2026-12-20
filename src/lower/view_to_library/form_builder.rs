@@ -2447,6 +2447,36 @@ pub(crate) fn button_open_parts(opts: &[(Expr, Expr)]) -> Vec<InterpPart> {
         (sym("name"), lit_str("button".to_string())),
         (sym("type"), lit_str("submit".to_string())),
     ];
+    let has_splat = opts.iter().any(|(k, _)| matches!(&*k.node, ExprNode::KeywordSplat { .. }));
+    if has_splat {
+        // When `**attrs` is splatted into `button_tag` / `form.button`, merge
+        // at runtime over the `{ name: "button", type: "submit" }` defaults so
+        // a splatted `type: "button"` or `name:` overrides the default instead
+        // of emitting duplicate attributes.
+        let mut expr_hash = Expr::new(
+            Span::synthetic(),
+            ExprNode::Hash { entries: merged, kwargs: false },
+        );
+        for (k, v) in opts {
+            match &*k.node {
+                ExprNode::KeywordSplat { value } => {
+                    expr_hash = send(Some(expr_hash), "merge", vec![value.clone()], None, true);
+                }
+                _ => {
+                    let single = Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Hash { entries: vec![(k.clone(), v.clone())], kwargs: false },
+                    );
+                    expr_hash = send(Some(expr_hash), "merge", vec![single], None, true);
+                }
+            }
+        }
+        return vec![
+            InterpPart::Text { value: "<button".to_string() },
+            InterpPart::Expr { expr: view_helpers_call("render_attrs", vec![expr_hash]) },
+            InterpPart::Text { value: ">".to_string() },
+        ];
+    }
     for (k, v) in opts {
         let slot = key_of(k).and_then(|name| {
             merged.iter().position(|(mk, _)| key_of(mk).as_deref() == Some(name.as_str()))
@@ -2934,6 +2964,8 @@ fn emit_button(
             } else {
                 parts.push(InterpPart::Expr { expr: to_s(inner.clone()) });
             }
+        } else if let Some(safe) = super::walker::safe_buffer_value(t, ctx) {
+            parts.push(InterpPart::Expr { expr: to_s(safe) });
         } else {
             parts.push(InterpPart::Expr {
                 expr: view_helpers_call("html_escape", vec![to_s(t.clone())]),
@@ -3408,6 +3440,15 @@ fn split_args(args: &[Expr], flatten: bool) -> (Vec<&Expr>, Vec<(Expr, Expr)>) {
                 for (k, v) in entries {
                     opts.push((k.clone(), v.clone()));
                 }
+            }
+            ExprNode::KeywordSplat { .. } => {
+                opts.push((a.clone(), super::nil_lit()));
+            }
+            _ if a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                opts.push((
+                    Expr::new(a.span, ExprNode::KeywordSplat { value: a.clone() }),
+                    super::nil_lit(),
+                ));
             }
             _ => match merged_opts(a).filter(|_| flatten) {
                 Some(entries) => opts.extend(entries),

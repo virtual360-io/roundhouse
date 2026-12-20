@@ -4360,8 +4360,29 @@ fn reconcile_controller_helper_methods(app: &mut App) {
             .or_default()
             .extend(crate::lower::controller_to_library::controller_helper_method_names(controller));
     }
-    app.helper_method_index
-        .retain(|name, owner| still_pure.get(owner).is_none_or(|names| names.contains(name)));
+    // A controller `helper_method` overridden in another controller subclass
+    // (e.g. `ApplicationController#vloops_area?` returning false and subclass
+    // overrides returning true) is polymorphic per request and cannot collapse
+    // into a single static `<OwnerController>.<name>` class-side clone. Drop it
+    // from `helper_method_index` so views dispatch to the active controller.
+    let controller_names: HashSet<&crate::ident::ClassId> =
+        app.controllers.iter().map(|c| &c.name).collect();
+    let mut def_counts: HashMap<Symbol, usize> = HashMap::default();
+    for controller in &app.controllers {
+        let mut seen: HashSet<&Symbol> = HashSet::default();
+        for item in &controller.body {
+            let crate::dialect::ControllerBodyItem::Action { action, .. } = item else { continue };
+            if seen.insert(&action.name) {
+                *def_counts.entry(action.name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    app.helper_method_index.retain(|name, owner| {
+        if controller_names.contains(owner) && def_counts.get(name).copied().unwrap_or(0) > 1 {
+            return false;
+        }
+        still_pure.get(owner).is_none_or(|names| names.contains(name))
+    });
 }
 
 /// Each test module's own classes, appended to the app's library classes

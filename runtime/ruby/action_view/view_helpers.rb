@@ -417,6 +417,29 @@ module ActionView
       to_query_pairs(params, "")
     end
 
+    # Route helper query+fragment suffix (`?a=1#anchor`): extracts `:anchor`
+    # into a `#fragment` instead of encoding it as `?anchor=…`. The ruby family
+    # reopens this in `hash_to_query.rb` to also handle String `"anchor"` keys
+    # and `escape_segment`.
+    def self.route_query_suffix(params)
+      query = to_query(params)
+      return "" if query.empty?
+      anchor = ""
+      kept = [""]
+      kept.pop
+      query.split("&").each do |part|
+        if part.start_with?("anchor=")
+          anchor = part[7, part.length - 7].to_s
+        elsif part == "anchor"
+          anchor = ""
+        else
+          kept << part
+        end
+      end
+      out = kept.empty? ? "" : "?" + kept.join("&")
+      anchor.empty? ? out : out + "#" + anchor
+    end
+
     # `NilClass#to_query` is the bare key, no `=`.
     def self.to_query_value(name, value)
       value.nil? ? url_encode(name) : "#{url_encode(name)}=#{url_encode(value.to_s)}"

@@ -33,6 +33,7 @@ require "erb"
 # its bundled `packages/bigdecimal`, required per file by the BUNDLED
 # table in src/project.rs.
 require "bigdecimal"
+require "rubygems/package"
 
 require_relative "runtime/sqlite_adapter"
 # Db primitive surface — backs the lowerer-emitted `_adapter_*`

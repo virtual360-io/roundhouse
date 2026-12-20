@@ -2848,7 +2848,7 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if names.len() > 2 || names.iter().any(|name| name != "_" && name != "params" && name != "request" && name != "req") {
+    if names.len() > 2 || names.iter().any(|name| !name.starts_with('_') && name != "params" && name != "request" && name != "req") {
         return None;
     }
     let body = block.body()?;

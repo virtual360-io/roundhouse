@@ -46,6 +46,24 @@ module ActionView
       pairs.join("&")
     end
 
+    # Rails route-helper query+fragment suffix (`?a=1#anchor`): lifts `:anchor` /
+    # `"anchor"` out of query parameters and appends `#<fragment>` after `?query`.
+    def self.route_query_suffix(params)
+      return "" unless params.is_a?(Hash) && !params.empty?
+      anchor = ""
+      rest = {}
+      params.each do |k, v|
+        if k == :anchor || k == "anchor"
+          anchor = v.nil? ? "" : v.to_s
+        else
+          rest[k] = v
+        end
+      end
+      query = to_route_query(rest)
+      out = query.empty? ? "" : "?#{query}"
+      anchor.empty? ? out : "#{out}##{escape_segment(anchor)}"
+    end
+
     def self.to_query_value(name, value)
       case value
       when Hash

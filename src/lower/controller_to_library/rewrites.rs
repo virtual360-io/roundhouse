@@ -213,6 +213,89 @@ pub(super) fn rewrite_render_to_views(
     } else {
         expr
     };
+    // Dynamic positional template (`render template, status: :unprocessable_entity`
+    // in a controller helper such as `def form_error(error, template)`): expand to
+    // a `case template.to_s` over this controller's own action templates, with the
+    // original call as the `else` fallback so a variable holding an already-rendered
+    // HTML body string still passes through untouched.
+    let dynamic_expanded;
+    let expr = if has_own_module {
+        let mut own_templates: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (mod_name, stem) in view_ivars.keys() {
+            if mod_name == &module_name_owned
+                && !stem.starts_with('_')
+                && !stem.ends_with("_turbo_stream")
+                && !stem.ends_with("_json")
+                && !stem.ends_with("_svg")
+                && !stem.ends_with("_js")
+                && !stem.ends_with("_css")
+                && !stem.ends_with("_md")
+                && !stem.ends_with("_rss")
+                && !stem.ends_with("_atom")
+                && !stem.ends_with("_xml")
+            {
+                own_templates.insert(stem.as_str());
+            }
+        }
+        if !own_templates.is_empty() {
+            dynamic_expanded = map_expr(expr, &|e| match &*e.node {
+                ExprNode::Send { recv: None, method, args, block: None, .. }
+                    if method.as_str() == "render"
+                        && !args.is_empty()
+                        && matches!(&*args[0].node, ExprNode::Var { .. }) =>
+                {
+                    let scrutinee = Expr::new(
+                        e.span,
+                        ExprNode::Send {
+                            recv: Some(args[0].clone()),
+                            method: Symbol::from("to_s"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    );
+                    let mut arms: Vec<crate::expr::Arm> = own_templates
+                        .iter()
+                        .map(|stem| {
+                            let mut arm_args = vec![Expr::new(
+                                e.span,
+                                ExprNode::Lit { value: Literal::Sym { value: Symbol::from(*stem) } },
+                            )];
+                            arm_args.extend(args.iter().skip(1).cloned());
+                            crate::expr::Arm {
+                                pattern: crate::expr::Pattern::Lit {
+                                    value: Literal::Str { value: (*stem).to_string() },
+                                },
+                                guard: None,
+                                body: Expr::new(
+                                    e.span,
+                                    ExprNode::Send {
+                                        recv: None,
+                                        method: method.clone(),
+                                        args: arm_args,
+                                        block: None,
+                                        parenthesized: true,
+                                    },
+                                ),
+                            }
+                        })
+                        .collect();
+                    arms.push(crate::expr::Arm {
+                        pattern: crate::expr::Pattern::Wildcard,
+                        guard: None,
+                        body: e.clone(),
+                    });
+                    Some(Expr::new(e.span, ExprNode::Case { scrutinee, arms }))
+                }
+                _ => None,
+            });
+            &dynamic_expanded
+        } else {
+            expr
+        }
+    } else {
+        expr
+    };
     map_expr(expr, &|e| match &*e.node {
         ExprNode::Send { recv: None, method, args, block, .. }
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
@@ -1957,7 +2040,7 @@ fn match_params_helper<'a>(
     params_specs: &'a ParamsSpecs,
 ) -> Option<&'a ParamsSpec> {
     if let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*arg.node {
-        if matches!(method.as_str(), "except" | "compact") {
+        if matches!(method.as_str(), "except" | "slice" | "compact") {
             return match_params_helper(recv, helper_specs, params_specs);
         }
         if method.as_str() == "from_raw" {

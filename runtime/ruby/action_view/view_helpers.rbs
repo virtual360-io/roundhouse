@@ -68,6 +68,7 @@ module ActionView
     def self.jbuilder_fragment_read: (String key) -> String?
     def self.jbuilder_fragment_write: (String key, String value) -> String
     def self.to_query: (Hash[Symbol, untyped] params) -> String
+    def self.route_query_suffix: (Hash[Symbol, untyped] params) -> String
     def self.to_query_pairs: (Hash[Symbol, untyped] params, String namespace) -> String
     def self.to_query_value: (String name, untyped value) -> String
     def self.to_route_query: (Hash[Symbol, untyped] params) -> String

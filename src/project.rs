@@ -13139,6 +13139,14 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     if js.exists() {
         walk_dir_into(&js, "app/javascript/", &mut files)?;
     }
+    // Verbatim `lib/` source tree: `SOURCE_FILE_PATH` rewrites `__dir__` inside
+    // transpiled `lib/*.rb` files back to `<out>/lib/...` so code that reads
+    // sibling source or template files from disk (e.g. `File.read(File.expand_path("sub/file.rb", __dir__))`)
+    // finds the original files at the emitted root.
+    let raw_lib = fixture.join("lib");
+    if raw_lib.exists() {
+        walk_dir_into(&raw_lib, "lib/", &mut files)?;
+    }
     // importmap-rails' OTHER source root, and one the blog fixture does
     // not have — which is why it went missing until an app that uses it
     // was emitted. campfire vendors trix, highlight.js, `@rails/request.js`

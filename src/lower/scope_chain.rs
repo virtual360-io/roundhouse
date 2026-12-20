@@ -332,11 +332,26 @@ pub struct UserMethodReturns {
     /// Scopes whose body answers something OTHER than a relation (see
     /// [`non_relation_scopes`]). A call to one ends the chain's model.
     pub non_relation_scopes: HashSet<(ClassId, Symbol)>,
+    /// Instance method names declared on non-AR library classes (`CardListColumns#shown`,
+    /// `EpicList#shown`). Used to prevent `sole_scope_owner` from mistaking an
+    /// untyped non-AR collection method for a uniquely-named model scope.
+    pub non_ar_instance_methods: HashSet<Symbol>,
 }
 
 impl UserMethodReturns {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_non_ar_classes(mut self, classes: &[crate::dialect::LibraryClass]) -> Self {
+        for lc in classes {
+            for m in &lc.methods {
+                if m.receiver == crate::dialect::MethodReceiver::Instance {
+                    self.non_ar_instance_methods.insert(m.name.clone());
+                }
+            }
+        }
+        self
     }
 
     /// The model whose source `def self.<method>` a call on `model`
@@ -6898,9 +6913,13 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
             // which is the hazard `counted_terminal`'s own note names.
             if let Some(counted) = counted_terminal(&method, &args, block.as_ref()) {
                 // A scope proved to answer something else (a `Page`)
-                // names no relation, wherever it sits.
+                // names no relation, wherever it sits. Likewise, a method name
+                // also declared on a non-AR library class (e.g. `EpicList#shown`
+                // colliding with `LoopAlert.shown`) cannot assume an untyped
+                // receiver is a Relation.
                 let names_a_scope = matches!(&*r.node, ExprNode::Send { method: rname, .. }
-                    if ctx.sole_scope_owner(rname).is_some_and(|owner| ctx.scope_keeps_relation(owner, rname)));
+                    if !ctx.user_returns.non_ar_instance_methods.contains(rname)
+                        && ctx.sole_scope_owner(rname).is_some_and(|owner| ctx.scope_keeps_relation(owner, rname)));
                 if names_a_scope {
                     *expr = put(span, Some(r), counted, args, block, parenthesized);
                     return None;

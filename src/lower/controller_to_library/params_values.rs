@@ -84,6 +84,24 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   def to_h
     self.__rh_values.dup
   end
+
+  def to_hash
+    self.to_h
+  end
+
+  def slice(*keys)
+    wanted = {{}}
+    i = 0
+    while i < keys.length
+      wanted[keys[i].to_s] = true
+      i = i + 1
+    end
+    values = {{}}
+    self.__rh_values.each do |key, value|
+      values[key] = value if wanted.key?(key)
+    end
+    {owner}.__rh_copy(values)
+  end
 "#);
     let mut signatures = format!(r#"class {owner}
   def initialize: () -> void
@@ -94,6 +112,8 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
   def self.__rh_copy: (Hash[String, Roundhouse::ParamValue]) -> {owner}
   def []: (String | Symbol) -> Roundhouse::ParamValue
   def to_h: () -> Hash[String, Roundhouse::ParamValue]
+  def to_hash: () -> Hash[String, Roundhouse::ParamValue]
+  def slice: (*(String | Symbol)) -> {owner}
 "#);
     for method in ["key?", "has_key?", "include?"] {
         if spec.preserve_nil_index || spec.lookup_methods.contains(&Symbol::from(method)) {

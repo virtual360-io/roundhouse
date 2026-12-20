@@ -22,6 +22,12 @@ use super::{lit_str, send, view_helpers_call};
 /// `build_tag_values` does.
 pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr)]) {
     for (k, v) in opts {
+        if let ExprNode::KeywordSplat { value } = &*k.node {
+            parts.push(InterpPart::Expr {
+                expr: view_helpers_call("render_attrs", vec![value.clone()]),
+            });
+            continue;
+        }
         let key_str: &str = match &*k.node {
             ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
             ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),

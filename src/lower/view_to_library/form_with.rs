@@ -288,10 +288,26 @@ fn emit_form_inline(
         ));
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
-    let form_param = params
-        .first()
-        .cloned()
-        .unwrap_or_else(|| Symbol::from("form"));
+    let form_param = params.first().cloned().unwrap_or_else(|| {
+        // Parameterless `form_with ... do ... end` must not shadow an existing
+        // template local or `@ivar` parameter (e.g. `@form` -> `form`).
+        let collides = |cand: &str| {
+            ctx.locals.iter().any(|l| l == cand)
+                || ctx.ivar_params.iter().any(|l| l == cand)
+                || ctx.assigned_locals.iter().any(|l| l == cand)
+        };
+        if !collides("form") {
+            Symbol::from("form")
+        } else {
+            let mut name = "__rh_form".to_string();
+            let mut n = 1usize;
+            while collides(&name) {
+                name = format!("__rh_form_{n}");
+                n += 1;
+            }
+            Symbol::from(name)
+        }
+    });
 
     // A form_for record is often a helper (Devise's `resource`), which a local of its name would not call.
     let record_local = find_kwarg_local_name(args).filter(|name| form_for.is_none() || ctx.locals.iter().any(|l| l == name));
@@ -999,13 +1015,25 @@ pub(super) fn emit_tag_builder_inline(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     }
 
-    // The builder's attributes come from the (single) trailing opts hash.
+    // The builder's attributes come from trailing opts hashes and keyword splats (`**attrs`).
     let mut opts: Vec<(Expr, Expr)> = Vec::new();
     for arg in args {
-        if let ExprNode::Hash { entries, .. } = &*arg.node {
-            for (k, v) in entries {
-                opts.push((k.clone(), v.clone()));
+        match &*arg.node {
+            ExprNode::Hash { entries, .. } => {
+                for (k, v) in entries {
+                    opts.push((k.clone(), v.clone()));
+                }
             }
+            ExprNode::KeywordSplat { .. } => {
+                opts.push((arg.clone(), super::nil_lit()));
+            }
+            _ if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                opts.push((
+                    Expr::new(arg.span, ExprNode::KeywordSplat { value: arg.clone() }),
+                    super::nil_lit(),
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -1037,6 +1065,15 @@ pub(super) fn emit_tag_builder_void_or_content(
                 for (k, v) in entries {
                     opts.push((k.clone(), v.clone()));
                 }
+            }
+            ExprNode::KeywordSplat { .. } => {
+                opts.push((arg.clone(), super::nil_lit()));
+            }
+            _ if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                opts.push((
+                    Expr::new(arg.span, ExprNode::KeywordSplat { value: arg.clone() }),
+                    super::nil_lit(),
+                ));
             }
             _ if content.is_none() => content = Some(arg.clone()),
             _ => {}
@@ -1102,7 +1139,18 @@ fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], ctx: &ViewCtx) ->
     parts.push(InterpPart::Text { value: format!("<{element}") });
     let rewritten: Vec<(Expr, Expr)> = opts
         .iter()
-        .map(|(k, v)| (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx)))
+        .map(|(k, v)| match &*k.node {
+            ExprNode::KeywordSplat { value } => (
+                Expr::new(
+                    k.span,
+                    ExprNode::KeywordSplat {
+                        value: rewrite_helpers_in_expr(value, ctx),
+                    },
+                ),
+                v.clone(),
+            ),
+            _ => (k.clone(), rewrite_helpers_in_expr(&simplify_opts_value(k, v), ctx)),
+        })
         .collect();
     super::attr_parts::append_attr_parts(&mut parts, &rewritten);
     parts.push(InterpPart::Text { value: ">".to_string() });
@@ -1119,6 +1167,13 @@ fn emit_open_builder_tag(element: &str, opts: &[(Expr, Expr)], ctx: &ViewCtx) ->
 fn route_helperize(url: Expr, route_helpers: &impl Fn() -> Expr, ctx: &ViewCtx) -> Expr {
     if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*url.node {
         let m = method.as_str();
+        // A view local variable (`type_path`) or app helper (`memory_tab_path`)
+        // shadows `RouteHelpers`: leave it for normal local / helper resolution.
+        if (args.is_empty() && (ctx.locals.iter().any(|l| l == m) || ctx.assigned_locals.iter().any(|l| l == m)))
+            || ctx.app_helper_names.contains(m)
+        {
+            return rewrite_helpers_in_expr(&url, ctx);
+        }
         // A record local in segment position projects to its id, the
         // same `rewrite_path_arg` every other url-position helper call
         // goes through. `form_with model: @bot, url: account_bot_path(@bot)`

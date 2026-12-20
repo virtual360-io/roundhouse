@@ -65,6 +65,8 @@ module Params
       mode = modes.fetch(key, "hash")
       if mode == "scalars"
         filtered[key] = sub.fetch(key, nil) if Params.scalar_list_provided(sub, key)
+      elsif mode == "scalar_or_list"
+        filtered[key] = Params.scalar_or_list(sub, key) if Params.scalar_or_list_provided(sub, key)
       else
         value = Params.nested(sub, key, allowed, mode)
         filtered[key] = value unless value.nil?
@@ -386,6 +388,27 @@ module Params
     return false unless sub.key?(key)
     value = sub.fetch(key, nil)
     value.is_a?(Array) && Params.scalars_only(value)
+  end
+
+  # When a key is permitted as BOTH scalar and array (`permit(:k, k: [])`),
+  # accept either a scalar value or an array of scalars.
+  def self.scalar_or_list(sub, key)
+    return nil unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    if value.is_a?(Array)
+      return nil unless Params.scalars_only(value)
+      Params.scalar_list(sub, key)
+    elsif value.is_a?(Hash) || value.nil?
+      nil
+    else
+      value.to_s
+    end
+  end
+
+  def self.scalar_or_list_provided(sub, key)
+    return false unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    value.is_a?(Array) ? Params.scalars_only(value) : !value.is_a?(Hash)
   end
 
   def self.nested_provided(sub, key, allowed, mode)
