@@ -450,9 +450,10 @@ if defined?(RouteHelpers)
       ((name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)) || super
     end
   end
+  mod_name = Module.instance_method(:name)
   ObjectSpace.each_object(Module) do |mod|
     next if mod.is_a?(Class)
-    mname = mod.name
+    mname = mod_name.bind_call(mod)
     next unless mname && mname.end_with?("Helper") &&
       !mname.start_with?("ActionView::", "ActionController::", "ActiveSupport::", "ActiveRecord::")
     mod.extend(rh_helper_routes)
