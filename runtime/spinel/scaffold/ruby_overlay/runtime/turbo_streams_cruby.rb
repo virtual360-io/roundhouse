@@ -20,7 +20,15 @@ module Turbo
         return html.to_s unless html.nil?
         return content.to_s unless content.nil?
         if rendering && !rendering.empty? && defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:render_view_dynamic)
-          return ActionView::ViewHelpers.render_view_dynamic(**rendering).to_s
+          # Broadcasts render out-of-band (like Rails' ApplicationController.render),
+          # never inheriting instance variables from whatever controller last ran.
+          prev_ctrl = defined?(ActionController::Current) ? ActionController::Current.controller : nil
+          ActionController::Current.controller = nil if defined?(ActionController::Current)
+          begin
+            return ActionView::ViewHelpers.render_view_dynamic(**rendering).to_s
+          ensure
+            ActionController::Current.controller = prev_ctrl if defined?(ActionController::Current)
+          end
         end
         ""
       end
