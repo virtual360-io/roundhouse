@@ -226,6 +226,73 @@ module ActionView
         @template.collection_select(@object_name, method, collection, value_method, text_method, objectify_options(options), @default_html_options.merge(html_options))
       end
 
+      # Item builder yielded by `FormBuilder#collection_check_boxes`.
+      class CollectionCheckBoxBuilder
+        attr_reader :object, :text, :value
+
+        def initialize(form_builder, method, object, value, text, checked, html_options)
+          @form_builder = form_builder
+          @method = method
+          @object = object
+          @value = value
+          @text = text
+          @checked = checked
+          @html_options = html_options
+        end
+
+        def check_box(extra_html_options = {})
+          merged = @html_options.merge(FormBuilder.stringify(extra_html_options))
+          opts = {
+            "type" => "checkbox",
+            "value" => @value.to_s,
+            "name" => @form_builder.field_name(@method, multiple: true),
+            "id" => @form_builder.field_id(@method, @value.to_s.downcase.gsub(/\s+/, "_").gsub(/[^-\w]/, ""))
+          }
+          opts["checked"] = "checked" if @checked
+          opts.merge!(merged)
+          "<input#{ActionView::ViewHelpers.render_attrs(FormBuilder.tag_options(opts))} />".html_safe
+        end
+
+        def label(extra_html_options = {}, &block)
+          for_id = @form_builder.field_id(@method, @value.to_s.downcase.gsub(/\s+/, "_").gsub(/[^-\w]/, ""))
+          opts = { "for" => for_id }.merge(FormBuilder.stringify(extra_html_options))
+          content = block ? block.call : @text.to_s
+          FormBuilder.tag_html(:label, content, opts)
+        end
+      end
+
+      def collection_check_boxes(method, collection, value_method, text_method, options = {}, html_options = {}, &block)
+        opts = FormBuilder.stringify(options)
+        base_html = FormBuilder.stringify(@default_html_options.merge(html_options || {}))
+        include_hidden = opts.key?("include_hidden") ? opts["include_hidden"] : true
+        selected = if opts.key?("checked")
+          Array(opts["checked"])
+        elsif @object && @object.respond_to?(method)
+          Array(@object.public_send(method))
+        else
+          []
+        end
+        selected_strings = selected.map(&:to_s)
+
+        out = +""
+        if include_hidden
+          hidden_name = field_name(method, multiple: true)
+          out << "<input type=\"hidden\" name=\"#{ActionView::ViewHelpers.html_escape(hidden_name)}\" value=\"\" autocomplete=\"off\" />"
+        end
+        Array(collection).each do |item|
+          val = value_method.respond_to?(:call) ? value_method.call(item) : item.public_send(value_method)
+          txt = text_method.respond_to?(:call) ? text_method.call(item) : item.public_send(text_method)
+          is_checked = selected.include?(val) || selected_strings.include?(val.to_s)
+          builder = CollectionCheckBoxBuilder.new(self, method, item, val, txt, is_checked, base_html)
+          if block
+            out << yield(builder).to_s
+          else
+            out << builder.check_box << builder.label
+          end
+        end
+        out.html_safe
+      end
+
       def label(method, text = nil, options = {}, &block)
         @template.label(@object_name, method, text, objectify_options(options), &block)
       end

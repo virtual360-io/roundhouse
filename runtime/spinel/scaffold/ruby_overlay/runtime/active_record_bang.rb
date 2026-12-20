@@ -611,14 +611,43 @@ module ActiveRecord
       self[key]
     end
 
-    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp
-    # strings into zoned `Time` objects, matching `#slice` and column readers.
-    def attribute_in_database(name)
-      val = attribute_was(name.to_s)
-      if val.is_a?(String) && self.class.schema_time_columns.include?(name.to_sym)
+    # Parse stored String values for temporal (`Time` / `Date`) columns when
+    # returned by Dirty readers (`attribute_in_database`, `attribute_before_last_save`,
+    # `attribute_previously_was`, `saved_change_to_attribute`), matching column readers.
+    def _cast_dirty_temporal(name, val)
+      return val unless val.is_a?(String)
+      sym = name.to_sym
+      if self.class.schema_time_columns.include?(sym)
         ActiveSupport.present_db(ActiveSupport.parse_db_time(val))
+      elsif self.class.respond_to?(:schema_date_columns) && self.class.schema_date_columns.include?(sym)
+        ActiveSupport.parse_db_date(val)
       else
         val
+      end
+    end
+    private :_cast_dirty_temporal
+
+    # Rails' `attribute_in_database`: parse temporal columns' stored timestamp/date
+    # strings into zoned `Time` / `Date` objects, matching `#slice` and column readers.
+    def attribute_in_database(name)
+      _cast_dirty_temporal(name, attribute_was(name.to_s))
+    end
+
+    if method_defined?(:attribute_previously_was)
+      alias_method :_shared_attribute_previously_was, :attribute_previously_was
+
+      def attribute_previously_was(name)
+        _cast_dirty_temporal(name, _shared_attribute_previously_was(name.to_s))
+      end
+    end
+
+    if method_defined?(:saved_change_to_attribute)
+      alias_method :_shared_saved_change_to_attribute, :saved_change_to_attribute
+
+      def saved_change_to_attribute(name)
+        pair = _shared_saved_change_to_attribute(name.to_s)
+        return nil if pair.nil?
+        [_cast_dirty_temporal(name, pair[0]), _cast_dirty_temporal(name, pair[1])]
       end
     end
 

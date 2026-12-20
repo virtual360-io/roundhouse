@@ -653,6 +653,50 @@ class TestBase
   remove_method :travel_to, :travel, :travel_back, :freeze_time
   include ActiveSupport::Testing::TimeHelpers
 
+  # Rails' `ActiveSupport::Testing::ErrorReporterAssertions#assert_error_reported`
+  # and `#assert_no_error_reported`.
+  class RoundhouseErrorCollector
+    attr_reader :reports
+
+    def initialize
+      @reports = []
+    end
+
+    def report(error, handled:, severity:, context:, source:)
+      @reports << { error: error, handled: handled, severity: severity, context: context, source: source }
+    end
+  end
+
+  def assert_error_reported(error_class = StandardError, message = nil, &block)
+    collector = RoundhouseErrorCollector.new
+    reporter = defined?(Rails) && Rails.respond_to?(:error) ? Rails.error : ActiveSupport.error_reporter
+    reporter.subscribe(collector)
+    begin
+      yield
+    ensure
+      reporter.unsubscribe(collector)
+    end
+    matched = collector.reports.find { |r| r[:error].is_a?(error_class) }
+    return matched if matched
+    detail = "Expected #{error_class} to be reported, but got #{collector.reports.map { |r| r[:error].class }.inspect}"
+    raise(message ? "#{message}: #{detail}" : detail)
+  end
+
+  def assert_no_error_reported(error_class = Exception, message = nil, &block)
+    collector = RoundhouseErrorCollector.new
+    reporter = defined?(Rails) && Rails.respond_to?(:error) ? Rails.error : ActiveSupport.error_reporter
+    reporter.subscribe(collector)
+    begin
+      yield
+    ensure
+      reporter.unsubscribe(collector)
+    end
+    matched = collector.reports.find { |r| r[:error].is_a?(error_class) }
+    return nil unless matched
+    detail = "Expected no #{error_class} to be reported, but #{matched[:error].class}: #{matched[:error].message} was reported"
+    raise(message ? "#{message}: #{detail}" : detail)
+  end
+
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
@@ -763,6 +807,72 @@ module ActionView
       )
       @rh_nokogiri_doc = nil if instance_variable_defined?(:@rh_nokogiri_doc)
       html
+    end
+  end
+end
+
+# CRuby `assert_redirected_to` parity: supports Regexp expectations and
+# Rails' optional 2nd failure-message String argument while retaining the
+# hand-written 2nd ActionResponse form (`assert_redirected_to "/x", res`).
+module RoundhouseRedirectAssertions
+  def assert_redirected_to(expected_path, response_or_message = nil)
+    if response_or_message.respond_to?(:redirect?)
+      response = response_or_message
+      message = nil
+    else
+      response = @__response
+      message = response_or_message
+    end
+    unless response.redirect?
+      detail = "expected a redirect, got status=#{response.status} location=#{response.location.inspect}"
+      raise(message ? "#{message}: #{detail}" : detail)
+    end
+    raw_location = response.location.to_s
+    actual = redirection_url_for_assertion(raw_location)
+    matched = if expected_path.is_a?(Regexp)
+      raw_location.match?(expected_path) || actual.match?(expected_path)
+    else
+      redirection_url_for_assertion(expected_path.to_s) == actual
+    end
+    unless matched
+      detail = "expected redirect to #{expected_path.inspect}, got #{response.location.inspect}"
+      raise(message ? "#{message}: #{detail}" : detail)
+    end
+  end
+end
+
+module RequestDispatch
+  prepend RoundhouseRedirectAssertions
+end
+
+# CRuby `ActionCable::Connection::TestCase#connect` parity: accepts optional
+# path, `headers:`, `params:`, `cookies:`, and `session:` keyword arguments.
+if defined?(ActionCable::Connection::TestCase)
+  module ActionCable
+    module Connection
+      class TestCase
+        def connect(path = "/cable", headers: {}, params: {}, cookies: nil, session: nil)
+          jar = cookies || self.cookies
+          sock = ActionCable::Connection::TestSocket.new(
+            ActionCable::Connection::TestSocket.build_request(path.to_s, cookies: jar)
+          )
+          @__socket = sock
+          conn = ActionCable::Connection.build(jar)
+          env = {}
+          headers.each { |k, v| env[k.to_s] = v } if headers.is_a?(Hash)
+          req = ActionDispatch::Request.new(env, params.is_a?(Hash) ? params : {})
+          if session.is_a?(Hash)
+            sess = ActionDispatch::Session.new
+            session.each { |k, v| sess[k.to_s] = v }
+            req.session = sess
+          end
+          conn.request = req if conn.respond_to?(:request=)
+          conn.transport = sock
+          conn.connect
+          @__connection = conn
+          nil
+        end
+      end
     end
   end
 end

@@ -317,8 +317,8 @@ class Time
   end
 end
 
-# Rails' `Time#in_time_zone(zone = Time.zone)` for dynamic/untyped Time values
-# (e.g. Data/Struct fields or plucked timestamps passed into helpers).
+# Rails' `Time#in_time_zone(zone = Time.zone)` and `Time#time_zone` for
+# dynamic/untyped Time values (e.g. Data/Struct fields or plucked timestamps).
 class Time
   unless method_defined?(:in_time_zone)
     def in_time_zone(zone = nil)
@@ -331,6 +331,35 @@ class Time
         zone.to_s
       end
       ActiveSupport.in_time_zone(self, zone_name)
+    end
+  end
+
+  unless method_defined?(:time_zone)
+    def time_zone
+      name = instance_variable_defined?(:@__rh_time_zone_name) ? @__rh_time_zone_name : nil
+      if name.nil? && ActiveSupport.respond_to?(:current_zone)
+        cur = ActiveSupport.current_zone
+        name = cur.name unless cur.nil?
+      end
+      ActiveSupport::TimeZone.lookup(name || "UTC") || ActiveSupport::TimeZone.lookup("UTC")
+    end
+  end
+end
+
+class Date
+  unless method_defined?(:in_time_zone)
+    def in_time_zone(zone = :__rh_current_zone)
+      return to_time if zone.nil?
+      tz = if zone == :__rh_current_zone
+        cur = ActiveSupport.respond_to?(:current_zone) ? ActiveSupport.current_zone : nil
+        ActiveSupport::TimeZone.lookup(cur ? cur.name : "UTC")
+      elsif zone.is_a?(ActiveSupport::TimeZone)
+        zone
+      else
+        ActiveSupport::TimeZone.lookup(zone.to_s)
+      end
+      raise ArgumentError, "Invalid Timezone: #{zone}" if tz.nil?
+      tz.local(year, month, day, 0, 0, 0)
     end
   end
 end

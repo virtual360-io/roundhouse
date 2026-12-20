@@ -3099,7 +3099,7 @@ module RequestDispatch
           # raw body or fails parameter parsing.
         end
       end
-    else
+    elsif !params.nil?
       params.each do |k, v|
         key = k.to_s
         if v.is_a?(Hash)
@@ -3409,7 +3409,14 @@ module RequestDispatch
   # left as it is. The one rule the corpus exercises: campfire's
   # direct-upload test PUTs bytes under a `"Content-Type"` header.
   def env_key(name)
-    return name if name == name.upcase && !name.include?("-")
+    if name == name.upcase && !name.include?("-") && (
+         name.start_with?("HTTP_") || name.start_with?("REQUEST_") || name.start_with?("PATH_") ||
+         name.start_with?("QUERY_") || name.start_with?("SCRIPT_") || name.start_with?("SERVER_") ||
+         name.start_with?("REMOTE_") || name.start_with?("RACK_") || name.start_with?("ACTION_DISPATCH") ||
+         name.start_with?("ORIGINAL_") || name == "CONTENT_TYPE" || name == "CONTENT_LENGTH" || name == "HTTPS"
+       )
+      return name
+    end
     key = name.upcase.tr("-", "_")
     key == "CONTENT_TYPE" || key == "CONTENT_LENGTH" ? key : "HTTP_" + key
   end

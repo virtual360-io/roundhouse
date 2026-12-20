@@ -915,6 +915,74 @@ module ActionController
       id_attr = (out.key?("id") || id.empty?) ? "" : %( id="#{html_escape(id)}")
       "<textarea#{render_attrs(out)}#{name_attr}#{id_attr}>\n#{body}</textarea>"
     end
+
+    # Block-form `link_to(url, html_options = {}) { ... }` parity on CRuby:
+    # when a block is passed, the first argument is the href and the second
+    # is the html_options hash; the block's result becomes the link body.
+    class << self
+      alias_method :_rh_shared_link_to, :link_to
+    end
+
+    def self.link_to(text_or_href = nil, href_or_opts = nil, opts = EMPTY_HTML_OPTS, &block)
+      if block_given?
+        href = url_for(text_or_href).to_s
+        given = href_or_opts.is_a?(Hash) ? href_or_opts : EMPTY_HTML_OPTS
+        attrs = render_attrs(given)
+        attrs = "#{attrs} href=\"#{html_escape(href)}\"" unless given.key?(:href) || given.key?("href")
+        body = yield.to_s
+        "<a#{attrs}>#{html_escape(body)}</a>".html_safe
+      else
+        _rh_shared_link_to(text_or_href, href_or_opts, opts)
+      end
+    end
+  end
+end
+
+module ActiveSupport
+  if respond_to?(:present_in_zone)
+    class << self
+      alias_method :_rh_shared_present_in_zone, :present_in_zone
+
+      def present_in_zone(t, zone)
+        out = _rh_shared_present_in_zone(t, zone)
+        out.instance_variable_set(:@__rh_time_zone_name, zone.name) unless out.frozen?
+        out
+      end
+    end
+  end
+
+  if const_defined?(:TimeZone)
+    class TimeZone
+      # Rails' `ActiveSupport::TimeZone#local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)`:
+      # resolves a civil wall-clock tuple in this zone and tags the resulting
+      # `Time` with `@__rh_time_zone_name` so `t.time_zone` round-trips.
+      def local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)
+        whole_sec = sec.to_i
+        nsec = (((sec - whole_sec) * 1_000_000_000) + (usec.to_f * 1_000)).round
+        out = ActiveSupport.use_zone(@name) do
+          ActiveSupport.local_time(year, month, day, hour, min, whole_sec, nsec)
+        end
+        out.instance_variable_set(:@__rh_time_zone_name, @name) unless out.frozen?
+        out
+      end
+    end
+  end
+
+  if const_defined?(:Inflector) && Inflector.respond_to?(:transliterate)
+    module Inflector
+      class << self
+        alias_method :_rh_shared_transliterate, :transliterate
+
+        # Normalize NFD combining marks (e.g. "c\u0327") to NFC ("ç") before
+        # ASCII transliteration so decomposed diacritics map cleanly instead of
+        # leaving "?" placeholders.
+        def transliterate(string, replacement = "?")
+          normalized = string.to_s
+          normalized = normalized.unicode_normalize(:nfc) if normalized.encoding == Encoding::UTF_8 && normalized.valid_encoding?
+          _rh_shared_transliterate(normalized, replacement)
+        end
+      end
+    end
   end
 end
 

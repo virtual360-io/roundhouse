@@ -303,8 +303,8 @@ module ActiveRecord
     end
 
     alias_method :rh_shared_find_each, :find_each
-    def find_each(order: :asc, &block)
-      return enum_for(:find_each, order: order) unless block_given?
+    def find_each(start: nil, finish: nil, batch_size: 1000, error_on_ignore: nil, order: :asc, &block)
+      return enum_for(:find_each, start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order) unless block_given?
       rh_shared_find_each(order: order, &block)
     end
 
@@ -379,10 +379,130 @@ module ActiveRecord
     end
 
     alias_method :rh_shared_sum, :sum
+    alias_method :rh_shared_sum_integer, :sum_integer
+
     def sum(*args, &block)
       return to_a.sum(*args, &block) if block
       return to_a.sum if args.empty?
-      rh_shared_sum(*args)
+      expr = args[0]
+      if @groups.length > 0
+        return {} if @null
+        return grouped_sum(expr, false)
+      end
+      rh_shared_sum(expr)
+    end
+
+    def sum_integer(expr)
+      if @groups.length > 0
+        return {} if @null
+        return grouped_sum(expr, true)
+      end
+      rh_shared_sum_integer(expr)
+    end
+
+    def grouped_sum(expr, integer_only)
+      names = []
+      selects = []
+      @groups.each_with_index do |group, index|
+        name = "__rh_group_#{index}"
+        names << name
+        selects << "#{group} AS #{name}"
+      end
+      expr_name = expr.to_s
+      term = expr.is_a?(Symbol) ? aggregate_column(expr_name) : expr_name
+      dist = @distinct && !(expr.is_a?(String) && expr_name.match?(/\bdistinct[\s(]/i)) ? "DISTINCT " : ""
+      selects << "SUM(#{dist}#{term}) AS value"
+      selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
+      scoped = select(selects.join(", "))
+      scoped.clear_ordering
+      rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)
+      grouped = {}
+      rows.each do |row|
+        key_values = []
+        names.each_with_index do |name, index|
+          value = row[name]
+          group = @groups[index]
+          group_column = schema_group_column(group)
+          key_values << (group_column.nil? ? value : cast_schema_value(value, group_column))
+        end
+        key = names.length == 1 ? key_values[0] : key_values
+        raw_val = row["value"]
+        grouped[key] = if integer_only
+          raw_val.nil? ? 0 : raw_val.to_i
+        elsif raw_val.nil?
+          0
+        elsif raw_val.is_a?(Integer)
+          raw_val
+        else
+          raw_val.to_f
+        end
+      end
+      grouped
+    end
+    private :grouped_sum
+
+    # Rails' `unscope(*args)`: accepts positional part symbols and/or `where:`.
+    alias_method :rh_shared_unscope, :unscope
+
+    def unscope(*parts, **kwargs)
+      rel = spawn
+      parts.each do |part|
+        if part.is_a?(Hash)
+          part.each do |k, v|
+            if k.to_sym == :where
+              rel = rel.unscope!(where: v)
+            else
+              rel.send(:unscope_cruby_part!, k.to_sym)
+            end
+          end
+        else
+          rel.send(:unscope_cruby_part!, part.to_sym)
+        end
+      end
+      kwargs.each do |k, v|
+        if k.to_sym == :where
+          rel = rel.unscope!(where: v)
+        else
+          rel.send(:unscope_cruby_part!, k.to_sym)
+        end
+      end
+      rel
+    end
+
+    def unscope_cruby_part!(part)
+      case part
+      when :where, :order, :limit, :offset
+        unscope_part!(part)
+      when :group
+        own_lists
+        @groups = []
+      when :having
+        own_lists
+        @havings = []
+      when :select
+        @select_sql = nil
+      when :distinct
+        @distinct = false
+      when :joins
+        own_lists
+        @joins = []
+      when :includes, :preload, :eager_load
+        own_lists
+        @preloads = [] if defined?(@preloads)
+      when :from
+        @from_sql = nil if defined?(@from_sql)
+      when :lock, :readonly
+        nil
+      else
+        raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{part}'"
+      end
+      self
+    end
+    private :unscope_cruby_part!
+
+    # Rails' `ActiveRecord::Relation#first_or_create!(attributes = nil, &block)`.
+    def first_or_create!(attributes = nil, &block)
+      first || create!(attributes, &block)
     end
 
     def as_json(options = nil)
@@ -1111,6 +1231,108 @@ module ActiveRecord
     def after_commit(work = nil, &block)
       cb = work || block
       ActiveRecord::Base._after_commit(cb) unless cb.nil?
+    end
+
+    # Rails 7.2's `current_transaction.joinable?`.
+    def joinable?
+      depth = Db._txn_depth
+      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
+  end
+
+  class Connection
+    ForeignKeyDefinition = Struct.new(:from_table, :to_table, :column, :primary_key, :on_delete, :on_update) unless const_defined?(:ForeignKeyDefinition)
+
+    def tables
+      select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map { |row| row[0].to_s }
+    end
+
+    def open_transactions
+      Db._txn_depth
+    end
+
+    def query_value(sql)
+      select_value(sql)
+    end
+
+    def quote_table_name(name)
+      "\"#{name.to_s.gsub('"', '""')}\""
+    end
+
+    def quote_column_name(name)
+      "\"#{name.to_s.gsub('"', '""')}\""
+    end
+
+    def update(sql, _name = nil, _binds = [])
+      execute(sql)
+    end
+
+    def insert(sql, _name = nil, _pk = nil, _id_value = nil, _sequence_name = nil, _binds = [])
+      execute(sql)
+      ActiveRecord.adapter.respond_to?(:last_insert_rowid) ? ActiveRecord.adapter.last_insert_rowid : nil
+    end
+
+    def foreign_keys(table)
+      rows = select_rows("PRAGMA foreign_key_list(#{quote(table.to_s)})")
+      rows.map do |row|
+        on_del = normalize_fk_action(row[6])
+        on_upd = normalize_fk_action(row[5])
+        ForeignKeyDefinition.new(table.to_s, row[2].to_s, row[3].to_s, row[4].to_s, on_del, on_upd)
+      end
+    end
+
+    def alter_table(_table_name, *_args, **_options)
+      yield if block_given?
+      nil
+    end
+
+    def add_reference(table, ref_name, type: :integer, foreign_key: false, index: true, null: true, polymorphic: false, **_options)
+      col_name = "#{ref_name}_id"
+      if foreign_key
+        alter_table(table) {}
+      end
+      sql_type = case type.to_sym
+      when :string then "varchar"
+      when :integer, :bigint then "integer"
+      else type.to_s
+      end
+      sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name(col_name)} #{sql_type}"
+      sql << " NOT NULL" if null == false
+      execute(sql)
+      if polymorphic
+        poly_sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name("#{ref_name}_type")} varchar"
+        poly_sql << " NOT NULL" if null == false
+        execute(poly_sql)
+      end
+      if index
+        idx_cols = polymorphic ? ["#{ref_name}_type", col_name] : [col_name]
+        idx_name = "index_#{table}_on_#{ref_name}"
+        execute("CREATE INDEX IF NOT EXISTS #{quote_table_name(idx_name)} ON #{quote_table_name(table)} (#{idx_cols.map { |c| quote_column_name(c) }.join(", ")})")
+      end
+      nil
+    end
+
+    private
+
+    def normalize_fk_action(action)
+      case action.to_s.upcase
+      when "CASCADE" then :cascade
+      when "SET NULL" then :nullify
+      when "RESTRICT" then :restrict
+      else nil
+      end
+    end
+  end
+
+  # Rails' `ActiveRecord::Migration.suppress_messages` / `#suppress_messages`
+  # (used by migration tests to silence DDL log output).
+  class Migration
+    def self.suppress_messages
+      yield
+    end
+
+    def suppress_messages
+      yield
     end
   end
 end
