@@ -44,12 +44,56 @@ use super::send;
 /// `any?`/`empty?`/`none?` keep their collection forms — they're not
 /// written against references in the corpus, and silently nil-testing
 /// them would change real collection semantics.
-pub(super) fn rewrite_predicates(
+pub(super) fn rewrite_predicates_in(cond: &Expr, ctx: &super::ViewCtx) -> Expr {
+    rewrite_predicates_with_models(
+        cond,
+        &ctx.nullable_locals,
+        &ctx.reference_reads,
+        &ctx.nilable_scalar_reads,
+        ctx.app_has_custom_any,
+        &ctx.model_classes,
+    )
+}
+
+fn is_string_or_collection_ty(ty: Option<&crate::ty::Ty>) -> bool {
+    matches!(
+        ty,
+        Some(
+            crate::ty::Ty::Str
+                | crate::ty::Ty::Array { .. }
+                | crate::ty::Ty::Hash { .. }
+                | crate::ty::Ty::Relation { .. }
+        )
+    )
+}
+
+fn is_nil_tested_value_ty(
+    ty: Option<&crate::ty::Ty>,
+    model_classes: &crate::det::HashSet<String>,
+) -> bool {
+    use crate::ty::Ty;
+    let is_scalar_or_model = |t: &Ty| match t {
+        Ty::Int | Ty::Float | Ty::Time | Ty::Date => true,
+        Ty::Class { id, .. } => model_classes.contains(id.0.as_str()),
+        _ => false,
+    };
+    match ty {
+        Some(t) if is_scalar_or_model(t) => true,
+        Some(Ty::Union { variants }) => {
+            variants.iter().any(is_scalar_or_model)
+                && variants.iter().all(|v| matches!(v, Ty::Nil) || is_scalar_or_model(v))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn rewrite_predicates_with_models(
     cond: &Expr,
     nullable: &crate::det::HashSet<String>,
     refs: &crate::det::HashSet<String>,
     nilable_reads: &crate::det::HashSet<String>,
     app_has_custom_any: bool,
+    model_classes: &crate::det::HashSet<String>,
 ) -> Expr {
     let new_node = match &*cond.node {
         ExprNode::Send {
@@ -59,7 +103,14 @@ pub(super) fn rewrite_predicates(
             block: None,
             ..
         } if args.is_empty() => {
-            let rewritten_recv = rewrite_predicates(r, nullable, refs, nilable_reads, app_has_custom_any);
+            let rewritten_recv = rewrite_predicates_with_models(
+                r,
+                nullable,
+                refs,
+                nilable_reads,
+                app_has_custom_any,
+                model_classes,
+            );
             // Bareword references (Rails flash helpers like `notice`) are
             // parsed as `Send { recv: None, method: <name>, args: [] }`
             // until something binds them as Vars; accept either shape.
@@ -88,19 +139,30 @@ pub(super) fn rewrite_predicates(
                 }
                 _ => false,
             };
-            // Record-reference read: an association-reader name or a
-            // foreign-key column (`_id`). See the doc comment.
-            let recv_is_reference = match &*rewritten_recv.node {
-                ExprNode::Send { recv: Some(_), method, args, block: None, .. }
-                    if args.is_empty() =>
-                {
-                    refs.contains(method.as_str()) || method.as_str().ends_with("_id")
-                }
-                ExprNode::Ivar { name } => {
-                    refs.contains(name.as_str()) || name.as_str().ends_with("_id")
-                }
-                _ => false,
-            };
+            // Record-reference read: a receiver statically typed as an AR
+            // model/scalar (or `| Nil`), or an association-reader / `_id`
+            // read through a method, ivar, local var, or bareword send.
+            let recv_is_reference = is_nil_tested_value_ty(rewritten_recv.ty.as_ref(), model_classes)
+                || (!is_string_or_collection_ty(rewritten_recv.ty.as_ref())
+                    && match &*rewritten_recv.node {
+                        ExprNode::Send { recv: Some(_), method, args, block: None, .. }
+                            if args.is_empty() =>
+                        {
+                            refs.contains(method.as_str()) || method.as_str().ends_with("_id")
+                        }
+                        ExprNode::Ivar { name } => {
+                            refs.contains(name.as_str()) || name.as_str().ends_with("_id")
+                        }
+                        ExprNode::Var { name, .. } => {
+                            refs.contains(name.as_str()) || name.as_str().ends_with("_id")
+                        }
+                        ExprNode::Send { recv: None, method, args, block: None, .. }
+                            if args.is_empty() =>
+                        {
+                            refs.contains(method.as_str()) || method.as_str().ends_with("_id")
+                        }
+                        _ => false,
+                    });
             if recv_is_reference && matches!(method.as_str(), "present?" | "blank?") {
                 let nil_call =
                     send(Some(rewritten_recv), "nil?", Vec::new(), None, false);
@@ -284,14 +346,14 @@ pub(super) fn rewrite_predicates(
         ExprNode::BoolOp { op, surface, left, right } => ExprNode::BoolOp {
             op: *op,
             surface: *surface,
-            left: rewrite_predicates(left, nullable, refs, nilable_reads, app_has_custom_any),
-            right: rewrite_predicates(right, nullable, refs, nilable_reads, app_has_custom_any),
+            left: rewrite_predicates_with_models(left, nullable, refs, nilable_reads, app_has_custom_any, model_classes),
+            right: rewrite_predicates_with_models(right, nullable, refs, nilable_reads, app_has_custom_any, model_classes),
         },
         ExprNode::Send { recv, method, args, block, parenthesized } => ExprNode::Send {
-            recv: recv.as_ref().map(|r| rewrite_predicates(r, nullable, refs, nilable_reads, app_has_custom_any)),
+            recv: recv.as_ref().map(|r| rewrite_predicates_with_models(r, nullable, refs, nilable_reads, app_has_custom_any, model_classes)),
             method: method.clone(),
-            args: args.iter().map(|a| rewrite_predicates(a, nullable, refs, nilable_reads, app_has_custom_any)).collect(),
-            block: block.as_ref().map(|b| rewrite_predicates(b, nullable, refs, nilable_reads, app_has_custom_any)),
+            args: args.iter().map(|a| rewrite_predicates_with_models(a, nullable, refs, nilable_reads, app_has_custom_any, model_classes)).collect(),
+            block: block.as_ref().map(|b| rewrite_predicates_with_models(b, nullable, refs, nilable_reads, app_has_custom_any, model_classes)),
             parenthesized: *parenthesized,
         },
         // `list.filter(&:present?)` — ingest expands the symbol-to-proc

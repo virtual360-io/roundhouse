@@ -123,6 +123,7 @@ module ActiveRecord
 
   class Base
     def self.table_exists?: () -> bool
+    def self.ignored_columns: () -> Array[String]
     def self.column_names: () -> Array[String]
     def self.columns: () -> Array[Column]
     def self.columns_hash: () -> Hash[String, Column]

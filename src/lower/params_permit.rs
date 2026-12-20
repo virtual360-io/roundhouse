@@ -308,6 +308,18 @@ fn may_be_parameters(ty: Option<&Ty>) -> bool {
         && variants.iter().all(|v| is_parameters(Some(v)) || matches!(v, Ty::Hash { .. } | Ty::Nil)))
 }
 
+/// A String-keyed request-params Hash (`ActionController::Base#params`,
+/// `ActionDispatch::Request#params`) or a union holding one. A Symbol read or
+/// delete on a variable typed as such lowers through `Params.indifferent_*`,
+/// which accepts both Symbol and String keys cleanly.
+fn holds_request_params_hash(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Hash { key, value }) => **key == Ty::Str && is_param_value(Some(value)),
+        Some(Ty::Union { variants }) => variants.iter().any(|v| holds_request_params_hash(Some(v))),
+        _ => false,
+    }
+}
+
 /// A request's own params, read through `params` (Warden's strategies' `request.params`), which Rails reads by a
 /// Symbol as by its String. Not any `Hash[String, …]` a variable holds: a permitted Symbol-keyed Hash reaches those too.
 fn is_request_params_read(e: &Expr) -> bool {
@@ -1155,8 +1167,8 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     let value_holder = !matches!(&*r.node, ExprNode::Send { method, .. } if method.as_str() == "params");
     // A Symbol (or dynamic key that may be a Symbol at run time) read of a request value that may be Parameters among
     // scalars (Devise's `attributes[:reset_password_token]` over `params.fetch(resource_name, {})`, or
-    // `raw = params[:db_scope]; raw[degree]` where `degree` is a Symbol): Parameters answer by Symbol or String key,
-    // while Strings, Arrays, and non-Symbol keys keep their native indexing semantics.
+    // `raw = params[:db_scope]; raw[degree]` where `degree` is a Symbol, or `Hash[String, ParamValue]`): Parameters
+    // answer by Symbol or String key, while Strings, Arrays, and non-Symbol keys keep their native indexing semantics.
     let may_be_sym_key = |k: &Expr| {
         !matches!(
             &*k.node,
@@ -1167,7 +1179,12 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
     };
     let symbol_read = matches!(method.as_str(), "[]" | "delete")
         && matches!(args.as_slice(), [k] if may_be_sym_key(k));
-    if value_holder && (may_be_parameters(r.ty.as_ref()) || (symbol_read && holds_parameters(r.ty.as_ref()))) && !is_parameters(r.ty.as_ref()) {
+    if value_holder
+        && (may_be_parameters(r.ty.as_ref())
+            || (symbol_read
+                && (holds_parameters(r.ty.as_ref()) || holds_request_params_hash(r.ty.as_ref()))))
+        && !is_parameters(r.ty.as_ref())
+    {
         // Not a literal String or non-Symbol scalar key, which reads alike either way.
         if matches!(method.as_str(), "[]" | "delete") && let [key] = args.as_slice() && may_be_sym_key(key) {
             let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });

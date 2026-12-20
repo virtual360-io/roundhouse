@@ -430,8 +430,11 @@ pub(crate) fn is_effect_free_reader(e: &Expr) -> bool {
         | ExprNode::Ivar { .. }
         | ExprNode::SelfRef
         | ExprNode::Const { .. } => true,
-        ExprNode::Send { recv, args, block: None, .. } if args.is_empty() => {
-            recv.as_ref().map_or(true, is_effect_free_reader)
+        // `reload` hits the database and mutates the receiver's attributes in
+        // place, so re-evaluating `record.reload` would discard writes or run
+        // extra queries (e.g. `record.reload.update!(a: 1, b: 2)`).
+        ExprNode::Send { recv, args, block: None, method, .. } if args.is_empty() => {
+            method.as_str() != "reload" && recv.as_ref().map_or(true, is_effect_free_reader)
         }
         // Indexed reads (`params[:preview]`, `cookies[COOKIE]`) are
         // reads all the same — pure receiver + pure index re-evaluate

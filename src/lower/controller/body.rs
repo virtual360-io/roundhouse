@@ -1943,6 +1943,45 @@ pub fn synthesize_deferred_implicit_render(
     }
 }
 
+/// Like [`synthesize_deferred_implicit_render`], but for an action whose
+/// implicit render stays inside the method body (not split into the
+/// dispatcher) while still needing a `performed?` guard because a private
+/// helper may respond. An early `return` inside the action must therefore run
+/// the `performed?`-guarded default render before returning, matching
+/// [`synthesize_implicit_render_with_html`].
+pub fn synthesize_guarded_implicit_render(
+    body: &Expr,
+    action_name: &str,
+    variants: &[&str],
+    html_template_exists: bool,
+    html_exists: bool,
+    negotiate: bool,
+) -> Expr {
+    let routed;
+    let body = if returns_early(body) {
+        let terminal = implicit_terminal(
+            action_name,
+            body.span,
+            variants,
+            html_template_exists,
+            html_exists,
+            negotiate,
+        );
+        routed = render_before_returns(body, &performed_guard(body.span, terminal));
+        &routed
+    } else {
+        body
+    };
+    synthesize_deferred_implicit_render(
+        body,
+        action_name,
+        variants,
+        html_template_exists,
+        html_exists,
+        negotiate,
+    )
+}
+
 pub fn implicit_render_statement(
     body: &Expr,
     action_name: &str,

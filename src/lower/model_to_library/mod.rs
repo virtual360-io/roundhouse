@@ -474,6 +474,157 @@ pub(crate) fn lower_models_inner(
     )
 }
 
+/// Column names this model (or an ancestor model) hides via
+/// `self.ignored_columns = [...]`, `self.ignored_columns += [...]`, or
+/// `self.ignored_columns << ...`. Walked from ancestor down to `model` so a
+/// subclass's assignment overrides or extends its parent's list the way Rails
+/// does.
+fn ignored_column_names(model: &Model, models: &[Model]) -> HashSet<String> {
+    fn lit_name(e: &Expr) -> Option<String> {
+        match &*e.node {
+            ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => Some(value.clone()),
+            ExprNode::Lit { value: Literal::Sym { value } } if !value.as_str().is_empty() => {
+                Some(value.as_str().to_string())
+            }
+            _ => None,
+        }
+    }
+    fn collect_array_names(e: &Expr, out: &mut HashSet<String>) -> bool {
+        match &*e.node {
+            ExprNode::Array { elements, .. } => {
+                for el in elements {
+                    if let Some(name) = lit_name(el) {
+                        out.insert(name);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    fn is_self_or_none(recv: Option<&Expr>) -> bool {
+        recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    }
+    fn is_ignored_columns_read(e: &Expr) -> bool {
+        matches!(
+            &*e.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "ignored_columns" && args.is_empty() && is_self_or_none(recv.as_ref())
+        )
+    }
+
+    let mut chain: Vec<&Model> = Vec::new();
+    let mut cur = Some(model);
+    let mut seen: HashSet<&ClassId> = HashSet::default();
+    while let Some(m) = cur {
+        if !seen.insert(&m.name) {
+            break;
+        }
+        chain.push(m);
+        cur = m.parent.as_ref().and_then(|p| models.iter().find(|cand| &cand.name == p));
+    }
+    chain.reverse();
+
+    let mut out: HashSet<String> = HashSet::default();
+    for m in chain {
+        for item in &m.body {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            match &*expr.node {
+                ExprNode::OpAssign {
+                    target: crate::expr::LValue::Attr { recv, name },
+                    op: crate::expr::OpAssignOp::Add,
+                    value,
+                } if name.as_str() == "ignored_columns" && matches!(&*recv.node, ExprNode::SelfRef) => {
+                    collect_array_names(value, &mut out);
+                }
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Attr { recv, name },
+                    value,
+                } if name.as_str() == "ignored_columns" && matches!(&*recv.node, ExprNode::SelfRef) => {
+                    match &*value.node {
+                        ExprNode::Send { recv: Some(lhs), method, args, block: None, .. }
+                            if method.as_str() == "+" && args.len() == 1 && is_ignored_columns_read(lhs) =>
+                        {
+                            collect_array_names(&args[0], &mut out);
+                        }
+                        _ => {
+                            let mut replaced = HashSet::default();
+                            if collect_array_names(value, &mut replaced) {
+                                out = replaced;
+                            }
+                        }
+                    }
+                }
+                ExprNode::Send { recv, method, args, block: None, .. }
+                    if method.as_str() == "ignored_columns="
+                        && args.len() == 1
+                        && is_self_or_none(recv.as_ref()) =>
+                {
+                    match &*args[0].node {
+                        ExprNode::Send { recv: Some(lhs), method: plus, args: plus_args, block: None, .. }
+                            if plus.as_str() == "+" && plus_args.len() == 1 && is_ignored_columns_read(lhs) =>
+                        {
+                            collect_array_names(&plus_args[0], &mut out);
+                        }
+                        _ => {
+                            let mut replaced = HashSet::default();
+                            if collect_array_names(&args[0], &mut replaced) {
+                                out = replaced;
+                            }
+                        }
+                    }
+                }
+                ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                    if method.as_str() == "<<" && args.len() == 1 && is_ignored_columns_read(r) =>
+                {
+                    if let Some(name) = lit_name(&args[0]) {
+                        out.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn synth_ignored_columns(owner: &ClassId, ignored: &[String]) -> MethodDef {
+    let elements: Vec<Expr> = ignored
+        .iter()
+        .map(|name| {
+            let mut e = Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: Literal::Str { value: name.clone() } },
+            );
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
+    let arr_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let mut body = Expr::new(
+        Span::synthetic(),
+        ExprNode::Array { elements, style: crate::expr::ArrayStyle::Brackets },
+    );
+    body.ty = Some(arr_ty.clone());
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: Symbol::from("ignored_columns"),
+        receiver: MethodReceiver::Class,
+        params: Vec::new(),
+        body,
+        signature: Some(crate::lower::typing::fn_sig(Vec::new(), arr_ty)),
+        effects: crate::effect::EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
 pub(crate) fn lower_models_inner_with_ruby_values(
     models: &[Model],
     schema: &Schema,
@@ -498,13 +649,45 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     let mut unset_schema = crate::lower::validations::hold_unset_presence_columns(models, schema);
     crate::lower::encrypts::allow_unset_encrypted_columns(models, &mut unset_schema);
     let schema = &unset_schema;
+    // Per-model `self.ignored_columns = ...` / `+= ...`: omit those columns from
+    // that model's own Table view (methods, `column_names`, SQL, Row, ClassInfo)
+    // without disturbing STI siblings on the same table.
+    let model_ignored: HashMap<ClassId, Vec<String>> = models
+        .iter()
+        .filter_map(|model| {
+            let ignored = ignored_column_names(model, models);
+            if ignored.is_empty() {
+                return None;
+            }
+            let mut sorted: Vec<String> = ignored.into_iter().collect();
+            sorted.sort();
+            Some((model.name.clone(), sorted))
+        })
+        .collect();
+    let model_schemas: HashMap<ClassId, Schema> = models
+        .iter()
+        .filter_map(|model| {
+            let ignored = model_ignored.get(&model.name)?;
+            let mut filtered = schema.clone();
+            if let Some(table) = filtered.tables.get_mut(&model.table.0) {
+                table.columns.retain(|c| !ignored.iter().any(|n| n == c.name.as_str()));
+            }
+            Some((model.name.clone(), filtered))
+        })
+        .collect();
     let mut all_methods: Vec<(Vec<MethodDef>, ClassId, Option<&Table>, &Model)> = Vec::new();
     let string_enums = if ruby_read_values { crate::lower::arel::StringEnums::of_models(models, schema) } else { Default::default() };
     let mut classes: HashMap<ClassId, crate::analyze::ClassInfo> = HashMap::default();
     let _body_names = schema::share_model_body_names(models, &Default::default());
     for model in models {
-        let methods = build_methods_with_finder_inputs(model, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
-        let table = schema.tables.get(&model.table.0);
+        let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
+        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
+        if let Some(ignored) = model_ignored.get(&model.name) {
+            if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
+                methods.push(synth_ignored_columns(&model.name, ignored));
+            }
+        }
+        let table = model_schema.tables.get(&model.table.0);
         // Register actual production definitions, even for unselected
         // models and when source overrides hide framework ownership.
         classes.insert(model.name.clone(), build_class_info_with_finder_inputs(model, &methods, table, finder_inputs));
@@ -522,7 +705,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -567,7 +750,8 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     // retaining every row's bodies would defeat bounded observation.
     let mut row_classes = Vec::new();
     for model in models {
-        for row_lc in self::row::synthesize_row_classes(std::slice::from_ref(model), schema) {
+        let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
+        for row_lc in self::row::synthesize_row_classes(std::slice::from_ref(model), model_schema) {
             classes.insert(row_lc.name.clone(), self::row::row_class_info(&row_lc));
             if materialization.retains(&model.name) {
                 row_classes.push(row_lc);

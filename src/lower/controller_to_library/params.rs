@@ -917,28 +917,38 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     }
                 }
                 if let ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } = &*expr.node {
-                    let recv = match target {
-                        LValue::Attr { recv, .. } | LValue::Index { recv, .. } => Some(recv),
-                        _ => None,
+                    let (recv, is_index) = match target {
+                        LValue::Attr { recv, .. } => (Some(recv), false),
+                        LValue::Index { recv, .. } => (Some(recv), true),
+                        _ => (None, false),
                     };
                     if let Some(class) = recv.and_then(|recv| sources.class(recv, specs)) {
+                        if is_index {
+                            calls.push((class.clone(), Symbol::from("[]=")));
+                        }
                         blocked.push(class);
                     }
                 }
-                // `<permit-chain>.tap { |p| p.require(:key) }`: the block
+                // `<permit-chain>.tap { |p| p.require(:key) }` and
+                // `<permit-chain>.tap { |p| p[:key] = val }`: the block
                 // parameter is the params object itself.
                 if let ExprNode::Send { recv: Some(recv), method, block: Some(block), .. } = &*expr.node
                     && method.as_str() == "tap"
                     && let ExprNode::Lambda { params, body, .. } = &*block.node
                     && let [param] = params.as_slice()
-                    && block_requires_key(body, param)
                     && let Some(class) = sources.class(recv, specs).or_else(|| {
                         match_permit_call_full(recv).and_then(|(resource, fields, _)| {
                             specs.find(&resource, &fields, &nested_signature(recv)).map(|spec| spec.class_id.clone())
                         })
                     })
                 {
-                    calls.push((class, Symbol::from("require")));
+                    if block_requires_key(body, param) {
+                        calls.push((class.clone(), Symbol::from("require")));
+                    }
+                    if block_writes_index(body, param) {
+                        calls.push((class.clone(), Symbol::from("[]=")));
+                        blocked.push(class);
+                    }
                 }
                 // Propagate `key?` / `has_key?` / `include?` / `delete` demand
                 // through same-controller helper calls (`describe_attrs(attrs)`).
@@ -1013,7 +1023,7 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 {
                     calls.push((class, method.clone()));
                 } else if (method.as_str() == "compact" && args.is_empty() && block.is_none())
-                    || (matches!(method.as_str(), "except" | "slice") && block.is_none())
+                    || (matches!(method.as_str(), "except" | "slice" | "values_at") && block.is_none())
                 {
                     calls.push((class, method.clone()));
                 } else if method.as_str() == "merge"
@@ -1035,9 +1045,11 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     || (method.as_str().ends_with('=')
                         && !matches!(method.as_str(), "==" | "===" | "!=" | "<=" | ">="))
                 {
-                    if method.as_str() == "delete" {
+                    if matches!(method.as_str(), "delete" | "[]=") {
                         calls.push((class.clone(), method.clone()));
-                        delete_blocked.push(class.clone());
+                        if method.as_str() == "delete" {
+                            delete_blocked.push(class.clone());
+                        }
                     }
                     blocked.push(class);
                 }
@@ -1090,6 +1102,29 @@ fn block_requires_key(body: &Expr, param: &Symbol) -> bool {
             && sym_of(key).is_some()
         {
             found = true;
+        }
+    });
+    found
+}
+
+/// Whether `body` writes an indexed slot on `<param>` (`param[:key] = val`).
+fn block_writes_index(body: &Expr, param: &Symbol) -> bool {
+    let mut found = false;
+    walk_all(body, &mut |e| {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Index { recv, .. }, .. }
+            | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. }
+                if matches!(&*recv.node, ExprNode::Var { name, .. } if name == param) =>
+            {
+                found = true;
+            }
+            ExprNode::Send { recv: Some(recv), method, block: None, .. }
+                if method.as_str() == "[]="
+                    && matches!(&*recv.node, ExprNode::Var { name, .. } if name == param) =>
+            {
+                found = true;
+            }
+            _ => {}
         }
     });
     found
@@ -2530,6 +2565,12 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         if spec.lookup_methods.contains(&Symbol::from("require")) {
             methods.push(super::params_values::require_method(spec));
         }
+        if spec.lookup_methods.contains(&Symbol::from("[]=")) {
+            methods.push(synth_index_write(spec));
+        }
+        if spec.lookup_methods.contains(&Symbol::from("values_at")) {
+            methods.push(synth_values_at(&spec.class_id));
+        }
         if spec.wants_as_json {
             methods.push(synth_as_json(&spec.class_id));
         }
@@ -3673,6 +3714,151 @@ fn synth_empty_p(spec: &ParamsSpec) -> MethodDef {
         params: Vec::new(),
         body,
         signature: Some(fn_sig(vec![], Ty::Bool)),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
+}
+
+/// `def []=(key, value)` — demand-gated indexed writer for record-form
+/// `<Resource>Params` (`source_params.tap { it[:source] = ... }`). Accepts
+/// either a Symbol or String key, writes the matching field + marks its
+/// `_provided` flag true, and returns `value`.
+fn synth_index_write(spec: &ParamsSpec) -> MethodDef {
+    let owner = &spec.class_id;
+    let key = Symbol::from("key");
+    let value = Symbol::from("value");
+    let mut arms: Vec<Arm> = Vec::with_capacity(spec.fields.len() * 2);
+    for field in &spec.fields {
+        let assign_val = expr(
+            ExprNode::Assign {
+                target: LValue::Ivar { name: field.clone() },
+                value: expr(
+                    ExprNode::Var { id: VarId(0), name: value.clone() },
+                    Some(Ty::Untyped),
+                ),
+            },
+            Some(Ty::Untyped),
+        );
+        let assign_provided = expr(
+            ExprNode::Assign {
+                target: LValue::Ivar { name: provided_field(field) },
+                value: expr(ExprNode::Lit { value: Literal::Bool { value: true } }, Some(Ty::Bool)),
+            },
+            Some(Ty::Bool),
+        );
+        let arm_body = expr(
+            ExprNode::Seq { exprs: vec![assign_val, assign_provided] },
+            Some(Ty::Bool),
+        );
+        arms.push(Arm {
+            pattern: Pattern::Lit { value: Literal::Sym { value: field.clone() } },
+            guard: None,
+            body: arm_body.clone(),
+        });
+        arms.push(Arm {
+            pattern: Pattern::Lit { value: Literal::Str { value: field.as_str().to_string() } },
+            guard: None,
+            body: arm_body,
+        });
+    }
+    let mut stmts = Vec::new();
+    if !arms.is_empty() {
+        stmts.push(expr(
+            ExprNode::Case {
+                scrutinee: expr(
+                    ExprNode::Var { id: VarId(0), name: key.clone() },
+                    Some(Ty::Untyped),
+                ),
+                arms,
+            },
+            Some(Ty::Untyped),
+        ));
+    }
+    stmts.push(expr(
+        ExprNode::Var { id: VarId(0), name: value.clone() },
+        Some(Ty::Untyped),
+    ));
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("[]="),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::positional(key.clone()), Param::positional(value.clone())],
+        body: expr(ExprNode::Seq { exprs: stmts }, Some(Ty::Untyped)),
+        signature: Some(crate::lower::typing::fn_sig(
+            vec![(key, Ty::Untyped), (value, Ty::Untyped)],
+            Ty::Untyped,
+        )),
+        effects: EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: true,
+        block_param: None,
+    }
+}
+
+/// `def values_at(*keys)` — demand-gated multi-key lookup for record-form
+/// `<Resource>Params` (`contribution_params.values_at(:screen_width, :screen_height)`).
+fn synth_values_at(owner: &ClassId) -> MethodDef {
+    let keys = Symbol::from("keys");
+    let k = Symbol::from("k");
+    let map_block = expr(
+        ExprNode::Lambda {
+            params: vec![k.clone()],
+            extra_params: Vec::new(),
+            rest_param: None,
+            block_param: None,
+            block_locals: Vec::new(),
+            body: expr(
+                ExprNode::Send {
+                    recv: Some(expr(ExprNode::SelfRef, None)),
+                    method: Symbol::from("[]"),
+                    args: vec![expr(
+                        ExprNode::Var { id: VarId(0), name: k },
+                        Some(Ty::Untyped),
+                    )],
+                    block: None,
+                    parenthesized: false,
+                },
+                Some(Ty::Untyped),
+            ),
+            block_style: crate::expr::BlockStyle::Brace,
+        },
+        None,
+    );
+    let body = expr(
+        ExprNode::Send {
+            recv: Some(expr(
+                ExprNode::Var { id: VarId(0), name: keys.clone() },
+                Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+            )),
+            method: Symbol::from("map"),
+            args: Vec::new(),
+            block: Some(map_block),
+            parenthesized: false,
+        },
+        Some(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+    );
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: crate::span::Span::synthetic(),
+        name: Symbol::from("values_at"),
+        receiver: MethodReceiver::Instance,
+        params: vec![Param::rest(keys.clone())],
+        body,
+        signature: Some(crate::lower::typing::fn_sig(
+            vec![(keys, Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) })],
+            Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+        )),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,

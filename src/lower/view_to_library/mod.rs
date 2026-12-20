@@ -248,6 +248,7 @@ pub struct ViewLowerCtx<'a> {
     /// See [`ivar_record_partials`].
     ivar_records: std::rc::Rc<crate::det::HashSet<ViewKey>>,
     reference_reads: std::rc::Rc<crate::det::HashSet<String>>,
+    model_classes: std::rc::Rc<crate::det::HashSet<String>>,
     reference_targets: std::rc::Rc<crate::det::HashMap<String, String>>,
     nested_record_classes: std::rc::Rc<crate::det::HashMap<(String, String), String>>,
     nilable_scalar_reads: std::rc::Rc<crate::det::HashSet<String>>,
@@ -352,6 +353,16 @@ impl<'a> ViewLowerCtx<'a> {
                 &app.library_classes,
             )),
             reference_reads: std::rc::Rc::new(reference_reader_names(app)),
+            model_classes: std::rc::Rc::new(
+                app.models
+                    .iter()
+                    .filter(|m| {
+                        !m.methods()
+                            .any(|d| matches!(d.name.as_str(), "empty?" | "blank?" | "present?"))
+                    })
+                    .map(|m| m.name.0.as_str().to_string())
+                    .collect(),
+            ),
             reference_targets: std::rc::Rc::new(reference_target_names(app)),
             nested_record_classes: std::rc::Rc::new(nested_record_classes(app)),
             nilable_scalar_reads: std::rc::Rc::new(nilable_scalar_reader_names(app)),
@@ -996,6 +1007,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         form_records: Vec::new(),
         nullable_locals: nullable,
         reference_reads: lx.reference_reads.clone(),
+        model_classes: lx.model_classes.clone(),
         reference_targets: lx.reference_targets.clone(),
         nested_record_classes: lx.nested_record_classes.clone(),
         nilable_scalar_reads: lx.nilable_scalar_reads.clone(),
@@ -6541,6 +6553,10 @@ pub(super) struct ViewCtx {
     /// on a reference read to the nil test instead of the `empty?` form
     /// (`story.domain.present?` → `!story.domain.nil?`).
     pub(super) reference_reads: std::rc::Rc<crate::det::HashSet<String>>,
+    /// ActiveRecord model class names (excluding any that define `empty?` /
+    /// `blank?` / `present?`), so `rewrite_predicates` lowers `present?` /
+    /// `blank?` on a model-typed local (e.g. `draft.present?`) to a nil check.
+    pub(super) model_classes: std::rc::Rc<crate::det::HashSet<String>>,
     /// Single-record association reader name → target-model snake
     /// singular (`reference_target_names`). `emit_url_arg` resolves a
     /// `link_to text, story.user` URL argument polymorphically to
@@ -7500,6 +7516,26 @@ fn store_reader_names(
             }
         }
         out.insert(m.name.0.as_str().to_owned(), set);
+    }
+    // Non-ActiveRecord form objects (`app.library_classes`, e.g. `ActiveModel::Model`
+    // form classes) have no AR `[]` column indexer; their fields are read through
+    // their public 0-arg instance methods (including synthesized `attr_reader`s).
+    let model_names: crate::det::HashSet<&str> =
+        app.models.iter().map(|m| m.name.0.as_str()).collect();
+    for lc in &app.library_classes {
+        if lc.is_module || model_names.contains(lc.name.0.as_str()) {
+            continue;
+        }
+        let set = out.entry(lc.name.0.as_str().to_owned()).or_default();
+        for method in &lc.methods {
+            if method.receiver == crate::dialect::MethodReceiver::Instance
+                && method.unsupported_formals.is_none()
+                && method.params.iter().all(|p| (p.default.is_some() || p.rest) && !p.forwarding)
+                && method.visibility == crate::dialect::MethodVisibility::Public
+            {
+                set.insert(method.name.as_str().to_string());
+            }
+        }
     }
     inherit_model_readers(app, &mut out);
     out

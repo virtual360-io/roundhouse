@@ -6688,6 +6688,9 @@ fn ruby_family_runtime_files(
     apply_app_initializers(&mut files, app, RequireTarget::RubyFamily)?;
     // Last of the passes that write boot.rb, as `enable_yjit` is the last initializer of Rails' boot.
     apply_yjit(&mut files, app);
+    if flavor == RubyFlavor::CRuby {
+        carry_ruby_project_extras(fixture, &mut files)?;
+    }
     Ok(files)
 }
 
@@ -17219,6 +17222,223 @@ fn insert_requires_in_order(content: &mut String, lines: &[String]) {
     if !lead.is_empty() {
         insert_require_line(content, &lead.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n"));
     }
+}
+
+/// Carry verbatim non-code / tooling files that CRuby apps and their tests
+/// read relative to `Rails.root` (`db/schema.rb`, `docs/`, `bin/`, `script/`)
+/// without overwriting any file the compiler already emitted.
+///
+/// Every root and walked entry is verified with `symlink_metadata` and
+/// canonical containment inside `fixture` so symlinks cannot escape the app
+/// tree; hidden entries, binary files, and secret-bearing files are skipped;
+/// and real I/O errors are propagated.
+///
+/// For any carried script under `bin/` or `script/` that writes
+/// `require_relative "../app/<subpath>"` where `app/<subpath>.rb` was compiled
+/// into `app/models/<stem>.rb`, also emit a two-line `require_relative` shim
+/// at `app/<subpath>.rb` so standalone script runs load the compiled module.
+fn carry_ruby_project_extras(
+    fixture: &Path,
+    files: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let canonical_fixture = match fs::canonicalize(fixture) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("canonicalize {}: {e}", fixture.display())),
+    };
+    let mut existing: crate::det::HashSet<String> =
+        files.iter().map(|(p, _)| p.clone()).collect();
+    let is_secret_ext = |lower: &str| {
+        [".key", ".pem", ".p12", ".enc", ".env"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    };
+    let is_secret_name = |name: &str, allow_doc_words: bool| {
+        let lower = name.to_ascii_lowercase();
+        if is_secret_ext(&lower) || lower == "master.key" {
+            return true;
+        }
+        if allow_doc_words && lower.ends_with(".md") {
+            return false;
+        }
+        ["credential", "secret", "password", "token"]
+            .iter()
+            .any(|w| lower.contains(w))
+    };
+
+    // 1. `db/schema.rb` — read by schema/migration/naming tests via Rails.root.
+    let schema_rel = "db/schema.rb";
+    if !existing.contains(schema_rel) {
+        let schema_path = fixture.join(schema_rel);
+        match fs::symlink_metadata(&schema_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                let real = fs::canonicalize(&schema_path)
+                    .map_err(|e| format!("canonicalize {}: {e}", schema_path.display()))?;
+                if real.starts_with(&canonical_fixture) {
+                    match fs::read_to_string(&schema_path) {
+                        Ok(content) => {
+                            existing.insert(schema_rel.to_string());
+                            files.push((schema_rel.to_string(), content));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                        Err(e) => return Err(format!("read {}: {e}", schema_path.display())),
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("stat {}: {e}", schema_path.display())),
+        }
+    }
+
+    // 2. `docs/`, `bin/`, `script/` — walked safely inside `canonical_fixture`.
+    let mut carried_scripts: Vec<(String, String)> = Vec::new();
+    for (dir_name, allow_doc_words, track_scripts) in [
+        ("docs", true, false),
+        ("bin", false, true),
+        ("script", false, true),
+    ] {
+        let dir_root = fixture.join(dir_name);
+        let root_meta = match fs::symlink_metadata(&dir_root) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("stat {}: {e}", dir_root.display())),
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            continue;
+        }
+        let real_dir = fs::canonicalize(&dir_root)
+            .map_err(|e| format!("canonicalize {}: {e}", dir_root.display()))?;
+        if !real_dir.starts_with(&canonical_fixture) {
+            continue;
+        }
+        let mut stack = vec![(dir_root, format!("{dir_name}/"))];
+        let mut visited: crate::det::HashSet<std::path::PathBuf> = crate::det::HashSet::default();
+        while let Some((dir, prefix)) = stack.pop() {
+            let real = fs::canonicalize(&dir)
+                .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+            if !real.starts_with(&canonical_fixture) || !visited.insert(real) {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+                entries.push(entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?);
+            }
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if SKIP_DIRS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    stack.push((path, format!("{prefix}{name}/")));
+                } else if meta.is_file() {
+                    if is_secret_name(&name, allow_doc_words) {
+                        continue;
+                    }
+                    let rel = format!("{prefix}{name}");
+                    if existing.contains(&rel) {
+                        continue;
+                    }
+                    let real_file = fs::canonicalize(&path)
+                        .map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
+                    if !real_file.starts_with(&canonical_fixture) {
+                        continue;
+                    }
+                    match fs::read_to_string(&path) {
+                        Ok(content) => {
+                            existing.insert(rel.clone());
+                            if track_scripts {
+                                carried_scripts.push((rel.clone(), content.clone()));
+                            }
+                            files.push((rel, content));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                        Err(e) => return Err(format!("read {}: {e}", path.display())),
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Emit `require_relative` shims for standalone scripts under `bin/` or
+    // `script/` that load a source path under `app/<dir>/<stem>` which the
+    // compiler emitted at `app/models/<stem>.rb`.
+    let mut shims: Vec<(String, String)> = Vec::new();
+    for (script_rel, content) in &carried_scripts {
+        let script_dir = script_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        for line in content.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("require_relative") else { continue };
+            let rest = rest.trim();
+            let quoted = rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(rest)
+                .trim();
+            let Some(target) = quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            else {
+                continue;
+            };
+            let mut parts: Vec<&str> = if script_dir.is_empty() {
+                Vec::new()
+            } else {
+                script_dir.split('/').collect()
+            };
+            let mut valid = true;
+            for seg in target.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        if parts.pop().is_none() {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    other => parts.push(other),
+                }
+            }
+            if !valid || parts.len() < 3 || parts[0] != "app" || parts[1] == "models" {
+                continue;
+            }
+            let joined = parts.join("/");
+            let shim_rel = if joined.ends_with(".rb") {
+                joined
+            } else {
+                format!("{joined}.rb")
+            };
+            if existing.contains(&shim_rel) {
+                continue;
+            }
+            let sub_under_app = parts[2..].join("/");
+            let stem_rel = sub_under_app.strip_suffix(".rb").unwrap_or(&sub_under_app);
+            let model_rel = format!("app/models/{stem_rel}.rb");
+            if !existing.contains(&model_rel) {
+                continue;
+            }
+            // Depth under `app/` minus 1 gives the `../` hops back to `app/`.
+            let hops = "../".repeat(parts.len() - 2);
+            let shim = format!(
+                "# frozen_string_literal: true\nrequire_relative \"{hops}models/{stem_rel}\"\n"
+            );
+            existing.insert(shim_rel.clone());
+            shims.push((shim_rel, shim));
+        }
+    }
+    files.extend(shims);
+    Ok(())
 }
 
 /// [`walk_dir_into`] with the directory names to skip given explicitly.

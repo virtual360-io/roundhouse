@@ -1241,6 +1241,40 @@ fn model_value_class_of(statement: &ruby_prism::Node<'_>, enclosing: &[ruby_pris
     data_class(statement, Some(owner), file).ok().flatten().map(|class| vec![class])
 }
 
+/// A `X = Struct.new(…) do … end` or `X = Data.define(…) do … end` inside a
+/// test class body: hoisted into `TestModule::inner_classes` under a unique
+/// hoisted name (`hoisted_name`, avoiding collisions with app classes) so
+/// `def` items in the block ingest as methods instead of hitting `NESTED_DEF`.
+pub(super) fn test_value_class_of(
+    statement: &ruby_prism::Node<'_>,
+    hoisted_name: &ClassId,
+    file: &str,
+) -> Option<Vec<LibraryClass>> {
+    let write = statement.as_constant_write_node()?;
+    let value = write.value();
+    if struct_constant_block(statement, &[]) {
+        let spec = struct_constant(statement, &[])?;
+        return file_struct_class_named(hoisted_name.0.as_str().to_string(), spec, file)
+            .ok()
+            .flatten();
+    }
+    let block = data_define_block(&value)?;
+    let on_other = |stmt: &Node<'_>| {
+        stmt.as_def_node()
+            .and_then(|def| def.receiver())
+            .is_some_and(|recv| recv.as_self_node().is_none())
+    };
+    if block.body().map(flatten_statements).unwrap_or_default().iter().any(on_other) {
+        return None;
+    }
+    let mut class = data_class(statement, None, file).ok().flatten()?;
+    class.name = hoisted_name.clone();
+    for m in &mut class.methods {
+        m.enclosing_class = Some(hoisted_name.0.clone());
+    }
+    Some(vec![class])
+}
+
 /// The value classes the model `outer`'s body declares
 /// ([`model_value_class`]), for when the nested walk of its file is
 /// refused: the model walk passed over them either way.

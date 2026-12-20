@@ -466,12 +466,9 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                     // spelling: the same predicate grounding an `if`
                     // gets (`href.present?` on a nilable reader is a
                     // nil test, not a dispatch no compiled target has).
-                    cond: super::predicates::rewrite_predicates(
+                    cond: super::predicates::rewrite_predicates_in(
                         &rewrite_helpers_in_expr(cond, ctx),
-                        &ctx.nullable_locals,
-                        &ctx.reference_reads,
-                        &ctx.nilable_scalar_reads,
-                        ctx.app_has_custom_any,
+                        ctx,
                     ),
                     then_branch,
                     else_branch,
