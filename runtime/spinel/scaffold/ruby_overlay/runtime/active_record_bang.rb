@@ -1226,4 +1226,333 @@ module GlobalID
       execute(query_sql)
     end
   end
+
+  # CRuby `instantiation.active_record` instrumentation for generated model
+  # hydration paths (`_hydrate_all` and direct `from_stmt` readers). Zero
+  # allocation when no listener is subscribed to `"instantiation.active_record"`.
+  module HydrateAllInstrumentation
+    def _hydrate_all(sql)
+      prev = Thread.current[:__rh_instantiation_batched]
+      Thread.current[:__rh_instantiation_batched] = true
+      begin
+        results = super
+      ensure
+        Thread.current[:__rh_instantiation_batched] = prev
+      end
+      if results.is_a?(Array) && !results.empty? &&
+         defined?(ActiveSupport::Notifications) &&
+         ActiveSupport::Notifications.respond_to?(:listening?) &&
+         ActiveSupport::Notifications.listening?("instantiation.active_record")
+        ActiveSupport::Notifications.instrument(
+          "instantiation.active_record",
+          record_count: results.length,
+          class_name: name
+        )
+      end
+      results
+    end
+  end
+
+  module FromStmtInstrumentation
+    def from_stmt(stmt)
+      rec = super
+      if !rec.nil? && !Thread.current[:__rh_instantiation_batched] &&
+         defined?(ActiveSupport::Notifications) &&
+         ActiveSupport::Notifications.respond_to?(:listening?) &&
+         ActiveSupport::Notifications.listening?("instantiation.active_record")
+        ActiveSupport::Notifications.instrument(
+          "instantiation.active_record",
+          record_count: 1,
+          class_name: name
+        )
+      end
+      rec
+    end
+  end
+
+  class Base
+    @cruby_subclasses = []
+
+    class << self
+      def _cruby_subclasses
+        ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
+      end
+
+      def _cruby_models_for_table(table)
+        t = table.to_s
+        _cruby_subclasses.select do |klass|
+          next false unless klass.respond_to?(:table_name)
+          begin
+            klass.table_name.to_s == t
+          rescue NotImplementedError
+            false
+          end
+        end
+      end
+
+      def inherited(subclass)
+        super
+        subs = ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
+        subs << subclass unless subs.include?(subclass)
+      end
+
+      def singleton_method_added(method_name)
+        super
+        if method_name == :_hydrate_all && !@_cruby_hydrate_all_hooked
+          @_cruby_hydrate_all_hooked = true
+          singleton_class.prepend(ActiveRecord::HydrateAllInstrumentation)
+        elsif method_name == :from_stmt && !@_cruby_from_stmt_hooked
+          @_cruby_from_stmt_hooked = true
+          singleton_class.prepend(ActiveRecord::FromStmtInstrumentation)
+        end
+      end
+    end
+  end
+
+  class Connection
+    # Rails' `DatabaseStatements#select_rows(sql, name = nil, binds = [])`:
+    # return positional value Arrays in SQL projection order directly from the
+    # prepared statement rather than via `Hash#values`, so queries selecting two
+    # identically-named columns from joined tables (e.g. `a.wip, b.wip, c.count`)
+    # keep every projected column instead of collapsing colliding Hash keys.
+    def select_rows(sql, _name = nil, binds = [])
+      query_sql = if binds.nil? || (binds.respond_to?(:empty?) && binds.empty?)
+        sql.to_s
+      else
+        values = binds.map do |bind|
+          if bind.respond_to?(:value_for_database)
+            bind.value_for_database
+          elsif bind.respond_to?(:value)
+            bind.value
+          else
+            bind
+          end
+        end
+        ActiveRecord::Base.sanitize_sql([sql.to_s] + values)
+      end
+      Db.enter_slot(@slot, @base) if @slot != -1
+      begin
+        stmt = if defined?(SqliteAdapter::DML_QUERY) && query_sql.match?(SqliteAdapter::DML_QUERY)
+          Db.exec_returning(ActiveRecord::Relation.inline_sql(query_sql))
+        else
+          Db.prepare(query_sql)
+        end
+        rows = []
+        begin
+          ncols = Db.column_count(stmt)
+          while Db.step?(stmt)
+            row = Array.new(ncols)
+            i = 0
+            while i < ncols
+              row[i] = Db.column_value(stmt, i)
+              i += 1
+            end
+            rows << row
+          end
+        ensure
+          Db.finalize(stmt)
+        end
+        rows
+      ensure
+        Db.leave_slot if @slot != -1
+      end
+    end
+  end
+end
+
+# Rails' `GlobalID.app` and `GlobalID::Locator.use` custom locator registry on
+# CRuby, including `BaseLocator`, `UnscopedLocator`, and consultation from
+# `GlobalID::Locator.locate` / `locate_signed` / `ActionText::Attachable.locate`.
+module GlobalID
+  def self.app
+    @app || (defined?(Rails) && Rails.respond_to?(:application) ? Rails.application.global_id_app : "app")
+  end
+
+  def self.app=(name)
+    @app = name.nil? ? nil : name.to_s
+  end
+
+  module Locator
+    class ParsedGid
+      attr_reader :app, :model_name, :model_id
+
+      def initialize(app, model_name, model_id)
+        @app = app.to_s
+        @model_name = model_name.to_s
+        @model_id = model_id.to_s
+      end
+
+      def model_class
+        klass = Object.const_get(@model_name)
+        return klass if klass.is_a?(Class) && defined?(ActiveRecord::Base) && klass < ActiveRecord::Base
+        return klass if klass.is_a?(Class) && defined?(ActiveStorage::Blob) && klass <= ActiveStorage::Blob
+        nil
+      rescue NameError
+        nil
+      end
+
+      def to_s
+        "gid://#{@app}/#{@model_name}/#{@model_id}"
+      end
+      alias_method :uri, :to_s
+
+      def ==(other)
+        other.respond_to?(:to_s) && to_s == other.to_s
+      end
+    end
+
+    class BaseLocator
+      def locate(gid, options = {})
+        klass = gid.model_class
+        return nil if klass.nil?
+        id = GlobalID::Locator.cast_id(gid.model_id.to_s)
+        if options.is_a?(Hash) && options[:includes] && klass.respond_to?(:includes)
+          klass.includes(options[:includes]).find(id)
+        else
+          klass.find(id)
+        end
+      end
+
+      def locate_many(gids, options = {})
+        gids.map { |gid| locate(gid, options) }
+      end
+    end
+
+    class UnscopedLocator < BaseLocator
+      def locate(gid, options = {})
+        klass = gid.model_class
+        return nil if klass.nil?
+        if klass.respond_to?(:unscoped)
+          klass.unscoped { super }
+        else
+          super
+        end
+      end
+    end
+
+    class BlockLocator
+      def initialize(block)
+        @block = block
+      end
+
+      def locate(gid, options = {})
+        @block.arity == 1 ? @block.call(gid) : @block.call(gid, options)
+      end
+    end
+
+    class << self
+      def locators
+        @locators ||= {}
+      end
+
+      def use(app, locator = nil, &locator_block)
+        raise ArgumentError, "No locator provided. Pass a locator or a block." unless locator || locator_block
+        locators[app.to_s.downcase] = locator || BlockLocator.new(locator_block)
+      end
+
+      def find_locator(app)
+        locators[app.to_s.downcase]
+      end
+
+      alias_method :_rh_shared_locate, :locate if method_defined?(:locate)
+      alias_method :_rh_shared_locate_signed, :locate_signed if method_defined?(:locate_signed)
+
+      def _rh_parse_gid_input(gid_param)
+        if gid_param.respond_to?(:app) && gid_param.respond_to?(:model_name) && gid_param.respond_to?(:model_id)
+          return ParsedGid.new(gid_param.app, gid_param.model_name, gid_param.model_id)
+        end
+        raw = gid_param.to_s
+        parts = raw.start_with?("gid://") ? parts_from_uri(raw) : parts_from(raw)
+        return nil if parts.nil?
+        ParsedGid.new(parts[0], parts[1], parts[2])
+      end
+
+      def _rh_only_allows?(gid, only)
+        return true if only.nil?
+        allowed = only.is_a?(Array) ? only : [only]
+        klass = gid.model_class
+        allowed.any? do |entry|
+          gid.model_name == entry.name || (klass && entry.is_a?(Module) && klass <= entry)
+        end
+      end
+
+      def locate(gid_param, only: nil, **options)
+        gid = _rh_parse_gid_input(gid_param)
+        return nil if gid.nil?
+        return nil unless _rh_only_allows?(gid, only)
+        if (custom = find_locator(gid.app))
+          return custom.locate(gid, options)
+        end
+        if only.is_a?(Class)
+          return only.find(cast_id(gid.model_id))
+        end
+        BaseLocator.new.locate(gid, options)
+      end
+
+      def locate_signed(sgid, only: nil, **options)
+        purpose = options[:for]
+        parts = parts_from_signed(sgid, purpose)
+        return nil if parts.nil?
+        gid = ParsedGid.new(parts[0], parts[1], parts[2])
+        return nil unless _rh_only_allows?(gid, only)
+        if (custom = find_locator(gid.app))
+          return custom.locate(gid, options)
+        end
+        if only.is_a?(Class)
+          return only.find(cast_id(gid.model_id))
+        end
+        BaseLocator.new.locate(gid, options)
+      end
+    end
+  end
+end
+
+if defined?(ActionText::Attachable)
+  module ActionText
+    module Attachable
+      class << self
+        alias_method :_rh_generated_locate, :locate if method_defined?(:locate)
+
+        def locate(model_name, id)
+          app = GlobalID.app
+          if (custom = GlobalID::Locator.find_locator(app))
+            gid = GlobalID::Locator::ParsedGid.new(app, model_name, id.to_s)
+            begin
+              return custom.locate(gid, {})
+            rescue ActiveRecord::RecordNotFound
+              return nil
+            end
+          end
+          respond_to?(:_rh_generated_locate) ? _rh_generated_locate(model_name, id) : nil
+        end
+      end
+    end
+  end
+end
+
+# Memoize `Rails.env` (keyed by environment name), `Rails.application`, and
+# `Rails::Application#config` on CRuby so stubs such as
+# `Rails.env.stub(:development?, true)` and
+# `Rails.application.config.stub(:enable_reloading, true)` target the live
+# object read by app code, matching Rails.
+if defined?(Rails)
+  module Rails
+    class << self
+      def env
+        name = self.env_name
+        key = name.nil? || name.empty? ? "development" : name
+        (@_cruby_envs ||= {})[key] ||= Env.new(key)
+      end
+
+      def application
+        @_cruby_application ||= Application.new
+      end
+    end
+
+    class Application
+      def config
+        @_cruby_config ||= FrameworkConfig.new
+      end
+    end
+  end
 end

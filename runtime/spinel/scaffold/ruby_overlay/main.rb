@@ -492,13 +492,13 @@ module Main
       if request_format == :json ||
          request_format == :turbo_stream ||
          controller.content_type != "text/html; charset=utf-8"
-        [controller.status, controller.body,
+        [controller.status, controller.response_body,
          controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       elsif request_format == :rss
-        [controller.status, controller.body,
+        [controller.status, controller.response_body,
          "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       else
-        [controller.status, controller.body,
+        [controller.status, controller.response_body,
          "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       end
     end
