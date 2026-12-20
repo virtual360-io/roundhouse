@@ -74,13 +74,12 @@ module ActionView
       SafeString.new(value.to_s)
     end
 
-    # `safe_join` answers a SafeBuffer in Rails, so an `h(...)` of what it
-    # joined (a helper's, or a value handed on) leaves the markup alone.
-    # The parts are joined as the shared body joins them.
-    # Not each part escaped unless html_safe, as Rails does: an app helper's markup reaches here unmarked (the emit
-    # drops its `.html_safe`), and would be escaped.
+    # Rails' `safe_join(array, sep = $,)`: flatten nested arrays, HTML-escape
+    # every non-`html_safe?` item and separator via `html_escape` (which leaves
+    # `SafeString` values untouched), and return an `html_safe` `SafeString`.
     def self.safe_join(parts, separator = "")
-      SafeString.new(parts.join(separator))
+      sep = html_escape(separator)
+      SafeString.new(Array(parts).flatten.map { |item| html_escape(item) }.join(sep))
     end
 
     # Rails' `content_for?` is `present?`-based: a slot holding only
