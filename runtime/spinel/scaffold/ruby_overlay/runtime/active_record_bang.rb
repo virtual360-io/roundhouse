@@ -781,6 +781,16 @@ module ActiveRecord
     end
     private :_cast_dirty_temporal
 
+    # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
+    # first (for PG array columns), then JSON-encode remaining Hash/Array values
+    # (JSON / `serialize ..., coder: JSON` columns) so `insert_all` writes valid
+    # JSON instead of Ruby's `Hash#to_s` / `Array#to_s`.
+    def self._written_sql(column, value)
+      value = encode_written(column, value) if value.is_a?(Array)
+      value = JSON.generate(value) if value.is_a?(Hash) || value.is_a?(Array)
+      ActiveRecord.adapter.escape_value(value)
+    end
+
     # Rails' `ignored_columns` filtering for CRuby schema reflection
     # (`column_names`, `columns`, `columns_hash`).
     def self.ignored_columns
@@ -1184,6 +1194,29 @@ module GlobalID
 
     def ==(other)
       to_s == other.to_s
+    end
+  end
+
+  class Connection
+    # Rails' `DatabaseStatements#exec_query(sql, name = "SQL", binds = [], ...)`:
+    # accept the optional log name and bind array, substituting binds through
+    # `ActiveRecord::Base.sanitize_sql` when present.
+    def exec_query(sql, _name = "SQL", binds = [], **_opts)
+      query_sql = if binds.nil? || (binds.respond_to?(:empty?) && binds.empty?)
+        sql
+      else
+        values = binds.map do |bind|
+          if bind.respond_to?(:value_for_database)
+            bind.value_for_database
+          elsif bind.respond_to?(:value)
+            bind.value
+          else
+            bind
+          end
+        end
+        ActiveRecord::Base.sanitize_sql([sql.to_s] + values)
+      end
+      execute(query_sql)
     end
   end
 end

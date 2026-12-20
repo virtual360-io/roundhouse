@@ -697,6 +697,114 @@ class TestBase
     raise(message ? "#{message}: #{detail}" : detail)
   end
 
+  # Preserve the exact `ActiveJob::ENQUEUE_ONLY` nesting depth across nested
+  # `perform_enqueued_jobs` blocks (the shared helper pops unconditionally and
+  # pushes in `ensure`, leaking an extra sentinel whenever a nested call pops
+  # from an already-empty stack).
+  def perform_enqueued_jobs(only: [], &block)
+    if block.nil?
+      ActiveJob.perform_held(only)
+      return nil
+    end
+    saved = ActiveJob::ENQUEUE_ONLY.length
+    ActiveJob::ENQUEUE_ONLY.clear
+    begin
+      block.call
+    ensure
+      ActiveJob::ENQUEUE_ONLY.clear
+      saved.times { ActiveJob.enqueue_without_running }
+    end
+  end
+
+  # Carry `entry[:attributes]` (such as `targets="..."` and `request-id="..."`)
+  # and `entry[:html]` on captured `<turbo-stream>` elements.
+  class TurboStreamElement
+    def initialize(action, target, html = "", attributes = "")
+      @action = action
+      @target = target
+      @html = html.to_s
+      @extra_attrs = {}
+      unless attributes.nil? || attributes.to_s.empty?
+        TurboStreamElement.read_attributes("#{attributes}>", 0, @extra_attrs)
+      end
+    end
+
+    def self.scan(html, into)
+      at = 0
+      while (lt = html.index("<", at))
+        after = html[lt + 1, 1]
+        if html[lt, 4] == "<!--"
+          close = html.index("-->", lt + 4)
+          break if close.nil?
+          at = close + 3
+        elsif tag_named?(html, lt + 1, "turbo-stream")
+          attrs = {}
+          at = read_attributes(html, lt + 13, attrs)
+          el = new(attrs["action"], attrs["target"])
+          el.instance_variable_set(:@extra_attrs, attrs)
+          into << el
+        elsif after == "/" || letter?(after)
+          at = read_attributes(html, lt + 1, {})
+          raw = RAW_TEXT.find { |name| tag_named?(html, lt + 1, name) }
+          at = raw_text_end(html, at, raw) if raw
+        else
+          at = lt + 1
+        end
+      end
+      into
+    end
+
+    def [](name)
+      key = name.to_s
+      return @action if key == "action"
+      return @target if key == "target"
+      @extra_attrs[key]
+    end
+
+    def to_html
+      attrs = +""
+      attrs << " action=\"#{ActionView::ViewHelpers.html_escape(@action)}\"" if @action
+      attrs << " target=\"#{ActionView::ViewHelpers.html_escape(@target)}\"" if @target
+      @extra_attrs.each do |k, v|
+        next if k == "action" || k == "target"
+        attrs << " #{k}=\"#{ActionView::ViewHelpers.html_escape(v.to_s)}\""
+      end
+      if @html.empty?
+        "<turbo-stream#{attrs}></turbo-stream>"
+      else
+        "<turbo-stream#{attrs}><template>#{@html}</template></turbo-stream>"
+      end
+    end
+    alias_method :to_s, :to_html
+
+    def inner_html
+      @html
+    end
+  end
+
+  def capture_turbo_stream_broadcasts(streamables, &block)
+    block.call if block
+    stream = turbo_stream_name(streamables)
+    elements = []
+    Broadcasts.log.each do |entry|
+      next unless entry[:stream] == stream
+      if entry[:action] == :message
+        payload = entry[:payload].to_s
+        html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
+        TurboStreamElement.scan(html, elements)
+      else
+        action = entry[:action].to_s
+        elements << TurboStreamElement.new(
+          action,
+          action == "refresh" ? nil : entry[:target].to_s,
+          entry[:html].to_s,
+          entry[:attributes].to_s
+        )
+      end
+    end
+    elements
+  end
+
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)
