@@ -1557,10 +1557,12 @@ if defined?(Rails)
       end
     end
   end
+end
 
-  # Tag `sql.active_record` notifications with `"<Model> Load"` while a
-  # relation hydrates model rows, matching Rails' ActiveRecord::LogSubscriber.
-  if const_defined?(:Relation)
+# Tag `sql.active_record` notifications with `"<Model> Load"` while a
+# relation hydrates model rows, matching Rails' ActiveRecord::LogSubscriber.
+if defined?(ActiveRecord::Relation)
+  module ActiveRecord
     module RelationSqlLoadName
       def load_records
         prev = Thread.current[:__rh_sql_query_name]
