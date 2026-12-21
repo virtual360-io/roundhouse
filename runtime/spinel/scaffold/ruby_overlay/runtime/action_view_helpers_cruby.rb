@@ -165,7 +165,7 @@ module ActionView
       unless opts.is_a?(Hash) && (opts.key?(:id) || opts.key?("id"))
         head[:id] = sanitize_to_id(name_s)
       end
-      "<textarea#{render_attrs(head)}#{render_attrs(opts)}>\n#{html_escape(content.to_s)}</textarea>"
+      SafeString.new("<textarea#{render_attrs(head)}#{render_attrs(opts)}>\n#{html_escape(content.to_s)}</textarea>")
     end
 
     # Rails' `ActionView::Helpers::TextHelper#highlight`: highlight matching

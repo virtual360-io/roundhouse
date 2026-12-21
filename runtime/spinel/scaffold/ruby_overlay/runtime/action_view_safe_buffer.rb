@@ -114,10 +114,17 @@ module ActionView
       end
     end
 
-    # Rails' HTML tag/link/button helpers return `ActiveSupport::SafeBuffer`
+    # Rails' HTML tag/link/button/form/asset helpers return `ActiveSupport::SafeBuffer`
     # (`SafeString` on CRuby) so composing them with `safe_join` does not
     # double-escape the generated tags.
-    %i[link_to link_to_raw button_to button_to_raw content_tag content_tag_html].each do |helper_name|
+    %i[
+      link_to link_to_raw button_to button_to_raw content_tag content_tag_html
+      hidden_field_tag input_field_tag file_field_tag text_area_tag
+      select_tag select_tag_html options_for_select
+      label_tag submit_tag button_tag
+      image_tag stylesheet_link_tag javascript_include_tag
+      csrf_meta_tags csp_meta_tag javascript_importmap_tags
+    ].each do |helper_name|
       next unless singleton_class.method_defined?(helper_name)
       raw_alias = :"__rh_raw_#{helper_name}"
       singleton_class.alias_method(raw_alias, helper_name) unless singleton_class.method_defined?(raw_alias)
