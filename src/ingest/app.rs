@@ -3025,6 +3025,36 @@ end
     }
     app.views.extend(view_lookup.select(&app, dir, &walked, &ingested));
 
+    // Synthesize turbo-rails' built-in `layouts/turbo_rails/frame.html.erb`
+    // when a controller declares `layout "turbo_rails/frame"` and the host app
+    // does not supply its own override.
+    let uses_turbo_frame_layout = app.controllers.iter().any(|c| {
+        matches!(
+            &c.layout,
+            crate::dialect::LayoutDecl::Declared(call)
+                if matches!(
+                    &call.value,
+                    crate::dialect::LayoutValue::Name { name } if name.as_str() == "turbo_rails/frame"
+                )
+        )
+    });
+    if uses_turbo_frame_layout
+        && !app
+            .views
+            .iter()
+            .any(|v| v.name.as_str() == "layouts/turbo_rails/frame" && v.format.as_str() == "html")
+    {
+        const TURBO_FRAME_LAYOUT: &str = "<html>\n  <head>\n    <%= csrf_meta_tags %>\n    <%= yield :head %>\n  </head>\n  <body>\n    <%= yield %>\n  </body>\n</html>\n";
+        if let Some(view) = unwrap_or_record(ingest_template(
+            TURBO_FRAME_LAYOUT,
+            Path::new("layouts/turbo_rails/frame.html.erb"),
+            "app/views/layouts/turbo_rails/frame.html.erb",
+            ViewEngine::Erb.compile_fn(),
+        ))? {
+            app.views.push(view);
+        }
+    }
+
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
     // (`include SessionTestHelper, MentionTestHelper, TurboTestHelper`).

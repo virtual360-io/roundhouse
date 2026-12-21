@@ -1232,3 +1232,45 @@ if defined?(RequestDispatch)
     end
   end
 end
+
+# Share `ActiveJob.performed` and `Broadcasts` log across threads in CRuby
+# test mode behind Mutexes so integration tests that spawn an in-process
+# threaded HTTP server (e.g. `Puma::Server.new(Rails.application)`) observe
+# jobs enqueued and Turbo Streams broadcast by server worker threads.
+if defined?(ActiveJob)
+  module ActiveJob
+    TEST_PERFORMED_LOCK = Mutex.new unless const_defined?(:TEST_PERFORMED_LOCK, false)
+    TEST_PERFORMED = [] unless const_defined?(:TEST_PERFORMED, false)
+
+    def self.record_performed(job_name)
+      TEST_PERFORMED_LOCK.synchronize { TEST_PERFORMED << job_name }
+      nil
+    end
+
+    def self.performed
+      TEST_PERFORMED_LOCK.synchronize { TEST_PERFORMED.dup }
+    end
+  end
+end
+
+if defined?(Broadcasts)
+  module Broadcasts
+    TEST_LOG_LOCK = Mutex.new unless const_defined?(:TEST_LOG_LOCK, false)
+    TEST_LOG = [] unless const_defined?(:TEST_LOG, false)
+
+    def self.reset_log!
+      return nil unless Thread.current == Thread.main
+      TEST_LOG_LOCK.synchronize { TEST_LOG.clear }
+      nil
+    end
+
+    def self.log
+      TEST_LOG_LOCK.synchronize { TEST_LOG.dup }
+    end
+
+    def self.log_append(entry)
+      TEST_LOG_LOCK.synchronize { TEST_LOG << entry }
+      nil
+    end
+  end
+end

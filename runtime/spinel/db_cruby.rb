@@ -1962,7 +1962,16 @@ module Db
   # (SqliteAdapter.select_rows) reads through this so model attributes
   # carry real types, matching what ActiveRecord hands the app.
   def self.column_value(handle, i)
-    handle[:row][i]
+    v = handle[:row][i]
+    if v.is_a?(String) && v.encoding == Encoding::BINARY
+      stmt = handle[:stmt]
+      col_type = stmt && stmt.respond_to?(:types) ? stmt.types[i] : nil
+      unless col_type && col_type.to_s.casecmp?("blob")
+        utf8 = v.dup.force_encoding(Encoding::UTF_8)
+        return utf8 if utf8.valid_encoding?
+      end
+    end
+    v
   end
 
   def self.column_count(handle)

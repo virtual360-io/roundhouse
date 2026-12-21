@@ -284,6 +284,7 @@ fn boot_configured(target: &str) -> bool {
         || normalized.starts_with("Rails.application.config.active_record.encryption[")
         || normalized == "ActiveSupport::Notifications.subscribe"
         || normalized == "ActiveSupport::Notifications.monotonic_subscribe"
+        || normalized == "GlobalID::Locator.use"
     {
         return true;
     }

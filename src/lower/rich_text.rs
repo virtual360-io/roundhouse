@@ -778,12 +778,48 @@ fn push_owner_methods(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol
                         right: Expr::new(
                             Span::synthetic(),
                             ExprNode::BoolOp {
-                                op: BoolOpKind::And,
+                                op: BoolOpKind::Or,
                                 surface: BoolOpSurface::default(),
-                                left: eq_zero(no_arg_send(ivar(cache.as_str()), "id")),
-                                right: no_arg_send(
-                                    no_arg_send(ivar(cache.as_str()), "body"),
-                                    "blank?",
+                                left: Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::BoolOp {
+                                        op: BoolOpKind::And,
+                                        surface: BoolOpSurface::default(),
+                                        left: eq_zero(no_arg_send(ivar(cache.as_str()), "id")),
+                                        right: no_arg_send(
+                                            no_arg_send(ivar(cache.as_str()), "body"),
+                                            "blank?",
+                                        ),
+                                    },
+                                ),
+                                right: Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::BoolOp {
+                                        op: BoolOpKind::And,
+                                        surface: BoolOpSurface::default(),
+                                        left: Expr::new(
+                                            Span::synthetic(),
+                                            ExprNode::BoolOp {
+                                                op: BoolOpKind::And,
+                                                surface: BoolOpSurface::default(),
+                                                left: no_arg_send(ivar(cache.as_str()), "persisted?"),
+                                                right: Expr::new(
+                                                    Span::synthetic(),
+                                                    ExprNode::Send {
+                                                        recv: Some(no_arg_send(ivar(cache.as_str()), "record_id")),
+                                                        method: Symbol::from("=="),
+                                                        args: vec![ivar("id")],
+                                                        block: None,
+                                                        parenthesized: false,
+                                                    },
+                                                ),
+                                            },
+                                        ),
+                                        right: no_arg_send(
+                                            no_arg_send(ivar(cache.as_str()), "changed?"),
+                                            "!",
+                                        ),
+                                    },
                                 ),
                             },
                         ),

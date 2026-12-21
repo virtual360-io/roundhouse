@@ -137,6 +137,12 @@ module ActionView
       out
     end
 
+    # Evaluate a lazy CRuby `render layout:` block (or pass a pre-rendered
+    # String / nil through) when a layout partial actually reaches `<%= yield %>`.
+    def self.render_yield(value)
+      value.is_a?(Proc) ? value.call.to_s : value.to_s
+    end
+
     # Rails' `tag_options` for a single dynamic attribute: expand nested Hash
     # values (`data: { fact: "save" }`, `aria: { label: "x" }`, `class: { a: true }`)
     # through `render_attrs`, honor boolean attributes (`disabled: true/false`),

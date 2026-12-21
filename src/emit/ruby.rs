@@ -1604,7 +1604,9 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // CodeRabbit): see `emit_lowered_views_and_jbuilder`'s doc comment
     // for why the two formats' hoisted helper constants must share one
     // `apply_helper_lowering` pass when they land in the same app.
-    files.extend(emit_lowered_views_and_jbuilder(app, cruby));
+    files.extend(crate::lower::view_to_library::with_lazy_layout_body(cruby, || {
+        emit_lowered_views_and_jbuilder(app, cruby)
+    }));
 
     // RouteHelpers — `app/route_helpers.rb` with `def self.<x>_path(args)`
     // per named route. Generated from `app.routes`; supersedes the

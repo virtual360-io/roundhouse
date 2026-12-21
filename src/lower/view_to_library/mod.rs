@@ -56,6 +56,26 @@ pub(crate) use self::walker::link_to_if_params_shadowing_nested_locals;
 use self::form_wrapper::{FormWrapperHelper, form_wrapper_helpers};
 use self::walker::walk_body;
 
+thread_local! {
+    static LAZY_LAYOUT_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn lazy_layout_body() -> bool {
+    LAZY_LAYOUT_BODY.with(|c| c.get())
+}
+
+pub(crate) fn with_lazy_layout_body<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LAZY_LAYOUT_BODY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = LAZY_LAYOUT_BODY.with(|c| c.replace(enabled));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// Bulk entry: lower every view, then type their bodies against a
 /// shared registry so dispatch on framework helpers (ViewHelpers,
 /// RouteHelpers, Inflector), sibling view modules, and model classes
@@ -2089,6 +2109,10 @@ pub(crate) fn insert_framework_stubs(
     vh.class_methods.insert(
         Symbol::from("turbo_frame_request_id"),
         fn_sig(vec![], option_string.clone()),
+    );
+    vh.class_methods.insert(
+        Symbol::from("render_yield"),
+        fn_sig(vec![(Symbol::from("value"), Ty::Untyped)], Ty::Str),
     );
     // form_with macro-inline primitives (Wedge 1b-i). The inlined
     // form_with expansion calls these as small typed-scalar runtime

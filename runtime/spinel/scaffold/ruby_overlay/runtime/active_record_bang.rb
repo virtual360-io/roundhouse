@@ -1231,6 +1231,10 @@ module ActiveRecord
   # columns such as `admin: false` do not report `saved_change_to_admin?`,
   # and changing them on create reports `[false, true]` instead of `[nil, true]`).
   class Base
+    # Schema column defaults read via `PRAGMA table_info` directly on the raw
+    # DB handle (avoiding SQL notification pollution) so newly created records
+    # diff `saved_changes` against the table's defaults, matching Rails'
+    # ActiveRecord::Dirty.
     def self._rh_column_defaults
       return @__rh_column_defaults if instance_variable_defined?(:@__rh_column_defaults) && !@__rh_column_defaults.nil?
       return {} unless respond_to?(:table_name) && table_name && !table_name.empty?
@@ -2073,5 +2077,29 @@ module ActiveModel
       else Value.new
       end
     end unless respond_to?(:lookup)
+  end
+end
+
+# Emitted CRuby apps run directly with `ruby` without `bundle exec`, so
+# `Bundler` may not be loaded when application code invokes
+# `Bundler.unbundled_env` / `Bundler.with_unbundled_env` before spawning
+# external commands (e.g. `git http-backend`).
+unless defined?(::Bundler)
+  module ::Bundler
+    def self.unbundled_env
+      ENV.to_h
+    end
+
+    def self.original_env
+      ENV.to_h
+    end
+
+    def self.with_unbundled_env
+      yield
+    end
+
+    def self.with_original_env
+      yield
+    end
   end
 end

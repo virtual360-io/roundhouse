@@ -1035,11 +1035,12 @@ pub(super) fn emit_tag_builder_inline(
         }
     }
 
+    let tag_name = element.replace('_', "-");
     let mut out: Vec<Expr> = Vec::new();
-    out.push(emit_open_builder_tag(element, &opts, ctx));
+    out.push(emit_open_builder_tag(&tag_name, &opts, ctx));
     let inner_ctx = ctx.with_locals(params.iter().map(|p| p.as_str().to_string()));
     out.extend(walk_body(body, &inner_ctx));
-    out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
+    out.push(accumulator_append_call(lit_str(format!("</{tag_name}>")), ctx));
     out
 }
 
@@ -1078,8 +1079,9 @@ pub(super) fn emit_tag_builder_void_or_content(
         }
     }
 
-    let mut out: Vec<Expr> = vec![emit_open_builder_tag(element, &opts, ctx)];
-    if is_void_element(element) {
+    let tag_name = element.replace('_', "-");
+    let mut out: Vec<Expr> = vec![emit_open_builder_tag(&tag_name, &opts, ctx)];
+    if is_void_element(&tag_name) {
         return out;
     }
     if let Some(c) = content {
@@ -1092,7 +1094,7 @@ pub(super) fn emit_tag_builder_void_or_content(
         };
         out.push(accumulator_append_call(written, ctx));
     }
-    out.push(accumulator_append_call(lit_str(format!("</{element}>")), ctx));
+    out.push(accumulator_append_call(lit_str(format!("</{tag_name}>")), ctx));
     out
 }
 

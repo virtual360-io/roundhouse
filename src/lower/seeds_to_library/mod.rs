@@ -198,7 +198,37 @@ fn assoc_create_rewrite(
             owner
                 .associations()
                 .find(|a| matches!(a, crate::dialect::Association::HasMany { name, .. } if name == assoc_method))
-                .and_then(|a| crate::lower::scope_chain::automatic_inverse(models, owner, a))
+                .and_then(|a| {
+                    if let crate::dialect::Association::HasMany {
+                        target,
+                        foreign_key,
+                        through: None,
+                        as_interface: None,
+                        inverse_of: Some(inv),
+                        ..
+                    } = a
+                    {
+                        if a.owner_key().as_str() == "id"
+                            && models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                                tm.associations().any(|ta| {
+                                    matches!(
+                                        ta,
+                                        crate::dialect::Association::BelongsTo {
+                                            name: bt,
+                                            foreign_key: bt_fk,
+                                            polymorphic: false,
+                                            primary_key: None,
+                                            ..
+                                        } if bt == inv && bt_fk == foreign_key
+                                    )
+                                })
+                            })
+                        {
+                            return Some(inv.clone());
+                        }
+                    }
+                    crate::lower::scope_chain::automatic_inverse(models, owner, a)
+                })
         })
     } else {
         None

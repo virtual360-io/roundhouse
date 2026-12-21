@@ -262,6 +262,7 @@ fn ingest_route_file_in_frame(
     // helpers live on the engine, not on the app's `url_helpers` — so it
     // is not folded into this table.
     ROUTE_PATH_LOCALS.with(|l| l.borrow_mut().clear());
+    ROUTE_LAMBDA_LOCALS.with(|l| l.borrow_mut().clear());
     let mut draw_calls = top_level_app_draws(&root);
     if draw_calls.is_empty() && app_file {
         // A draw nested inside something else (a conditional, a
@@ -1366,6 +1367,26 @@ fn ingest_route_stmts<'pr>(
             ROUTE_PATH_LOCALS.with(|l| {
                 l.borrow_mut().insert(constant_id_str(&write.name()).to_string(), parts);
             });
+            // `with_query = ->(path, request) { … }` — a route-file helper
+            // lambda callable inside `redirect { … }` blocks.
+            if let Ok(expr) = super::expr::ingest_expr(&write.value(), file) {
+                if let crate::expr::ExprNode::Lambda {
+                    params,
+                    rest_param: None,
+                    extra_params,
+                    block_param: None,
+                    body,
+                    ..
+                } = *expr.node
+                {
+                    if extra_params.is_empty() {
+                        ROUTE_LAMBDA_LOCALS.with(|l| {
+                            l.borrow_mut()
+                                .insert(constant_id_str(&write.name()).to_string(), (params, body));
+                        });
+                    }
+                }
+            }
             continue;
         }
         // `case` / `case in`, and any other non-call, used to fall
@@ -2848,11 +2869,16 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if names.len() > 2 || names.iter().any(|name| !name.starts_with('_') && name != "params" && name != "request" && name != "req") {
+    if names.len() > 2
+        || names
+            .iter()
+            .any(|name| !name.starts_with('_') && name != "params" && name != "request" && name != "req")
+    {
         return None;
     }
     let body = block.body()?;
     let mut source = super::expr::ingest_expr(&body, "<redirect>").ok()?;
+    inline_route_lambdas(&mut source);
     let unused_underscored: Vec<&str> = names.iter().filter(|n| n.starts_with('_')).map(String::as_str).collect();
     if !unused_underscored.is_empty() && expr_references_any(&source, &unused_underscored) {
         return None;
@@ -3712,6 +3738,7 @@ fn ingest_route_file_include(
     // the caller's later `load(routes_path.join(…))`, nor a concern's
     // `base =` its later `"#{base}/…"` paths.
     let caller_locals = ROUTE_PATH_LOCALS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let caller_lambdas = ROUTE_LAMBDA_LOCALS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     eval::push_frame();
     let included = (|| -> IngestResult<Option<RouteSpec>> {
         let drawn = top_level_app_draws(&root);
@@ -3747,6 +3774,7 @@ fn ingest_route_file_include(
     eval::pop_frame();
     cx.active.borrow_mut().pop();
     ROUTE_PATH_LOCALS.with(|l| *l.borrow_mut() = caller_locals);
+    ROUTE_LAMBDA_LOCALS.with(|l| *l.borrow_mut() = caller_lambdas);
     included
 }
 
@@ -3766,6 +3794,80 @@ fn route_file_key(node: &Node<'_>) -> Option<String> {
 thread_local! {
     /// Path fragments of the route file's local variables, by name.
     static ROUTE_PATH_LOCALS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::default());
+    /// Simple local lambdas (`name = ->(a, b) { … }`) bound in the current route
+    /// file, available for beta-reduction inside `redirect { … }` blocks.
+    static ROUTE_LAMBDA_LOCALS: RefCell<HashMap<String, (Vec<Symbol>, crate::expr::Expr)>> = RefCell::new(HashMap::default());
+}
+
+fn substitute_lambda_params(
+    expr: &mut crate::expr::Expr,
+    bindings: &HashMap<Symbol, crate::expr::Expr>,
+) {
+    use crate::expr::ExprNode;
+    if bindings.is_empty() {
+        return;
+    }
+    match &mut *expr.node {
+        ExprNode::Var { name, .. } => {
+            if let Some(replacement) = bindings.get(name) {
+                *expr = replacement.clone();
+                return;
+            }
+        }
+        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            if let Some(replacement) = bindings.get(method) {
+                *expr = replacement.clone();
+                return;
+            }
+        }
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
+            let mut inner = bindings.clone();
+            for p in params.iter().chain(rest_param.iter()).chain(block_param.iter()).chain(block_locals.iter()) {
+                inner.remove(p);
+            }
+            for ep in extra_params.iter() {
+                inner.remove(&ep.name);
+            }
+            substitute_lambda_params(body, &inner);
+            return;
+        }
+        _ => {}
+    }
+    expr.node.for_each_child_mut(&mut |c| substitute_lambda_params(c, bindings));
+}
+
+fn inline_route_lambdas(expr: &mut crate::expr::Expr) {
+    use crate::expr::ExprNode;
+    expr.node.for_each_child_mut(&mut |c| inline_route_lambdas(c));
+    let callee_name = |node: &crate::expr::Expr| -> Option<String> {
+        match &*node.node {
+            ExprNode::Var { name, .. } => Some(name.as_str().to_string()),
+            ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+                Some(method.as_str().to_string())
+            }
+            _ => None,
+        }
+    };
+    let call_info = match &*expr.node {
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "call" =>
+        {
+            callee_name(r).map(|n| (n, args.clone()))
+        }
+        ExprNode::Apply { fun, args, block: None } => callee_name(fun).map(|n| (n, args.clone())),
+        _ => None,
+    };
+    if let Some((name, args)) = call_info {
+        let found = ROUTE_LAMBDA_LOCALS.with(|l| l.borrow().get(&name).cloned());
+        if let Some((params, mut lbody)) = found
+            && params.len() == args.len()
+        {
+            let bindings: HashMap<Symbol, crate::expr::Expr> =
+                params.into_iter().zip(args).collect();
+            substitute_lambda_params(&mut lbody, &bindings);
+            *expr = lbody;
+        }
+    }
 }
 
 fn path_fragments(node: &Node<'_>, out: &mut Vec<String>) {
