@@ -7244,6 +7244,82 @@ fn rewrite_helper_calls(
         // helpers BENEATH a template's locals). Args are FORWARDED
         // rather than required to be empty: Rails allows a helper_method
         // to take them.
+        if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node
+            && method.as_str() == "respond_to?"
+            && !args.is_empty()
+            && args.len() <= 2
+            && !own_methods.contains(method)
+            && !own_params.contains(method)
+        {
+            let target_sym = match &*args[0].node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
+                _ => None,
+            };
+            if let Some(target_sym) = target_sym
+                && view_visible.contains(&target_sym)
+                && !index.contains_key(&target_sym)
+                && !own_methods.contains(&target_sym)
+            {
+                let span = expr.span;
+                let mk_controller = || {
+                    Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(Expr::new(
+                                span,
+                                ExprNode::Const {
+                                    path: vec![
+                                        Symbol::from("ActionController"),
+                                        Symbol::from("Current"),
+                                    ],
+                                },
+                            )),
+                            method: Symbol::from("controller"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )
+                };
+                let non_nil = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            span,
+                            ExprNode::Send {
+                                recv: Some(mk_controller()),
+                                method: Symbol::from("nil?"),
+                                args: vec![],
+                                block: None,
+                                parenthesized: false,
+                            },
+                        )),
+                        method: Symbol::from("!"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                let check = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(mk_controller()),
+                        method: Symbol::from("respond_to?"),
+                        args: args.clone(),
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                *expr.node = ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::And,
+                    surface: crate::expr::BoolOpSurface::default(),
+                    left: non_nil,
+                    right: check,
+                };
+                return;
+            }
+        }
         if let ExprNode::Send { recv: None, method, args, block, .. } = &*expr.node {
             if view_visible.contains(method)
                 && !index.contains_key(method)
@@ -16675,7 +16751,7 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
             );
         }
 
-        let src = preload_methods_source(model, app);
+        let src = preload_methods_source(lc, model, app);
         let methods = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
             panic!("apply_preload_lowering: generated source failed to parse: {e}\n{src}")
         });
@@ -16877,6 +16953,10 @@ enum PreloadKind {
         as_type: Option<(String, String)>,
         scope_chain: Option<(bool, String)>,
     },
+    /// Scoped `has_many` whose reader's lowered relation chain depends only on
+    /// `{ fk: @owner_key }` and has no `limit`/`offset`, allowing batched IN
+    /// preloading with the scope's filters and orderings preserved.
+    HasManyScoped { fk: String, owner_key: String, target: String, load_expr: String },
     /// `has_one` — same FK-on-target batch as has_many, installing one
     /// record (or nil) per owner through the single-record preload setter.
     HasOne {
@@ -17373,9 +17453,143 @@ fn through_hop_preload_kind(model: &crate::dialect::Model, assoc: &crate::dialec
     })
 }
 
+/// Extract a batchable relation expression for a scoped `has_many` from its
+/// already-lowered instance reader on `lc`, rewriting the single
+/// `{ fk: @owner_key }` lookup into `{ fk: ids }`. Returns `None` if the
+/// scope references `self`, another ivar, a local variable, `super`, or
+/// `limit`/`offset` (which cannot be shared across owners in one IN query).
+fn scoped_has_many_batch_expr(
+    lc: &LibraryClass,
+    assoc_name: &Symbol,
+    fk: &Symbol,
+    owner_key: &Symbol,
+) -> Option<String> {
+    let reader = lc
+        .methods
+        .iter()
+        .find(|m| m.receiver == MethodReceiver::Instance && m.name == *assoc_name)?;
+    let cache_ivar = Symbol::from(format!("{}_cache", assoc_name.as_str()));
+    let mut query = match &*reader.body.node {
+        ExprNode::Seq { exprs } => {
+            if let Some(ExprNode::Send { method, args, .. }) = exprs.last().map(|e| &*e.node)
+                && method.as_str() == "_association_proxy"
+                && args.len() >= 6
+            {
+                args[5].clone()
+            } else if let Some(val) = exprs.iter().rev().find_map(|stmt| match &*stmt.node {
+                ExprNode::Assign { target: LValue::Ivar { name }, value } if *name == cache_ivar => {
+                    Some(value.clone())
+                }
+                _ => None,
+            }) {
+                val
+            } else {
+                return None;
+            }
+        }
+        ExprNode::Send { method, args, .. }
+            if method.as_str() == "_association_proxy" && args.len() >= 6 =>
+        {
+            args[5].clone()
+        }
+        _ => return None,
+    };
+    if let ExprNode::If { else_branch, .. } = &*query.node {
+        query = else_branch.clone();
+    }
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*query.node
+        && method.as_str() == "to_a"
+        && args.is_empty()
+    {
+        query = r.clone();
+    }
+    fn rewrite_and_validate(
+        expr: &mut Expr,
+        fk: &Symbol,
+        owner_key: &Symbol,
+        replaced: &mut usize,
+        in_fk_value: bool,
+    ) -> bool {
+        match &mut *expr.node {
+            ExprNode::SelfRef | ExprNode::Super { .. } | ExprNode::Var { .. } => return false,
+            ExprNode::Ivar { name } => {
+                if in_fk_value && name == owner_key {
+                    *replaced += 1;
+                    *expr.node = ExprNode::Var {
+                        id: crate::ident::VarId(0),
+                        name: Symbol::from("ids"),
+                    };
+                    return true;
+                }
+                return false;
+            }
+            ExprNode::Send { recv, method, args, block, .. } => {
+                if matches!(method.as_str(), "limit" | "offset") {
+                    return false;
+                }
+                if let Some(r) = recv
+                    && !rewrite_and_validate(r, fk, owner_key, replaced, false)
+                {
+                    return false;
+                }
+                let is_where = method.as_str() == "where";
+                for arg in args.iter_mut() {
+                    if is_where && let ExprNode::Hash { entries, .. } = &mut *arg.node {
+                        for (k, v) in entries.iter_mut() {
+                            let is_fk = matches!(
+                                &*k.node,
+                                ExprNode::Lit { value: Literal::Sym { value } } if value == fk
+                            ) || matches!(
+                                &*k.node,
+                                ExprNode::Lit { value: Literal::Str { value } } if value == fk.as_str()
+                            );
+                            if !rewrite_and_validate(k, fk, owner_key, replaced, false)
+                                || !rewrite_and_validate(v, fk, owner_key, replaced, is_fk)
+                            {
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
+                    if !rewrite_and_validate(arg, fk, owner_key, replaced, false) {
+                        return false;
+                    }
+                }
+                if let Some(b) = block
+                    && !rewrite_and_validate(b, fk, owner_key, replaced, false)
+                {
+                    return false;
+                }
+                true
+            }
+            ExprNode::Hash { entries, .. } => entries.iter_mut().all(|(k, v)| {
+                rewrite_and_validate(k, fk, owner_key, replaced, false)
+                    && rewrite_and_validate(v, fk, owner_key, replaced, false)
+            }),
+            ExprNode::Array { elements, .. } => elements
+                .iter_mut()
+                .all(|el| rewrite_and_validate(el, fk, owner_key, replaced, false)),
+            ExprNode::BoolOp { left, right, .. } => {
+                rewrite_and_validate(left, fk, owner_key, replaced, false)
+                    && rewrite_and_validate(right, fk, owner_key, replaced, false)
+            }
+            ExprNode::Cast { value, .. } => {
+                rewrite_and_validate(value, fk, owner_key, replaced, false)
+            }
+            ExprNode::Lit { .. } | ExprNode::Const { .. } => true,
+            _ => false,
+        }
+    }
+    let mut replaced = 0usize;
+    if !rewrite_and_validate(&mut query, fk, owner_key, &mut replaced, false) || replaced != 1 {
+        return None;
+    }
+    Some(super::expr::emit_expr(&query))
+}
+
 /// Select association shapes whose batch queries preserve the reader's filters,
 /// resolving each against the app model registry and its table metadata.
-fn preload_targets(model: &crate::dialect::Model, app: &App) -> Vec<(String, PreloadKind)> {
+fn preload_targets(lc: &LibraryClass, model: &crate::dialect::Model, app: &App) -> Vec<(String, PreloadKind)> {
     use crate::dialect::Association;
 
     let model_exists = |id: &ClassId| app.models.iter().any(|m| &m.name == id);
@@ -17395,6 +17609,28 @@ fn preload_targets(model: &crate::dialect::Model, app: &App) -> Vec<(String, Pre
             continue;
         }
         match assoc {
+            Association::HasMany {
+                name,
+                target,
+                foreign_key,
+                through: None,
+                scope: Some(_),
+                as_interface: None,
+                ..
+            } if model_exists(target) => {
+                let owner_key = assoc.owner_key();
+                if let Some(load_expr) = scoped_has_many_batch_expr(lc, name, foreign_key, &owner_key) {
+                    out.push((
+                        name.as_str().to_string(),
+                        PreloadKind::HasManyScoped {
+                            fk: foreign_key.as_str().to_string(),
+                            owner_key: owner_key.as_str().to_string(),
+                            target: target.0.as_str().to_string(),
+                            load_expr,
+                        },
+                    ));
+                }
+            }
             // Through: same two-hop resolution as
             // `apply_through_assoc_lowering`; assoc scopes other than a
             // plain `order("...")` (or none) don't batch — the lazy
@@ -17531,8 +17767,8 @@ fn order_literal(scope_body: &Expr) -> Option<&str> {
 /// through `runtime_src::parse_methods`). Templates stay boring on
 /// purpose: statement-level assigns and explicit nil-guards round-trip
 /// through every walker; no `||=`-on-index, no ternaries.
-fn preload_methods_source(model: &crate::dialect::Model, app: &App) -> String {
-    let targets = preload_targets(model, app);
+fn preload_methods_source(lc: &LibraryClass, model: &crate::dialect::Model, app: &App) -> String {
+    let targets = preload_targets(lc, model, app);
     let mut src = String::new();
 
     // Batch loaders + belongs_to cache setters.
@@ -17603,6 +17839,42 @@ def self._preload_batch_{name}(records)
   loaded = []
   if ids.length > 0
 {load}
+  end
+  grouped = {{}}
+  loaded.each do |rec|
+    k = rec.{fk}
+    grouped[k] = [] if grouped[k].nil?
+    grouped[k] << rec
+  end
+  records.each do |r|
+    if r.{name}_loaded?
+      r.{name}_target.each do |held|
+        loaded << held
+      end
+    else
+      r._preload_{name}(grouped[r.{owner_key}] || [])
+    end
+  end
+  loaded
+end
+"#
+                );
+            }
+            PreloadKind::HasManyScoped { fk, owner_key, load_expr, .. } => {
+                let collect_keys = collect_owner_keys(owner_key).replace('\n', "\n  ");
+                let _ = write!(
+                    src,
+                    r#"
+def self._preload_batch_{name}(records)
+  ids = []
+  records.each do |r|
+    unless r.{name}_loaded?
+  {collect_keys}
+    end
+  end
+  loaded = []
+  if ids.length > 0
+    loaded = ({load_expr}).to_a
   end
   grouped = {{}}
   loaded.each do |rec|
@@ -17962,6 +18234,7 @@ end
             let target = match kind {
                 PreloadKind::BelongsTo { target, .. } => Some(target.as_str()),
                 PreloadKind::HasMany { target, .. } => Some(target.as_str()),
+                PreloadKind::HasManyScoped { target, .. } => Some(target.as_str()),
                 PreloadKind::HasOne { target, .. } => Some(target.as_str()),
                 PreloadKind::Through { target, .. } => Some(target.as_str()),
                 PreloadKind::ThroughHop { target, .. } => Some(target.as_str()),

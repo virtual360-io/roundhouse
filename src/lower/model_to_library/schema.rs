@@ -5803,6 +5803,10 @@ fn enum_int_call_as(model: &Model, col: &Column, text: Expr, nullable: bool) -> 
 fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_relation: super::RuntimeRelation, cruby_unset_defaults: bool) -> MethodDef {
     let name = Symbol::from("name");
     let value = Symbol::from("value");
+    let ruby_family = runtime_relation == super::RuntimeRelation::Present;
+    let send = |recv, method, args| Expr::new(Span::synthetic(), ExprNode::Send {
+        recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true,
+    });
 
     // Each branch assigns the untyped `value` param to a typed @ivar.
     // Wrap the RHS in a Cast IR node carrying the column's declared
@@ -5875,7 +5879,11 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             };
             crate::expr::Arm {
                 pattern: crate::expr::Pattern::Lit {
-                    value: Literal::Sym { value: c.name.clone() },
+                    value: if ruby_family {
+                        Literal::Str { value: c.name.as_str().to_string() }
+                    } else {
+                        Literal::Sym { value: c.name.clone() }
+                    },
                 },
                 guard: None,
                 body,
@@ -5942,7 +5950,17 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
                 },
             )
         };
-        arms.push(crate::expr::Arm { pattern: crate::expr::Pattern::Lit { value: Literal::Sym { value: attribute } }, guard: None, body });
+        arms.push(crate::expr::Arm {
+            pattern: crate::expr::Pattern::Lit {
+                value: if ruby_family {
+                    Literal::Str { value: attribute.as_str().to_string() }
+                } else {
+                    Literal::Sym { value: attribute }
+                },
+            },
+            guard: None,
+            body,
+        });
     }
     let body = if arms.is_empty() {
         nil_lit()
@@ -5950,7 +5968,11 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
         Expr::new(
             Span::synthetic(),
             ExprNode::Case {
-                scrutinee: var_ref(name.clone()),
+                scrutinee: if ruby_family {
+                    send(var_ref(name.clone()), "to_s", vec![])
+                } else {
+                    var_ref(name.clone())
+                },
                 arms,
             },
         )

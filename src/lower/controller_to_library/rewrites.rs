@@ -190,29 +190,149 @@ pub(super) fn rewrite_render_to_views(
     // resource name (`HomeController` → module "Home" → "home").
     let current_action = current_action.to_string();
     let controller_name = crate::naming::snake_case(&module_name_owned);
-    // Not in a helper method: Rails' bare `render` names the request's action, which a helper does not know.
-    let named;
-    let expr = if is_action {
-        named = map_expr(expr, &|e| match &*e.node {
-            ExprNode::Send { recv: None, method, args, block: None, .. }
-                if method.as_str() == "render" && (args.is_empty() || only_format_marker(args)) =>
-            {
-                let mut named = vec![Expr::new(e.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } })];
-                named.extend(args.iter().cloned());
-                Some(Expr::new(e.span, ExprNode::Send {
+    // Expand `render` with no template (inside an action) and `render action_name` /
+    // `render self.action_name` (inside an action or helper) into explicit template
+    // render calls so the view-dispatch pass below lowers each arm with its own
+    // ivars, flash, and layout wrapping.
+    let is_action_name_expr = |arg: &Expr| -> bool {
+        matches!(
+            &*arg.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "action_name"
+                    && args.is_empty()
+                    && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        )
+    };
+    let named = map_expr(expr, &|e| match &*e.node {
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if is_action
+                && method.as_str() == "render"
+                && (args.is_empty() || only_format_marker(args)) =>
+        {
+            let mut named = vec![Expr::new(
+                e.span,
+                ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } },
+            )];
+            named.extend(args.iter().cloned());
+            Some(Expr::new(
+                e.span,
+                ExprNode::Send {
                     recv: None,
                     method: method.clone(),
                     args: named,
                     block: None,
                     parenthesized: false,
-                }))
+                },
+            ))
+        }
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if (method.as_str() == "render" || method.as_str() == "render_to_string")
+                && !args.is_empty()
+                && is_action_name_expr(&args[0])
+                && has_own_module =>
+        {
+            if is_action {
+                let mut named = vec![Expr::new(
+                    args[0].span,
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(current_action.as_str()) } },
+                )];
+                named.extend(args[1..].iter().cloned());
+                return Some(Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: method.clone(),
+                        args: named,
+                        block: None,
+                        parenthesized: true,
+                    },
+                ));
             }
-            _ => None,
-        });
-        &named
-    } else {
-        expr
-    };
+            let mut stems: Vec<String> = view_ivars
+                .keys()
+                .filter(|(m, stem)| {
+                    m == &module_name_owned
+                        && !stem.starts_with('_')
+                        && !stem.ends_with("_json")
+                        && !stem.ends_with("_turbo_stream")
+                        && !stem.ends_with("_svg")
+                        && !stem.ends_with("_js")
+                        && !stem.ends_with("_css")
+                        && !stem.ends_with("_md")
+                        && !stem.ends_with("_rss")
+                        && !stem.ends_with("_atom")
+                        && !stem.ends_with("_xml")
+                })
+                .map(|(_, stem)| stem.clone())
+                .collect();
+            stems.sort();
+            stems.dedup();
+            if stems.is_empty() {
+                return None;
+            }
+            let mut arms: Vec<crate::expr::Arm> = stems
+                .into_iter()
+                .map(|stem| {
+                    let mut arm_args = vec![Expr::new(
+                        args[0].span,
+                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from(stem.as_str()) } },
+                    )];
+                    arm_args.extend(args[1..].iter().cloned());
+                    crate::expr::Arm {
+                        pattern: crate::expr::Pattern::Lit { value: Literal::Str { value: stem } },
+                        guard: None,
+                        body: Expr::new(
+                            e.span,
+                            ExprNode::Send {
+                                recv: None,
+                                method: method.clone(),
+                                args: arm_args,
+                                block: None,
+                                parenthesized: true,
+                            },
+                        ),
+                    }
+                })
+                .collect();
+            arms.push(crate::expr::Arm {
+                pattern: crate::expr::Pattern::Wildcard,
+                guard: None,
+                body: Expr::new(
+                    e.span,
+                    ExprNode::Raise {
+                        value: Expr::new(
+                            e.span,
+                            ExprNode::Send {
+                                recv: Some(typed_exception_const(&["ActionView", "MissingTemplate"], e.span)),
+                                method: Symbol::from("new"),
+                                args: vec![Expr::new(
+                                    e.span,
+                                    ExprNode::Send {
+                                        recv: Some(args[0].clone()),
+                                        method: Symbol::from("to_s"),
+                                        args: Vec::new(),
+                                        block: None,
+                                        parenthesized: true,
+                                    },
+                                )],
+                                block: None,
+                                parenthesized: true,
+                            },
+                        ),
+                    },
+                ),
+            });
+            Some(Expr::new(
+                e.span,
+                ExprNode::Case {
+                    scrutinee: args[0].clone(),
+                    arms,
+                },
+            ))
+        }
+        _ => None,
+    });
+    let expr = &named;
     // Dynamic positional template (`render template, status: :unprocessable_entity`
     // in a controller helper such as `def form_error(error, template)`): expand to
     // a `case template.to_s` over this controller's own action templates, with the

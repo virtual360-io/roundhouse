@@ -2700,6 +2700,12 @@ pub struct TestModule {
     /// scope on CRuby before the test class body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_level_loads: Vec<Expr>,
+    /// Top-level bare gem/library `require "..."` statements written in this
+    /// test file (e.g. `require "puma"`, `require "puma/server"`), excluding
+    /// test-harness and Rails framework entries. Re-emitted on CRuby when the
+    /// gem is available in the app's bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gem_requires: Vec<String>,
 }
 
 impl TestModule {
