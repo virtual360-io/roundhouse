@@ -81,6 +81,153 @@ fn record_return_overridden(
         || (method == "lock!" && source_methods.instance_method(class, "reload"))
 }
 
+/// Rewrite each tabled model's synthesized `_adapter_reload` so a missing row
+/// raises `::ActiveRecord::RecordNotFound` after finalizing the statement,
+/// matching Rails' `reload` / `lock!` / `with_lock` contract on Ruby targets.
+pub(super) fn apply_reload_not_found(lcs: &mut [LibraryClass], app: &App) {
+    let tabled: crate::det::HashSet<&ClassId> = app
+        .models
+        .iter()
+        .filter(|m| app.schema.tables.contains_key(&m.table.0))
+        .map(|m| &m.name)
+        .collect();
+    for lc in lcs {
+        if !tabled.contains(&lc.name) {
+            continue;
+        }
+        let Some(m) = lc
+            .methods
+            .iter_mut()
+            .find(|m| m.name.as_str() == "_adapter_reload" && m.receiver == MethodReceiver::Instance)
+        else {
+            continue;
+        };
+        let model_name = lc.name.0.as_str().to_string();
+        rewrite_reload_body_not_found(&mut m.body, &model_name);
+    }
+}
+
+fn rewrite_reload_body_not_found(body: &mut Expr, model_name: &str) -> bool {
+    let ExprNode::Seq { exprs } = &mut *body.node else {
+        return false;
+    };
+    let step_idx = exprs.iter().position(|e| {
+        matches!(
+            &*e.node,
+            ExprNode::If { cond, .. }
+                if matches!(
+                    &*cond.node,
+                    ExprNode::Send { recv: Some(r), method, .. }
+                        if method.as_str() == "step?"
+                            && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Db"))
+                )
+        )
+    });
+    let Some(step_idx) = step_idx else {
+        for e in exprs.iter_mut() {
+            if rewrite_reload_body_not_found(e, model_name) {
+                return true;
+            }
+        }
+        return false;
+    };
+    let finalize_idx = exprs.iter().enumerate().skip(step_idx + 1).find_map(|(i, e)| {
+        matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, .. }
+                if method.as_str() == "finalize"
+                    && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "Db"))
+        )
+        .then_some(i)
+    });
+    let Some(finalize_idx) = finalize_idx else {
+        return false;
+    };
+
+    let span = exprs[step_idx].span;
+    let found_id = VarId(0);
+    let found_name = Symbol::from("__rh_found");
+    let found_var = || {
+        let mut v = Expr::new(
+            span,
+            ExprNode::Var {
+                id: found_id,
+                name: found_name.clone(),
+            },
+        );
+        v.ty = Some(Ty::Bool);
+        v
+    };
+
+    let step_call = match &mut *exprs[step_idx].node {
+        ExprNode::If { cond, .. } => std::mem::replace(cond, found_var()),
+        _ => unreachable!(),
+    };
+    let mut assign_found = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: LValue::Var {
+                id: found_id,
+                name: found_name.clone(),
+            },
+            value: step_call,
+        },
+    );
+    assign_found.ty = Some(Ty::Bool);
+
+    let err_const = Expr::new(
+        span,
+        ExprNode::Const {
+            path: vec![
+                Symbol::from(""),
+                Symbol::from("ActiveRecord"),
+                Symbol::from("RecordNotFound"),
+            ],
+        },
+    );
+    let err_new = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(err_const),
+            method: Symbol::from("new"),
+            args: vec![
+                Expr::new(
+                    span,
+                    ExprNode::Lit {
+                        value: Literal::Str {
+                            value: format!("Couldn't find {model_name}"),
+                        },
+                    },
+                ),
+                Expr::new(
+                    span,
+                    ExprNode::Lit {
+                        value: Literal::Str {
+                            value: model_name.to_string(),
+                        },
+                    },
+                ),
+            ],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let raise_missing = Expr::new(
+        span,
+        ExprNode::If {
+            cond: found_var(),
+            then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            else_branch: Expr::new(span, ExprNode::Raise { value: err_new }),
+        },
+    );
+
+    // Insert the raise right after `Db.finalize(stmt)` first (higher index),
+    // then insert `__rh_found = Db.step?(stmt)` right before the `if`.
+    exprs.insert(finalize_idx + 1, raise_missing);
+    exprs.insert(step_idx, assign_found);
+    true
+}
+
 /// Lower library classes for Ruby and emit their source/RBS file pairs, grouping
 /// nested declarations with their owners where possible. Lifted Data factories
 /// participate in lowering but emit inside their owner's constant declaration,

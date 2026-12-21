@@ -215,6 +215,12 @@ pub(crate) struct AppDefinitions {
     /// on such a column must inspect `<col>_raw` instead of constant-folding
     /// against the non-nil `Int`/`Float` getter type.
     held_unset: HashSet<(ClassId, Symbol)>,
+    /// `ActiveSupport::CurrentAttributes` subclasses (flattened by
+    /// `ingest::current_attributes`). Attributes whose writes happen dynamically
+    /// or via `Current.set(...)` can type as `Ty::Nil` statically; reading a
+    /// blank predicate on them must dispatch at runtime rather than fold to
+    /// `AlwaysNil`.
+    current_attributes: HashSet<String>,
     runtime_strings: bool,
 }
 
@@ -245,7 +251,12 @@ impl AppDefinitions {
                 }
             }
         }
-        Self { own_predicate, own_empty, held_unset: HashSet::default(), runtime_strings: true }
+        let current_attributes: HashSet<String> = classes
+            .iter()
+            .filter(|(_, info)| info.is_current_attributes)
+            .map(|(id, _)| id.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        Self { own_predicate, own_empty, held_unset: HashSet::default(), current_attributes, runtime_strings: true }
     }
 
     pub(crate) fn collect(app: &App, runtime_strings: bool) -> Self {
@@ -277,7 +288,12 @@ impl AppDefinitions {
             super::validations::held_unset_columns(&app.models, &app.schema)
                 .into_iter()
                 .collect();
-        Self { own_predicate, own_empty, held_unset, runtime_strings }
+        let current_attributes: HashSet<String> = app
+            .current_attribute_classes
+            .iter()
+            .map(|id| id.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        Self { own_predicate, own_empty, held_unset, current_attributes, runtime_strings }
     }
 }
 
@@ -322,6 +338,58 @@ fn is_params_read(r: &Expr) -> bool {
             method.as_str() == "params" && args.is_empty()
         }
         _ => false,
+    }
+}
+
+/// True when `r` is a zero-arg attribute read on a `CurrentAttributes` class
+/// (e.g. `Current.config_operation_id` or an implicit-self read inside `Current`).
+fn is_current_attributes_read(r: &Expr, owner: Option<&ClassId>, defs: &AppDefinitions) -> bool {
+    if defs.current_attributes.is_empty() {
+        return false;
+    }
+    let ExprNode::Send { recv, args, block: None, .. } = &*r.node else {
+        return false;
+    };
+    if !args.is_empty() {
+        return false;
+    }
+    match recv.as_ref() {
+        Some(inner) => match &*inner.node {
+            ExprNode::Const { path } => {
+                let joined = path
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if defs.current_attributes.contains(&joined) {
+                    return true;
+                }
+                if !path.first().is_some_and(|s| s.as_str().is_empty())
+                    && let Some(owner_id) = owner
+                {
+                    let mut prefix = owner_id.0.as_str().trim_start_matches("::");
+                    loop {
+                        let candidate = format!("{prefix}::{joined}");
+                        if defs.current_attributes.contains(&candidate) {
+                            return true;
+                        }
+                        match prefix.rsplit_once("::") {
+                            Some((parent, _)) => prefix = parent,
+                            None => break,
+                        }
+                    }
+                }
+                false
+            }
+            ExprNode::SelfRef => owner.is_some_and(|o| {
+                defs.current_attributes.contains(o.0.as_str().trim_start_matches("::"))
+            }),
+            _ => false,
+        },
+        None => owner.is_some_and(|o| {
+            defs.current_attributes.contains(o.0.as_str().trim_start_matches("::"))
+        }),
     }
 }
 
@@ -581,6 +649,13 @@ fn try_rewrite(
         // `Object#blank?` branches on the VALUE, and so does the
         // runtime predicate: hand it the read.
         let grounding = if is_params_read(r) { Grounding::Runtime } else { classify(r.ty.as_ref(), defs) };
+        let grounding = if matches!(grounding, Grounding::AlwaysNil)
+            && is_current_attributes_read(r, owner, defs)
+        {
+            Grounding::Runtime
+        } else {
+            grounding
+        };
         // An IVAR read keeps its nil arm whatever its stamp says. An
         // unassigned ivar reads nil, and the controller-wide ivar
         // environment strips Nil on purpose (the find-then-guard idiom,

@@ -520,6 +520,9 @@ impl EnumConstants {
                     let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
                     self.foreign_taint.extend(scan.tainted);
                     self.foreign_key_taint.extend(scan.keys);
+                    self.foreign_rebinding_taint.extend(scan.rebinding_tainted);
+                    self.foreign_aliases.extend(scan.aliases);
+                    self.foreign_derived.extend(scan.derived);
                     self.reflected.extend(scan.reflected);
                     self.snapshot_taint.extend(scan.snapshot_taint);
                     self.snapshot_aliases.extend(scan.snapshot_aliases);
@@ -537,13 +540,16 @@ impl EnumConstants {
                         .filter(|(_, value)| matches!(value, EnumConstant::Namespace))
                         .map(|(name, _)| name.clone())
                         .collect();
-                    let (tainted, aliases, derived) =
+                    let (tainted, rebinding_tainted, aliases, derived) =
                         super::super::ConstTaint::scan_boot(&result.node(), direct_writes, namespaces);
                     self.snapshot_taint.extend(tainted.iter().cloned());
                     self.snapshot_aliases.extend(aliases.iter().cloned());
                     self.snapshot_derived.extend(derived.iter().cloned());
                     self.foreign_key_taint.extend(tainted.iter().cloned());
                     self.foreign_taint.extend(tainted);
+                    self.foreign_rebinding_taint.extend(rebinding_tainted);
+                    self.foreign_aliases.extend(aliases.iter().cloned());
+                    self.foreign_derived.extend(derived.iter().cloned());
                     self.boot_aliases.extend(aliases);
                     self.boot_derived.extend(derived);
                 }

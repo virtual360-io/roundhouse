@@ -2429,6 +2429,12 @@ struct ConstTaint {
     top_level: crate::det::HashSet<usize>,
     top_writes: crate::det::HashMap<String, usize>,
     tainted: crate::det::HashSet<String>,
+    /// Constant names rebound anywhere outside plain top-level `NAME = …`
+    /// (operator/or/and/multi/path writes, non-top-level `NAME = …`, or
+    /// `const_set`/`remove_const`). Unlike `tainted`, value escapes and
+    /// calls on an object held by a constant do not taint immutable values
+    /// such as `Regexp` constants.
+    rebinding_tainted: crate::det::HashSet<String>,
     /// `ALIAS = MODES` / `ALIAS = MODES.freeze` (any constant whose object
     /// the right-hand side may share): the two may be one object, so a
     /// mutation through either taints both.
@@ -2981,11 +2987,15 @@ pub(super) struct TreeTaint {
     /// The names whose keys it may change: `tainted` but for the
     /// constants only an element read lets out.
     pub(super) keys: crate::det::HashSet<String>,
+    /// The names rebound outside plain top-level `NAME = ...` or via `const_set`/`remove_const`.
+    pub(super) rebinding_tainted: crate::det::HashSet<String>,
     /// The [`REFLECTION_METHODS`] receivers.
     pub(super) reflected: crate::det::HashSet<String>,
     pub(super) snapshot_taint: crate::det::HashSet<String>,
     pub(super) snapshot_aliases: Vec<(String, String)>,
     pub(super) snapshot_derived: Vec<(String, String)>,
+    pub(super) aliases: Vec<(String, String)>,
+    pub(super) derived: Vec<(String, String)>,
 }
 
 impl ConstTaint {
@@ -3013,6 +3023,7 @@ impl ConstTaint {
                 .collect(),
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -3052,6 +3063,7 @@ impl ConstTaint {
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -3067,6 +3079,7 @@ impl ConstTaint {
         ruby_prism::Visit::visit(&mut scan, root);
         let ConstTaint {
             mut tainted,
+            mut rebinding_tainted,
             aliases,
             derived,
             snapshot_aliases,
@@ -3117,13 +3130,24 @@ impl ConstTaint {
             }
         }
         let mut snapshot_taint = tainted.clone();
-        snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
         snapshot_taint.extend(owned.iter().cloned());
         snapshot_taint.extend(owned_elements.iter().cloned());
         Self::alias_closure(&mut tainted, &aliases, &derived);
         tainted.extend(owned);
         tainted.extend(owned_elements);
-        TreeTaint { tainted, keys, reflected, snapshot_taint, snapshot_aliases, snapshot_derived }
+        TreeTaint {
+            tainted,
+            keys,
+            rebinding_tainted,
+            reflected,
+            snapshot_taint,
+            snapshot_aliases,
+            snapshot_derived,
+            aliases,
+            derived,
+        }
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -3137,12 +3161,18 @@ impl ConstTaint {
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
         namespaces: crate::det::HashSet<String>,
-    ) -> (crate::det::HashSet<String>, Vec<(String, String)>, Vec<(String, String)>) {
+    ) -> (
+        crate::det::HashSet<String>,
+        crate::det::HashSet<String>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+    ) {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
             top_writes: Default::default(),
             tainted: Default::default(),
+            rebinding_tainted: Default::default(),
             aliases: Vec::new(),
             derived: Vec::new(),
             snapshot_aliases: Vec::new(),
@@ -3156,13 +3186,14 @@ impl ConstTaint {
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, derived, named_writes, element_escapes, .. } = scan;
+        let ConstTaint { mut tainted, mut rebinding_tainted, aliases, derived, named_writes, element_escapes, .. } = scan;
         tainted.extend(element_escapes);
-        tainted.extend(named_writes);
+        tainted.extend(named_writes.iter().cloned());
+        rebinding_tainted.extend(named_writes);
         // Unclosed: an alias one boot source writes and another mutates
         // through is one object, so the caller closes over every boot
         // source's edges together (`EnumConstants::finish`).
-        (tainted, aliases, derived)
+        (tainted, rebinding_tainted, aliases, derived)
     }
 
     /// [`Self::alias_closure`] for a caller that collects taints, alias edges,
@@ -3290,7 +3321,9 @@ impl ConstTaint {
 
     fn taint(&mut self, name: Option<ruby_prism::ConstantId<'_>>) {
         if let Some(name) = name {
-            self.tainted.insert(constant_id_str(&name).to_string());
+            let s = constant_id_str(&name).to_string();
+            self.rebinding_tainted.insert(s.clone());
+            self.tainted.insert(s);
         }
     }
 }
@@ -3343,6 +3376,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
             *self.top_writes.entry(name).or_default() += 1;
         } else {
+            self.rebinding_tainted.insert(name.clone());
             self.tainted.insert(name);
         }
         ruby_prism::visit_constant_write_node(self, node);
@@ -4153,6 +4187,12 @@ impl ClassConsts {
                     && let Some(value) = table.hash_keys.get(&member)
                 {
                     self.hash_keys.insert(key.clone(), value.clone());
+                } else if let Some((owner, member, table)) = constants.owner_regex_constant(&key, owners)
+                    && Some(owner.as_str()) != own
+                    && let Some(value) = table.regexes.get(&member)
+                    && !(self.regexp_shadowed && table.from_union.contains(&member))
+                {
+                    self.regexes.insert(key.clone(), value.clone());
                 }
                 continue;
             };

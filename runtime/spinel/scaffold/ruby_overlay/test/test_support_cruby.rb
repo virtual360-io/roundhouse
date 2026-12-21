@@ -747,6 +747,21 @@ class TestBase
     end
   end
 
+  # Minitest's `Test#run` hook so test concerns that wrap a test via
+  # `def run; SomeService.stub(...) { super }; end` run around `setup`,
+  # the test method, and `teardown` just as Minitest executes them.
+  def run
+    @__rh_run_body ? @__rh_run_body.call : self
+  end
+
+  def __rh_run_with(&block)
+    prev = @__rh_run_body
+    @__rh_run_body = block
+    run
+  ensure
+    @__rh_run_body = prev
+  end
+
   def self.inherited(subclass)
     super
     subclass.prepend(RoundhouseAfterTeardown)

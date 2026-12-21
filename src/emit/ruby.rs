@@ -369,6 +369,9 @@ pub(crate) fn apply_model_lowering(mut lcs: &mut [LibraryClass], app: &App) {
     library::apply_has_one_builders(&mut lcs, app);
     // An STI row hydrates as its subclass (no-op for apps with no STI).
     library::apply_sti_hydration(&mut lcs, app);
+    // Rails' `reload` raises `ActiveRecord::RecordNotFound` when the row no
+    // longer exists in the database (after finalizing the statement).
+    library::apply_reload_not_found(&mut lcs, app);
     // belongs_to writers are synthesized by the shared model lowering
     // (lower::model_to_library::associations), alongside the readers.
     // App-helper resolution: bare `avatar_img(...)` → `ApplicationHelper.
@@ -2518,103 +2521,123 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
         if transactional {
             writeln!(s, "__ran_txn = false").unwrap();
         }
-        writeln!(s, "begin").unwrap();
-        // Truncate + fixture-load INSIDE the guard: they are this
-        // shim's spelling of minitest's fixture setup, and a fixture
-        // that fails to load is a per-test error in Rails. Outside
-        // the guard it would abort the file and hide every test
-        // behind it — the exact failure mode this shim exists to end.
-        // Rails' fixture setup: loaded with referential integrity off, then checked. Not around an empty list: a framework test has nothing to reset and loads neither Db nor the helper.
-        if !reset_lines.is_empty() {
-            writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
-            for line in reset_lines {
-                writeln!(s, "    {line}").unwrap();
+        if cruby {
+            writeln!(s, "__run_one = -> {{").unwrap();
+            writeln!(s, "  begin").unwrap();
+            if transactional {
+                writeln!(s, "    __ran_txn = true").unwrap();
+                writeln!(s, "    __t.__txn_{tm}").unwrap();
+            } else {
+                writeln!(s, "    __t.setup").unwrap();
+                writeln!(s, "    __t.{tm}").unwrap();
             }
+            writeln!(s, "  rescue Exception => __e").unwrap();
+            writeln!(s, "    if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __skipped = __skipped + 1").unwrap();
+            writeln!(s, "      puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "    else").unwrap();
+            writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __failed = __failed + 1").unwrap();
+            writeln!(s, "      puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            write_failure_origin(&mut s);
+            writeln!(s, "    end").unwrap();
             writeln!(s, "  end").unwrap();
-        }
-        if transactional {
-            writeln!(s, "  __ran_txn = true").unwrap();
-            writeln!(s, "  __t.__txn_{tm}").unwrap();
-        } else {
-            writeln!(s, "  __t.setup").unwrap();
-            writeln!(s, "  __t.{tm}").unwrap();
-        }
-        // `rescue Exception`, not a bare rescue: a bare one catches
-        // StandardError, and an assertion library may deliberately put
-        // its failure OUTSIDE that. `Mocha::ExpectationError <
-        // Exception` exactly so a test's own `rescue => e` cannot
-        // swallow an unmet expectation — and this shim's rescue was
-        // swallowing nothing, it was MISSING it, so the error walked
-        // out of the file and took the remaining tests with it.
-        // Minitest's own runner rescues Exception here for the same
-        // reason.
-        // SKIP BEFORE FAIL, and it is a third outcome rather than a
-        // lenient second. Minitest's `skip` says "this test cannot be
-        // run HERE" — campfire's vips policy test skips the formats
-        // the local libvips did not compile in — and neither answer
-        // the harness could otherwise give is true: counting it failed
-        // reads as a transpiler gap (it took the macOS number to 16 of
-        // 17 and a Linux runner's to 15, for the same emit), and
-        // counting it passed claims a check that never ran. So it is
-        // reported on its own line and taken out of BOTH sides of the
-        // tally by `scripts/app-suite`.
-        // One `rescue Exception`. `TestSkipped < Exception`, and a
-        // framework file never loads the helper that defines that
-        // class — naming it in its own rescue arm raised
-        // `NameError` while handling an ordinary failure. The class
-        // name is the skip signal the helper's `skip` raises.
-        writeln!(s, "rescue Exception => __e").unwrap();
-        writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
-        writeln!(s, "    __ok = false").unwrap();
-        writeln!(s, "    __skipped = __skipped + 1").unwrap();
-        writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
-        writeln!(s, "  else").unwrap();
-        writeln!(s, "    __ok = false").unwrap();
-        writeln!(s, "    __failed = __failed + 1").unwrap();
-        writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
-        if cruby {
+            if transactional {
+                writeln!(s, "  unless __ran_txn").unwrap();
+            }
+            writeln!(s, "  begin").unwrap();
+            writeln!(s, "    __t.teardown").unwrap();
+            writeln!(s, "  rescue Exception => __e").unwrap();
+            writeln!(s, "    if __ok").unwrap();
+            writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "      puts {:?} + __e.message",
+                format!("FAIL {class_name}#{tm}: ")
+            )
+            .unwrap();
             write_failure_origin(&mut s);
-        }
-        writeln!(s, "  end").unwrap();
-        writeln!(s, "end").unwrap();
-        // Teardown gets a guard of its OWN, for the reason the comment
-        // above gives for the reset lines: unguarded, a raise here
-        // aborts the FILE and hides every test behind it. It did —
-        // `mocha_verify` raises on an unmet `expects`, which is a
-        // failure of THIS test, and one of them took
-        // `membership_test` from 8 of 9 to 0 of 9.
-        //
-        // Its own begin/end rather than moving it above the rescue:
-        // teardown has to run even when the test raised, or a stub
-        // installed on a real object outlives the test that made it.
-        // `__ok` keeps a test that already failed from being counted
-        // twice — `__failed` is the tally's numerator and must not
-        // exceed the test count.
-        //
-        // When `transactional` is true, `__t.__txn_{tm}` already ran
-        // `teardown` inside the transaction (before rollback); only
-        // run it here if fixture reset raised before entering `__txn_`.
-        if transactional {
-            writeln!(s, "unless __ran_txn").unwrap();
-        }
-        writeln!(s, "begin").unwrap();
-        writeln!(s, "  __t.teardown").unwrap();
-        writeln!(s, "rescue Exception => __e").unwrap();
-        writeln!(s, "  if __ok").unwrap();
-        writeln!(s, "    __failed = __failed + 1").unwrap();
-        writeln!(
-            s,
-            "    puts {:?} + __e.message",
-            format!("FAIL {class_name}#{tm}: ")
-        )
-        .unwrap();
-        if cruby {
+            writeln!(s, "    end").unwrap();
+            writeln!(s, "  end").unwrap();
+            if transactional {
+                writeln!(s, "  end").unwrap();
+            }
+            writeln!(s, "}}").unwrap();
+            writeln!(s, "begin").unwrap();
+            if !reset_lines.is_empty() {
+                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                for line in reset_lines {
+                    writeln!(s, "    {line}").unwrap();
+                }
+                writeln!(s, "  end").unwrap();
+            }
+            writeln!(s, "  if __t.respond_to?(:__rh_run_with)").unwrap();
+            writeln!(s, "    __t.__rh_run_with(&__run_one)").unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __run_one.call").unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __ok").unwrap();
+            writeln!(s, "    if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __skipped = __skipped + 1").unwrap();
+            writeln!(s, "      puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "    else").unwrap();
+            writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __failed = __failed + 1").unwrap();
+            writeln!(s, "      puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
             write_failure_origin(&mut s);
-        }
-        writeln!(s, "  end").unwrap();
-        writeln!(s, "end").unwrap();
-        if transactional {
+            writeln!(s, "    end").unwrap();
+            writeln!(s, "  end").unwrap();
             writeln!(s, "end").unwrap();
+        } else {
+            writeln!(s, "begin").unwrap();
+            if !reset_lines.is_empty() {
+                writeln!(s, "  FixtureLoader.with_foreign_keys_deferred do").unwrap();
+                for line in reset_lines {
+                    writeln!(s, "    {line}").unwrap();
+                }
+                writeln!(s, "  end").unwrap();
+            }
+            if transactional {
+                writeln!(s, "  __ran_txn = true").unwrap();
+                writeln!(s, "  __t.__txn_{tm}").unwrap();
+            } else {
+                writeln!(s, "  __t.setup").unwrap();
+                writeln!(s, "  __t.{tm}").unwrap();
+            }
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __skipped = __skipped + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "unless __ran_txn").unwrap();
+            }
+            writeln!(s, "begin").unwrap();
+            writeln!(s, "  __t.teardown").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __ok").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?} + __e.message",
+                format!("FAIL {class_name}#{tm}: ")
+            )
+            .unwrap();
+            writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
+            if transactional {
+                writeln!(s, "end").unwrap();
+            }
         }
     }
     let n = test_methods.len();

@@ -1486,6 +1486,7 @@ module ActiveRecord
     # after the lock is held, so it reads what the holder committed.
     # SQLite keeps base.rb's behaviour (`_lock_row` does nothing there).
     def lock!(lock = nil)
+      return self unless persisted?
       _lock_row(lock)
       reload
     end

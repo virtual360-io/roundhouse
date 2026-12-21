@@ -5822,29 +5822,60 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             let slot = ColumnSlot::classify(c, model);
             // `self[:role] = "administrator"` — same label problem the
             // attrs-hash writers have, same answer. `self[:settings] =
-            // { … }` likewise routes through the has_json seam.
+            // { … }` likewise routes through the has_json seam. Normalized
+            // attributes run their `normalizes` callback before storage /
+            // enum cast / encryption, matching Rails' `write_attribute`.
+            let cast_arg = Expr::new(
+                Span::synthetic(),
+                ExprNode::Cast {
+                    value: var_ref(value.clone()),
+                    target_ty: col_ty.clone(),
+                },
+            );
             let casted_value = crate::lower::has_json::column_assign(
                 model,
                 &c.name,
                 var_ref(value.clone()),
                 col_ty.clone(),
             )
-            .or_else(|| enum_label_cast(model, c, var_ref(value.clone())))
+            .map(|assigned| {
+                crate::lower::normalizes::normalized_write(model, &c.name, assigned.clone())
+                    .unwrap_or(assigned)
+            })
+            .or_else(|| {
+                let enum_input = crate::lower::normalizes::normalized_write(
+                    model,
+                    &c.name,
+                    var_ref(value.clone()),
+                )
+                .unwrap_or_else(|| var_ref(value.clone()));
+                enum_label_cast(model, c, enum_input)
+            })
             .or_else(|| slot.json_dump(var_ref(value.clone())))
-            .or_else(|| slot.encrypt_value(var_ref(value.clone())))
+            .or_else(|| {
+                let enc_input = crate::lower::normalizes::normalized_write(
+                    model,
+                    &c.name,
+                    cast_arg.clone(),
+                )
+                .unwrap_or_else(|| var_ref(value.clone()));
+                slot.encrypt_value(enc_input)
+            })
             .unwrap_or_else(|| {
                 let target_ty = if cruby_unset_defaults && !matches!(col_ty, Ty::Union { .. }) {
                     Ty::Union { variants: vec![col_ty, Ty::Nil].into() }
                 } else {
                     col_ty
                 };
-                Expr::new(
+                let fallback_cast = Expr::new(
                     Span::synthetic(),
                     ExprNode::Cast {
                         value: var_ref(value.clone()),
                         target_ty,
                     },
-                )
+                );
+                crate::lower::normalizes::normalized_write(model, &c.name, fallback_cast.clone())
+                    .unwrap_or(fallback_cast)
             });
             // A temporal column is written through its raw setter, as the
             // attrs-hash `update` writes it, with the value normalized to
@@ -5854,7 +5885,13 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             // that had been read came back still discarded; and a `Time`
             // was stored as its `to_s`, not the canonical storage form.
             let body = if slot.is_temporal() {
-                let normalized = slot.format_cast(var_ref(value.clone())).expect("temporal format");
+                let temporal_input = crate::lower::normalizes::normalized_write(
+                    model,
+                    &c.name,
+                    var_ref(value.clone()),
+                )
+                .unwrap_or_else(|| var_ref(value.clone()));
+                let normalized = slot.format_cast(temporal_input).expect("temporal format");
                 // An attribute assignment, as `synth_temporal_writer` writes
                 // it: every target lowers it, where a bare `x_raw=` Send in
                 // value position renders as `return self.x_raw=(…)` in Python.

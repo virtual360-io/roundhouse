@@ -139,6 +139,24 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
                 }
             }
         }
+        for tm in &mut app.test_modules {
+            for class in &mut tm.inner_classes {
+                for method in &mut class.methods {
+                    for param in &mut method.params {
+                        if param.from_keyword {
+                            param.keyword = true;
+                            param.from_keyword = false;
+                        }
+                        if param.from_kwrest {
+                            param.keyword = true;
+                            param.rest = true;
+                            param.default = None;
+                            param.from_kwrest = false;
+                        }
+                    }
+                }
+            }
+        }
     }
     // CRuby keeps `Ractor.make_shareable` and `&Ractor.shareable_proc` as written; no other target has `Ractor` (JRuby never shipped it, Spinel's is unchecked).
     if target != crate::build_target::BuildTarget::Ruby {

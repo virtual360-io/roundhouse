@@ -215,7 +215,28 @@ pub fn lower_test_modules_with_inner_full(
     // typer sees `Validatable.new()` returning a Validatable.
     let inner_classes_per_module: Vec<Vec<LibraryClass>> = test_modules
         .iter()
-        .map(|tm| tm.inner_classes.clone())
+        .map(|tm| {
+            let mut inners = tm.inner_classes.clone();
+            if ruby_family {
+                for inner in &mut inners {
+                    for method in &mut inner.methods {
+                        for p in &mut method.params {
+                            if p.from_keyword {
+                                p.keyword = true;
+                                p.from_keyword = false;
+                            }
+                            if p.from_kwrest {
+                                p.keyword = true;
+                                p.rest = true;
+                                p.default = None;
+                                p.from_kwrest = false;
+                            }
+                        }
+                    }
+                }
+            }
+            inners
+        })
         .collect();
     for inner in inner_classes_per_module.iter().flatten() {
         let mut info = crate::lower::class_info_from_library_class(inner);
