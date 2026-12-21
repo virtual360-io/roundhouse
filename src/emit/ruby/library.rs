@@ -185,6 +185,44 @@ fn rewrite_reload_body_not_found(body: &mut Expr, model_name: &str) -> bool {
             ],
         },
     );
+    let pk_to_s = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        span,
+                        ExprNode::Send {
+                            recv: Some(Expr::new(span, ExprNode::SelfRef)),
+                            method: Symbol::from("class"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )),
+                    method: Symbol::from("primary_key"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("to_s"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let pk_val = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(span, ExprNode::SelfRef)),
+            method: Symbol::from("_primary_key_value"),
+            args: Vec::new(),
+            block: None,
+            parenthesized: false,
+        },
+    );
     let err_new = Expr::new(
         span,
         ExprNode::Send {
@@ -207,6 +245,8 @@ fn rewrite_reload_body_not_found(body: &mut Expr, model_name: &str) -> bool {
                         },
                     },
                 ),
+                pk_to_s,
+                pk_val,
             ],
             block: None,
             parenthesized: true,

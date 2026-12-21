@@ -2965,10 +2965,26 @@ fn constant_reads_classified(node: &Node<'_>) -> (Vec<String>, Vec<String>) {
             self.derived_only = prev;
         }
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-            if VALUE_COPY_METHODS.contains(&constant_id_str(&node.name()).as_ref()) {
+            let method = constant_id_str(&node.name());
+            let is_regexp_factory = matches!(method.as_ref(), "union" | "new" | "compile" | "escape" | "quote")
+                && node
+                    .receiver()
+                    .and_then(|r| enum_constants::EnumConstants::path(&r))
+                    .is_some_and(|p| p == "Regexp" || p == "::Regexp");
+            if VALUE_COPY_METHODS.contains(&method.as_ref()) || is_regexp_factory {
                 let prev = self.derived_only;
                 self.derived_only = true;
-                ruby_prism::visit_call_node(self, node);
+                if is_regexp_factory {
+                    // Visit arguments only (skip the `Regexp` receiver constant).
+                    if let Some(args) = node.arguments() {
+                        ruby_prism::visit_arguments_node(self, &args);
+                    }
+                    if let Some(block) = node.block() {
+                        ruby_prism::Visit::visit(self, &block);
+                    }
+                } else {
+                    ruby_prism::visit_call_node(self, node);
+                }
                 self.derived_only = prev;
             } else {
                 ruby_prism::visit_call_node(self, node);

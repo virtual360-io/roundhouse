@@ -5832,6 +5832,7 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
                     target_ty: col_ty.clone(),
                 },
             );
+            let mut pre_stmts: Vec<Expr> = Vec::new();
             let casted_value = crate::lower::has_json::column_assign(
                 model,
                 &c.name,
@@ -5843,13 +5844,27 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
                     .unwrap_or(assigned)
             })
             .or_else(|| {
-                let enum_input = crate::lower::normalizes::normalized_write(
+                if let Some(norm_expr) = crate::lower::normalizes::normalized_write(
                     model,
                     &c.name,
                     var_ref(value.clone()),
-                )
-                .unwrap_or_else(|| var_ref(value.clone()));
-                enum_label_cast(model, c, enum_input)
+                ) {
+                    let norm_var = Symbol::from("__rh_norm_val");
+                    let cast = enum_label_cast(model, c, var_ref(norm_var.clone()))?;
+                    pre_stmts.push(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Assign {
+                            target: LValue::Var {
+                                id: VarId(0),
+                                name: norm_var,
+                            },
+                            value: norm_expr,
+                        },
+                    ));
+                    Some(cast)
+                } else {
+                    enum_label_cast(model, c, var_ref(value.clone()))
+                }
             })
             .or_else(|| slot.json_dump(var_ref(value.clone())))
             .or_else(|| {
@@ -5884,14 +5899,10 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
             // value, so `update_attribute(:discarded_at, nil)` on a record
             // that had been read came back still discarded; and a `Time`
             // was stored as its `to_s`, not the canonical storage form.
+            // Note: `<col>_raw=` itself applies any declared normalizer, so
+            // do not run `normalized_write` a second time here.
             let body = if slot.is_temporal() {
-                let temporal_input = crate::lower::normalizes::normalized_write(
-                    model,
-                    &c.name,
-                    var_ref(value.clone()),
-                )
-                .unwrap_or_else(|| var_ref(value.clone()));
-                let normalized = slot.format_cast(temporal_input).expect("temporal format");
+                let normalized = slot.format_cast(var_ref(value.clone())).expect("temporal format");
                 // An attribute assignment, as `synth_temporal_writer` writes
                 // it: every target lowers it, where a bare `x_raw=` Send in
                 // value position renders as `return self.x_raw=(…)` in Python.
@@ -5906,13 +5917,19 @@ fn synth_index_write(owner: &ClassId, table: &Table, model: &Model, runtime_rela
                     },
                 )
             } else {
-                Expr::new(
+                let assign = Expr::new(
                     Span::synthetic(),
                     ExprNode::Assign {
                         target: LValue::Ivar { name: col_storage_name(c) },
                         value: casted_value,
                     },
-                )
+                );
+                if pre_stmts.is_empty() {
+                    assign
+                } else {
+                    pre_stmts.push(assign);
+                    Expr::new(Span::synthetic(), ExprNode::Seq { exprs: pre_stmts })
+                }
             };
             crate::expr::Arm {
                 pattern: crate::expr::Pattern::Lit {

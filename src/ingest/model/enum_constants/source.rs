@@ -57,6 +57,10 @@ impl EnumConstants {
             /// Offsets of the plain `NAME = …` writes at a file's or a
             /// body's top level, the one write a constant may have.
             direct_writes: crate::det::HashSet<usize>,
+            /// Namespaces already recorded before this boot file ran, so a
+            /// brand-new class/module defined by the initializer itself can be
+            /// distinguished from a reopen of an application namespace.
+            preexisting_namespaces: crate::det::HashSet<String>,
         }
         impl Collector<'_, '_> {
             /// A `send(kind, …)` a constant list guards, deferred to
@@ -283,14 +287,31 @@ impl EnumConstants {
                         )
                     });
                 self.constants.record_write(&node, &self.nesting, direct);
-                // A boot source's program-level `NAME = …` defines a
-                // top-level constant: not a write to another owner's.
+                // A boot source's program-level `NAME = …` (or a constant inside a
+                // fresh class/module declared only by the initializer itself, not
+                // reopening an application namespace) defines its own constant:
+                // not a write to another owner's.
                 let boot_top_level = matches!(self.kind, SourceKind::Boot)
                     && self.nesting.is_empty()
                     && self.parents.iter().all(|parent| {
                         matches!(parent, Node::ProgramNode { .. } | Node::StatementsNode { .. })
                     });
-                if (direct || boot_top_level || matches!(self.kind, SourceKind::Mutations)) && node.as_constant_write_node().is_some() {
+                let boot_own_class = matches!(self.kind, SourceKind::Boot)
+                    && !self.nesting.is_empty()
+                    && self.parents.iter().all(|parent| {
+                        matches!(
+                            parent,
+                            Node::ProgramNode { .. }
+                                | Node::StatementsNode { .. }
+                                | Node::ClassNode { .. }
+                                | Node::ModuleNode { .. }
+                        )
+                    })
+                    && self
+                        .nesting
+                        .iter()
+                        .all(|ns| !self.preexisting_namespaces.contains(ns));
+                if (direct || boot_top_level || boot_own_class || matches!(self.kind, SourceKind::Mutations)) && node.as_constant_write_node().is_some() {
                     self.direct_writes.insert(node.location().start_offset());
                 }
                 // `const_set(:X, …)` / `self.send(:remove_const, :X)` in a
@@ -505,6 +526,11 @@ impl EnumConstants {
             prism::parse(source, file)
         };
         if result.errors().next().is_none() {
+            let preexisting_namespaces = if matches!(kind, SourceKind::Boot) {
+                self.values.keys().cloned().collect()
+            } else {
+                Default::default()
+            };
             let mut collector = Collector {
                 constants: self,
                 file,
@@ -512,6 +538,7 @@ impl EnumConstants {
                 nesting: Vec::new(),
                 parents: Vec::new(),
                 direct_writes: Default::default(),
+                preexisting_namespaces,
             };
             ruby_prism::Visit::visit(&mut collector, &result.node());
             let direct_writes = collector.direct_writes;

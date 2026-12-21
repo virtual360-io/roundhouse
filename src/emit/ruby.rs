@@ -2522,47 +2522,55 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "__ran_txn = false").unwrap();
         }
         if cruby {
+            writeln!(s, "__ran_body = false").unwrap();
+            writeln!(s, "__did_skip = false").unwrap();
+            writeln!(s, "__did_fail = false").unwrap();
             writeln!(s, "__run_one = -> {{").unwrap();
-            writeln!(s, "  begin").unwrap();
+            writeln!(s, "  __ran_body = true").unwrap();
+            writeln!(s, "begin").unwrap();
             if transactional {
-                writeln!(s, "    __ran_txn = true").unwrap();
-                writeln!(s, "    __t.__txn_{tm}").unwrap();
+                writeln!(s, "  __ran_txn = true").unwrap();
+                writeln!(s, "  __t.__txn_{tm}").unwrap();
             } else {
-                writeln!(s, "    __t.setup").unwrap();
-                writeln!(s, "    __t.{tm}").unwrap();
+                writeln!(s, "  __t.setup").unwrap();
+                writeln!(s, "  __t.{tm}").unwrap();
             }
-            writeln!(s, "  rescue Exception => __e").unwrap();
-            writeln!(s, "    if __e.class.name == \"TestSkipped\"").unwrap();
-            writeln!(s, "      __ok = false").unwrap();
-            writeln!(s, "      __skipped = __skipped + 1").unwrap();
-            writeln!(s, "      puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
-            writeln!(s, "    else").unwrap();
-            writeln!(s, "      __ok = false").unwrap();
-            writeln!(s, "      __failed = __failed + 1").unwrap();
-            writeln!(s, "      puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_skip = true").unwrap();
+            writeln!(s, "    __skipped = __skipped + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
+            writeln!(s, "  else").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
             write_failure_origin(&mut s);
-            writeln!(s, "    end").unwrap();
             writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
             if transactional {
-                writeln!(s, "  unless __ran_txn").unwrap();
+                writeln!(s, "unless __ran_txn").unwrap();
             }
-            writeln!(s, "  begin").unwrap();
-            writeln!(s, "    __t.teardown").unwrap();
-            writeln!(s, "  rescue Exception => __e").unwrap();
-            writeln!(s, "    if __ok").unwrap();
-            writeln!(s, "      __ok = false").unwrap();
-            writeln!(s, "      __failed = __failed + 1").unwrap();
+            writeln!(s, "begin").unwrap();
+            writeln!(s, "  __t.teardown").unwrap();
+            writeln!(s, "rescue Exception => __e").unwrap();
+            writeln!(s, "  if !__did_fail").unwrap();
+            writeln!(s, "    __skipped = __skipped - 1 if __did_skip").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
             writeln!(
                 s,
-                "      puts {:?} + __e.message",
+                "    puts {:?} + __e.message",
                 format!("FAIL {class_name}#{tm}: ")
             )
             .unwrap();
             write_failure_origin(&mut s);
-            writeln!(s, "    end").unwrap();
             writeln!(s, "  end").unwrap();
+            writeln!(s, "end").unwrap();
             if transactional {
-                writeln!(s, "  end").unwrap();
+                writeln!(s, "end").unwrap();
             }
             writeln!(s, "}}").unwrap();
             writeln!(s, "begin").unwrap();
@@ -2578,18 +2586,32 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "  else").unwrap();
             writeln!(s, "    __run_one.call").unwrap();
             writeln!(s, "  end").unwrap();
+            writeln!(s, "  if !__ran_body && __ok").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(
+                s,
+                "    puts {:?}",
+                format!("FAIL {class_name}#{tm}: test body did not run")
+            )
+            .unwrap();
+            writeln!(s, "  end").unwrap();
             writeln!(s, "rescue Exception => __e").unwrap();
-            writeln!(s, "  if __ok").unwrap();
-            writeln!(s, "    if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "  if __e.class.name == \"TestSkipped\"").unwrap();
+            writeln!(s, "    if !__did_skip && !__did_fail").unwrap();
             writeln!(s, "      __ok = false").unwrap();
+            writeln!(s, "      __did_skip = true").unwrap();
             writeln!(s, "      __skipped = __skipped + 1").unwrap();
             writeln!(s, "      puts {:?} + __e.message", format!("SKIP {class_name}#{tm}: ")).unwrap();
-            writeln!(s, "    else").unwrap();
-            writeln!(s, "      __ok = false").unwrap();
-            writeln!(s, "      __failed = __failed + 1").unwrap();
-            writeln!(s, "      puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
-            write_failure_origin(&mut s);
             writeln!(s, "    end").unwrap();
+            writeln!(s, "  elsif !__did_fail").unwrap();
+            writeln!(s, "    __skipped = __skipped - 1 if __did_skip").unwrap();
+            writeln!(s, "    __ok = false").unwrap();
+            writeln!(s, "    __did_fail = true").unwrap();
+            writeln!(s, "    __failed = __failed + 1").unwrap();
+            writeln!(s, "    puts {:?} + __e.message", format!("FAIL {class_name}#{tm}: ")).unwrap();
+            write_failure_origin(&mut s);
             writeln!(s, "  end").unwrap();
             writeln!(s, "end").unwrap();
         } else {

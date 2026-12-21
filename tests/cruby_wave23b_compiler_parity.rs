@@ -116,10 +116,58 @@ class Entry < ApplicationRecord
 end
 "#;
 
+const BOOT_MIDDLEWARE_INITIALIZER: &str = r#"
+class CustomTimingMiddleware
+  KEY = "app.request_arrived_ms".freeze
+
+  def initialize(app)
+    @app = app
+  end
+end
+"#;
+
 const TEST_HELPER: &str = r#"
 module WithStubbedHelperService
   def run
     HelperService.stub(:flag, :stubbed) { super }
+  end
+end
+
+module SilentRunHook
+  def run
+    nil
+  end
+end
+
+module RaisingAfterSkipRunHook
+  def run
+    super
+  ensure
+    raise "wrapper cleanup failed"
+  end
+end
+"#;
+
+const HOOK_EDGE_TEST: &str = r#"
+require "test_helper"
+
+class SilentHookTest < ActiveSupport::TestCase
+  include SilentRunHook
+
+  test "never reaches body" do
+    assert true
+  end
+end
+"#;
+
+const SKIP_THEN_RAISE_HOOK_TEST: &str = r#"
+require "test_helper"
+
+class SkipThenRaiseHookTest < ActiveSupport::TestCase
+  include RaisingAfterSkipRunHook
+
+  test "skips then wrapper raises" do
+    skip "skipped intentionally"
   end
 end
 "#;
@@ -155,7 +203,9 @@ class Wave23bParityTest < ActiveSupport::TestCase
 
     entry = Entry.create!(code: "keep_1")
     Db.exec("DELETE FROM entries WHERE id = #{entry.id}")
-    assert_raises(ActiveRecord::RecordNotFound) { entry.reload }
+    err = assert_raises(ActiveRecord::RecordNotFound) { entry.reload }
+    assert_equal "id", err.primary_key
+    assert_equal entry.id, err.id
     assert_raises(ActiveRecord::RecordNotFound) { entry.with_lock { :never } }
   end
 
@@ -222,8 +272,17 @@ fn wave23b_compiler_parity_runs_on_cruby() {
         (PathBuf::from("app/models/helper_service.rb"), HELPER_SERVICE.as_bytes().to_vec()),
         (PathBuf::from("app/models/entry_memory.rb"), ENTRY_MEMORY.as_bytes().to_vec()),
         (PathBuf::from("app/models/entry.rb"), ENTRY_MODEL.as_bytes().to_vec()),
+        (
+            PathBuf::from("config/initializers/custom_timing.rb"),
+            BOOT_MIDDLEWARE_INITIALIZER.as_bytes().to_vec(),
+        ),
         (PathBuf::from("test/test_helper.rb"), TEST_HELPER.as_bytes().to_vec()),
         (PathBuf::from("test/models/wave23b_parity_test.rb"), PARITY_TEST.as_bytes().to_vec()),
+        (PathBuf::from("test/models/silent_hook_test.rb"), HOOK_EDGE_TEST.as_bytes().to_vec()),
+        (
+            PathBuf::from("test/models/skip_then_raise_hook_test.rb"),
+            SKIP_THEN_RAISE_HOOK_TEST.as_bytes().to_vec(),
+        ),
     ]
     .into_iter()
     .collect();
@@ -231,6 +290,18 @@ fn wave23b_compiler_parity_runs_on_cruby() {
     let mut app = ingest_app_from_tree(files).expect("ingest");
     roundhouse::session::analyze_and_lower_for(&mut app, BuildTarget::Ruby);
     let emitted = target_files(&app, Path::new("."), BuildTarget::Ruby).expect("emit");
+
+    // Verify scripts/app-suite's exact 2-space indent expectation on __t.__txn_test_*.
+    let parity_src = emitted
+        .iter()
+        .find(|(rel, _)| rel == "test/models/wave23b_parity_test.rb")
+        .map(|(_, content)| content.as_str())
+        .expect("emitted parity test");
+    let txn_count = parity_src
+        .lines()
+        .filter(|line| line.starts_with("  __t.__txn_test_"))
+        .count();
+    assert_eq!(txn_count, 7, "expected 7 two-space-indented __t.__txn_test_ lines:\n{parity_src}");
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "roundhouse-wave23b-{}-{}",
@@ -254,6 +325,16 @@ fn wave23b_compiler_parity_runs_on_cruby() {
         .current_dir(&tmp_dir)
         .output()
         .expect("run ruby test");
+    let silent_out = Command::new("ruby")
+        .arg("test/models/silent_hook_test.rb")
+        .current_dir(&tmp_dir)
+        .output()
+        .expect("run silent hook test");
+    let skip_raise_out = Command::new("ruby")
+        .arg("test/models/skip_then_raise_hook_test.rb")
+        .current_dir(&tmp_dir)
+        .output()
+        .expect("run skip-then-raise hook test");
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -265,5 +346,25 @@ fn wave23b_compiler_parity_runs_on_cruby() {
     assert!(
         stdout.contains("Wave23bParityTest: 7 tests passed"),
         "unexpected test output:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !silent_out.status.success(),
+        "silent hook test must fail when run never calls super:\n{}",
+        String::from_utf8_lossy(&silent_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&silent_out.stdout).contains("test body did not run"),
+        "expected 'test body did not run' in:\n{}",
+        String::from_utf8_lossy(&silent_out.stdout)
+    );
+    assert!(
+        !skip_raise_out.status.success(),
+        "skip-then-raise hook test must fail when wrapper raises after skip:\n{}",
+        String::from_utf8_lossy(&skip_raise_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&skip_raise_out.stdout).contains("wrapper cleanup failed"),
+        "expected 'wrapper cleanup failed' in:\n{}",
+        String::from_utf8_lossy(&skip_raise_out.stdout)
     );
 }
