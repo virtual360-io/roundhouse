@@ -6,24 +6,35 @@
 # or /service-worker.js.
 module Rails
   class PwaController < ActionController::Base
+    def process_action(action_name)
+      case action_name.to_sym
+      when :manifest
+        manifest
+      when :service_worker
+        service_worker
+      else
+        raise AbstractController::ActionNotFound, "The action '#{action_name}' could not be found for Rails::PwaController"
+      end
+    end
+
     def manifest
       if defined?(Views::Pwa) && Views::Pwa.respond_to?(:manifest_json)
-        render plain: Views::Pwa.manifest_json(nil, nil), content_type: "application/manifest+json"
+        render(Views::Pwa.manifest_json(nil, nil).to_s, content_type: "application/manifest+json")
         return
       end
 
       path = File.join(Rails.root.to_s, "app/views/pwa/manifest.json.erb")
       if File.file?(path)
         require "erb"
-        render plain: ERB.new(File.read(path)).result(binding), content_type: "application/manifest+json"
+        render(ERB.new(File.read(path)).result(binding), content_type: "application/manifest+json")
       else
-        head :not_found
+        head(:not_found)
       end
     end
 
     def service_worker
       if defined?(Views::Pwa) && Views::Pwa.respond_to?(:service_worker_js)
-        render plain: Views::Pwa.service_worker_js(nil, nil), content_type: "text/javascript"
+        render(Views::Pwa.service_worker_js(nil, nil).to_s, content_type: "text/javascript")
         return
       end
 
@@ -41,11 +52,11 @@ module Rails
           require "erb"
           content = ERB.new(content).result(binding)
         end
-        render plain: content, content_type: "text/javascript"
+        render(content, content_type: "text/javascript")
         return
       end
 
-      head :not_found
+      head(:not_found)
     end
   end
 end

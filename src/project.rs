@@ -17950,30 +17950,81 @@ fn carry_rails_root_joined_files(
     }
 
     fn yaml_contains_literal_credentials(content: &str) -> bool {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
+        fn scrub_erb(input: &str) -> String {
+            let mut out = String::with_capacity(input.len());
+            let mut rest = input;
+            while let Some(start) = rest.find("<%") {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find("%>") {
+                    out.push_str("\"__rh_erb__\"");
+                    rest = &after[end + 2..];
+                } else {
+                    out.push_str(rest);
+                    return out;
+                }
             }
-            let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
-                continue;
-            };
-            let key = raw_key.trim().trim_start_matches('-').trim().to_ascii_lowercase();
-            let val = raw_val.trim();
-            if val.is_empty() || val.contains("<%") {
-                continue;
-            }
-            if matches!(
-                key.as_str(),
-                "password" | "secret" | "token" | "api_key" | "access_key" | "secret_key_base"
-            ) {
-                return true;
-            }
-            if key == "url" && val.contains("://") && val.contains('@') {
-                return true;
+            out.push_str(rest);
+            out
+        }
+
+        fn is_erb_sentinel(val: &serde_yaml_ng::Value) -> bool {
+            match val {
+                serde_yaml_ng::Value::Null => true,
+                serde_yaml_ng::Value::String(s) => s.trim().is_empty() || s.contains("__rh_erb__"),
+                _ => false,
             }
         }
-        false
+
+        fn inspect_value(val: &serde_yaml_ng::Value) -> bool {
+            match val {
+                serde_yaml_ng::Value::Mapping(map) => {
+                    for (k, v) in map {
+                        let key_str = match k {
+                            serde_yaml_ng::Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+                            _ => None,
+                        };
+                        if let Some(key) = key_str {
+                            if matches!(
+                                key.as_str(),
+                                "password"
+                                    | "secret"
+                                    | "token"
+                                    | "api_key"
+                                    | "access_key"
+                                    | "secret_key_base"
+                                    | "private_key"
+                            ) && !is_erb_sentinel(v)
+                            {
+                                return true;
+                            }
+                            if key == "url"
+                                && let serde_yaml_ng::Value::String(s) = v
+                                && !s.contains("__rh_erb__")
+                                && s.contains("://")
+                                && s.contains('@')
+                            {
+                                return true;
+                            }
+                        }
+                        if inspect_value(v) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                serde_yaml_ng::Value::Sequence(seq) => seq.iter().any(inspect_value),
+                _ => false,
+            }
+        }
+
+        let scrubbed = scrub_erb(content);
+        match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&scrubbed) {
+            Ok(doc) => inspect_value(&doc),
+            // Fail closed on unparseable YAML (e.g., complex ERB control flow)
+            // so we never accidentally leak credentials in an uninspected config.
+            Err(_) => true,
+        }
     }
 
     let canonical_fixture = match fs::canonicalize(fixture) {

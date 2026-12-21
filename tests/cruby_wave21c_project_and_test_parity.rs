@@ -116,7 +116,7 @@ const PING_JOB: &str = r##"class Wave21cPingJob < ApplicationJob
 end
 "##;
 
-const MANIFEST_ERB: &str = r##"<%= JSON.pretty_generate(name: "wave21c", display: "standalone", start_url: "/") %>
+const MANIFEST_ERB: &str = r##"<%= raw JSON.pretty_generate(name: "wave21c", display: "standalone", start_url: "/") %>
 "##;
 
 const SERVICE_WORKER_JS: &str = r##"// wave21c service worker
@@ -150,6 +150,9 @@ const SECRET_YAML: &str = r##"production:
   password: super-secret-literal
 "##;
 
+const QUOTED_FLOW_SECRET_YAML: &str = r##"production: {"password": "quoted-secret-literal"}
+"##;
+
 const MAIN_TEST: &str = r##"require "test_helper"
 
 load Rails.root.join("script/wave21c_tool").to_s unless defined?(Wave21cTool)
@@ -177,7 +180,7 @@ class Wave21cParityTest < ActionDispatch::IntegrationTest
   end
 
   test "job registry locate deserializes model via global id" do
-    article = Article.create!(title: "Deserialized", body: "body")
+    article = Article.create!(title: "Deserialized", body: "long enough article body")
     serialized = ActiveJob::Arguments.serialize([ article ])
     restored = ActiveJob::Arguments.deserialize(serialized)
     assert_equal article.id, restored.first.id
@@ -237,9 +240,41 @@ fn cruby_wave21c_project_and_test_parity() {
         .write("app/views/pwa/service-worker.js", SERVICE_WORKER_JS)
         .write("test/models/wave21c_parity_test.rb", MAIN_TEST);
 
-    app.run_tests(&[
+    let run = app.run_tests(&[
         "test/models/wave21c_parity_test.rb",
         "test/models/wave21c_sibling_test.rb",
-    ])
-    .assert_passes();
+    ]);
+    run.assert_passes();
+    assert!(
+        run.stdout.contains("Wave21cParityTest: 6 tests passed"),
+        "expected all 6 main tests to execute, got:\n{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("Wave21cSiblingTest: 1 tests passed"),
+        "expected sibling test to execute, got:\n{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn cruby_wave21c_refuses_quoted_flow_credentials_in_database_yml() {
+    let test = r##"require "test_helper"
+
+class DatabaseSecretRefusalTest < ActiveSupport::TestCase
+  test "quoted flow-mapping credentials in database.yml are not carried" do
+    assert_equal false, File.file?(Rails.root.join("config/database.yml"))
+  end
+end
+"##;
+    let run = emit_and_run::real_blog()
+        .write("config/database.yml", QUOTED_FLOW_SECRET_YAML)
+        .write("test/models/database_secret_refusal_test.rb", test)
+        .run_test("test/models/database_secret_refusal_test.rb");
+    run.assert_passes();
+    assert!(
+        run.stdout.contains("DatabaseSecretRefusalTest: 1 tests passed"),
+        "expected refusal test to execute, got:\n{}",
+        run.stdout
+    );
 }
