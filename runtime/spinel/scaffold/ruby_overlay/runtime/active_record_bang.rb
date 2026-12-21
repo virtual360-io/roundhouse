@@ -1181,6 +1181,7 @@ module ActiveRecord
       return super if dynamic_attrs.empty?
 
       raise ActiveRecord::ActiveRecordError, "cannot update a new record" if new_record?
+      _raise_readonly_record_error if respond_to?(:readonly?) && readonly?
       live_cols = self.class.respond_to?(:column_names) ? self.class.column_names : []
       dynamic_attrs.each_key do |col|
         unless live_cols.include?(col)
@@ -1188,7 +1189,6 @@ module ActiveRecord
         end
       end
 
-      super(static_attrs) unless static_attrs.empty?
       adapter = ActiveRecord.adapter
       table_sql = self.class._table_sql
       pk_col = adapter.quote_column_name(self.class.primary_key.to_s)
@@ -1212,7 +1212,15 @@ module ActiveRecord
         "#{qcol} = #{qval}"
       end
       pk_val = id.is_a?(Integer) ? id.to_s : Db.escape_string(id.to_s)
-      Db.exec("UPDATE #{table_sql} SET #{assignments.join(", ")} WHERE #{pk_col} = #{pk_val}")
+      sql = "UPDATE #{table_sql} SET #{assignments.join(", ")} WHERE #{pk_col} = #{pk_val}"
+      if static_attrs.empty?
+        Db.exec(sql)
+      else
+        self.class.transaction(requires_new: true) do
+          super(static_attrs)
+          Db.exec(sql)
+        end
+      end
       true
     end
   end

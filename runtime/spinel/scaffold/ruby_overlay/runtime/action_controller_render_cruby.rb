@@ -90,8 +90,28 @@ if defined?(Turbo::StreamsChannel)
 
       def broadcast_render_to(stream, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        stream_name = stream.is_a?(String) ? stream : (respond_to?(:stream_name_from) ? stream_name_from(stream) : stream.to_s)
-        html = _rh_render_turbo_stream_partial(partial, locals || {})
+        stream_name = if defined?(Turbo::Streams::StreamName) && Turbo::Streams::StreamName.respond_to?(:stream_name_from)
+          Turbo::Streams::StreamName.stream_name_from(stream)
+        else
+          stream.to_s
+        end
+        prev_rendering = Thread.current[:view_broadcast_rendering]
+        prev_controller = defined?(ActionController::Current) ? ActionController::Current.controller : nil
+        prev_req_controller = Thread.current[:view_broadcast_request_controller]
+        html = begin
+          if defined?(ActionView::ViewHelpers) && ActionView::ViewHelpers.respond_to?(:begin_broadcast_render)
+            ActionView::ViewHelpers.begin_broadcast_render
+          else
+            Thread.current[:view_broadcast_rendering] = true
+          end
+          _rh_render_turbo_stream_partial(partial, locals || {})
+        ensure
+          Thread.current[:view_broadcast_rendering] = prev_rendering
+          Thread.current[:view_broadcast_request_controller] = prev_req_controller
+          if defined?(ActionController::Current) && ActionController::Current.respond_to?(:controller=)
+            ActionController::Current.controller = prev_controller
+          end
+        end
         return super if html.nil? && defined?(super)
         return nil if html.nil?
 
