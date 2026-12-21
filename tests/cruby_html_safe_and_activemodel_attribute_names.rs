@@ -121,6 +121,16 @@ end
     s << article.title.to_s
     s
   end
+
+  def icon_nav_badge(label, &icon)
+    safe_join([capture(&icon), link_to(label, "/articles"), " <plain>"])
+  end
+
+  def mutated_capture_badge(extra, &icon)
+    content = capture(&icon)
+    content << extra.to_s
+    content
+  end
 end
 "##,
         )
@@ -138,6 +148,8 @@ end
             r#"<section class="rich"><%= Timing.span { rich_body(@article) } %></section>
 <section class="unsafe"><%= Timing.span { unsafe_body(@article) } %></section>
 <section class="mutated"><%= Timing.span { mutated_buffer_body(@article) } %></section>
+<section class="captured"><%= icon_nav_badge("Docs") do %><svg viewBox="0 0 24 24"></svg><% end %></section>
+<section class="mutated-capture"><%= mutated_capture_badge(@article.title) do %><i>ok</i><% end %></section>
 "#,
         )
         .write(
@@ -152,6 +164,8 @@ class ArticlesControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, '<section class="rich"><div class="wrapped"><p>hello</p></div></section>'
     assert_includes response.body, '<section class="unsafe">&lt;b&gt;unsafe&lt;/b&gt;</section>'
     assert_includes response.body, '<section class="mutated">&lt;b&gt;unsafe&lt;/b&gt;</section>'
+    assert_includes response.body, '<section class="captured"><svg viewBox="0 0 24 24"></svg><a href="/articles">Docs</a> &lt;plain&gt;</section>'
+    assert_includes response.body, '<section class="mutated-capture"><i>ok</i>&lt;b&gt;unsafe&lt;/b&gt;</section>'
 
     refute nil.html_safe?
     refute "plain".html_safe?

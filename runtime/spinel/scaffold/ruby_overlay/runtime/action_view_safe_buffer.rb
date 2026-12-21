@@ -113,6 +113,19 @@ module ActionView
         SafeString.new(__rh_raw_radio_button_tag(name, value, *args))
       end
     end
+
+    # Rails' HTML tag/link/button helpers return `ActiveSupport::SafeBuffer`
+    # (`SafeString` on CRuby) so composing them with `safe_join` does not
+    # double-escape the generated tags.
+    %i[link_to link_to_raw button_to button_to_raw content_tag content_tag_html].each do |helper_name|
+      next unless singleton_class.method_defined?(helper_name)
+      raw_alias = :"__rh_raw_#{helper_name}"
+      singleton_class.alias_method(raw_alias, helper_name) unless singleton_class.method_defined?(raw_alias)
+      define_singleton_method(helper_name) do |*args, **kwargs, &block|
+        out = send(raw_alias, *args, **kwargs, &block)
+        out.is_a?(SafeString) ? out : SafeString.new(out.to_s)
+      end
+    end
   end
 end
 
