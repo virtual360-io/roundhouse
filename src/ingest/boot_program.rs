@@ -75,10 +75,12 @@ pub(super) fn build<V: Vfs + ?Sized>(
     let class_body_reads = class_body_constant_reads(vfs, dir, path_gems);
     // Top-level constants an earlier boot statement assigned: this program's own, free to fill.
     let mut defined: crate::det::HashSet<String> = crate::det::HashSet::default();
-    // Rails runs `config.to_prepare` callbacks after initializers complete, so
-    // lifted `to_prepare` statements are appended after all ordinary initializer
-    // statements across files while preserving callback registration order.
-    let mut deferred_to_prepare: Vec<Expr> = Vec::new();
+    // Rails runs `ActiveSupport::Reloader.to_prepare` callbacks before
+    // `Rails.application.config.to_prepare` callbacks, both after ordinary
+    // initializers complete; keep separate phase queues while preserving
+    // registration order within each phase.
+    let mut deferred_reloader_to_prepare: Vec<Expr> = Vec::new();
+    let mut deferred_config_to_prepare: Vec<Expr> = Vec::new();
     // Rails runs each engine's `load_config_initializers` before the
     // application's, so an engine's statements come first.
     let (host, engines): (Vec<_>, Vec<_>) = initializer_ledger::ledger(vfs, dir, path_gems, &no_engines)
@@ -126,10 +128,13 @@ pub(super) fn build<V: Vfs + ?Sized>(
                     taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
                     continue;
                 }
-                if let Some((starts, exprs)) =
+                if let Some((phase, starts, exprs)) =
                     config_to_prepare(&node, &file_name, &wanted, app_namespaces, &defined)
                 {
-                    deferred_to_prepare.extend(exprs);
+                    match phase {
+                        ToPreparePhase::Reloader => deferred_reloader_to_prepare.extend(exprs),
+                        ToPreparePhase::Config => deferred_config_to_prepare.extend(exprs),
+                    }
                     taken.extend(starts.into_iter().map(|inner| (path.clone(), inner)));
                     continue;
                 }
@@ -210,7 +215,8 @@ pub(super) fn build<V: Vfs + ?Sized>(
             taken.insert((path.clone(), start));
         }
     }
-    app.boot_program.extend(deferred_to_prepare);
+    app.boot_program.extend(deferred_reloader_to_prepare);
+    app.boot_program.extend(deferred_config_to_prepare);
     if !module.methods.is_empty() {
         app.library_classes.push(module);
     }
@@ -413,6 +419,11 @@ fn rails_encryption_configure(
     Some((starts, exprs))
 }
 
+enum ToPreparePhase {
+    Reloader,
+    Config,
+}
+
 /// `Rails.application.config.to_prepare { AppClass.boot_hook }` — app-defined
 /// setup callbacks inside `to_prepare`. Unlike `rails_encryption_configure`,
 /// only statements naming an actual constant from `app_namespaces` (not
@@ -424,39 +435,46 @@ fn config_to_prepare(
     wanted: &[(String, u32)],
     app_namespaces: &crate::det::HashSet<String>,
     defined: &crate::det::HashSet<String>,
-) -> Option<(Vec<u32>, Vec<crate::expr::Expr>)> {
+) -> Option<(ToPreparePhase, Vec<u32>, Vec<crate::expr::Expr>)> {
     let call = node.as_call_node()?;
     if call.name().as_slice() != b"to_prepare" || call.arguments().is_some() {
         return None;
     }
     let recv = call.receiver()?;
-    let is_config_to_prepare = if let Some(cfg_call) = recv.as_call_node() {
+    let phase = if let Some(cfg_call) = recv.as_call_node() {
         if cfg_call.arguments().is_some() {
-            false
+            return None;
         } else if cfg_call.name().as_slice() == b"config" {
-            cfg_call.receiver().and_then(|r| r.as_call_node()).is_some_and(|app_call| {
+            let ok = cfg_call.receiver().and_then(|r| r.as_call_node()).is_some_and(|app_call| {
                 app_call.name().as_slice() == b"application"
                     && app_call.arguments().is_none()
                     && app_call.receiver().and_then(|r| super::util::constant_path_of(&r)).is_some_and(|p| {
                         p.as_slice() == ["Rails"] || p.as_slice() == ["", "Rails"]
                     })
-            })
+            });
+            if !ok {
+                return None;
+            }
+            ToPreparePhase::Config
         } else if cfg_call.name().as_slice() == b"configuration" {
-            cfg_call.receiver().and_then(|r| super::util::constant_path_of(&r)).is_some_and(|p| {
+            let ok = cfg_call.receiver().and_then(|r| super::util::constant_path_of(&r)).is_some_and(|p| {
                 p.as_slice() == ["Rails"] || p.as_slice() == ["", "Rails"]
-            })
+            });
+            if !ok {
+                return None;
+            }
+            ToPreparePhase::Config
         } else {
-            false
+            return None;
         }
+    } else if super::util::constant_path_of(&recv).is_some_and(|p| {
+        p.as_slice() == ["ActiveSupport", "Reloader"]
+            || p.as_slice() == ["", "ActiveSupport", "Reloader"]
+    }) {
+        ToPreparePhase::Reloader
     } else {
-        super::util::constant_path_of(&recv).is_some_and(|p| {
-            p.as_slice() == ["ActiveSupport", "Reloader"]
-                || p.as_slice() == ["", "ActiveSupport", "Reloader"]
-        })
-    };
-    if !is_config_to_prepare {
         return None;
-    }
+    };
     let block = call.block()?.as_block_node()?;
     if block.parameters().is_some() {
         return None;
@@ -500,7 +518,7 @@ fn config_to_prepare(
     if exprs.is_empty() {
         None
     } else {
-        Some((starts, exprs))
+        Some((phase, starts, exprs))
     }
 }
 
@@ -509,6 +527,14 @@ fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {
         // Not `return` by the block or loop it sits in: it leaves the method, which the unwrapped file has none of.
         ExprNode::Return { .. } => true,
         ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo | ExprNode::Retry => outside_blocks,
+        ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
+        ExprNode::Assign { target: crate::expr::LValue::Ivar { .. }, .. }
+        | ExprNode::OpAssign { target: crate::expr::LValue::Ivar { .. }, .. } => true,
+        ExprNode::MultiAssign { targets, .. }
+            if targets.iter().any(|t| matches!(t, crate::expr::LValue::Ivar { .. })) =>
+        {
+            true
+        }
         ExprNode::Send { recv: None, method, .. } => !matches!(method.as_str(), "config" | "raise" | "require" | "lambda" | "proc"),
         _ => false,
     };

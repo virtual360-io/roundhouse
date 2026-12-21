@@ -1079,7 +1079,7 @@ fn button_to_wrapper_parts(
 ) -> Option<(Vec<Expr>, Vec<InterpPart>, Vec<InterpPart>)> {
     let url_expr = match emit_url_arg(url, ctx, string_ok) {
         Some(u) => u,
-        None if ctx.form_with_entry => {
+        None if string_ok && ctx.form_with_entry => {
             view_helpers_call("url_for", vec![rewrite_helpers_in_expr(url, ctx)])
         }
         None => return None,
