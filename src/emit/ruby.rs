@@ -2466,11 +2466,35 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             writeln!(s, "  def __txn_{tm}").unwrap();
             writeln!(s, "    if self.class.use_transactional_tests").unwrap();
             writeln!(s, "      ActiveRecord::Base.transaction(joinable: false) do").unwrap();
-            writeln!(s, "        {tm}").unwrap();
+            writeln!(s, "        __failed_in_body = false").unwrap();
+            writeln!(s, "        begin").unwrap();
+            writeln!(s, "          setup").unwrap();
+            writeln!(s, "          {tm}").unwrap();
+            writeln!(s, "        rescue Exception => __e").unwrap();
+            writeln!(s, "          __failed_in_body = true").unwrap();
+            writeln!(s, "          begin").unwrap();
+            writeln!(s, "            teardown").unwrap();
+            writeln!(s, "          rescue Exception").unwrap();
+            writeln!(s, "          end").unwrap();
+            writeln!(s, "          raise __e").unwrap();
+            writeln!(s, "        end").unwrap();
+            writeln!(s, "        teardown unless __failed_in_body").unwrap();
             writeln!(s, "        raise ActiveRecord::Rollback").unwrap();
             writeln!(s, "      end").unwrap();
             writeln!(s, "    else").unwrap();
-            writeln!(s, "      {tm}").unwrap();
+            writeln!(s, "      __failed_in_body = false").unwrap();
+            writeln!(s, "      begin").unwrap();
+            writeln!(s, "        setup").unwrap();
+            writeln!(s, "        {tm}").unwrap();
+            writeln!(s, "      rescue Exception => __e").unwrap();
+            writeln!(s, "        __failed_in_body = true").unwrap();
+            writeln!(s, "        begin").unwrap();
+            writeln!(s, "          teardown").unwrap();
+            writeln!(s, "        rescue Exception").unwrap();
+            writeln!(s, "        end").unwrap();
+            writeln!(s, "        raise __e").unwrap();
+            writeln!(s, "      end").unwrap();
+            writeln!(s, "      teardown unless __failed_in_body").unwrap();
             writeln!(s, "    end").unwrap();
             writeln!(s, "  end").unwrap();
         }
@@ -2489,6 +2513,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
         // it is safe.
         writeln!(s, "__t = {class_name}.new").unwrap();
         writeln!(s, "__ok = true").unwrap();
+        if transactional {
+            writeln!(s, "__ran_txn = false").unwrap();
+        }
         writeln!(s, "begin").unwrap();
         // Truncate + fixture-load INSIDE the guard: they are this
         // shim's spelling of minitest's fixture setup, and a fixture
@@ -2503,10 +2530,11 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
             }
             writeln!(s, "  end").unwrap();
         }
-        writeln!(s, "  __t.setup").unwrap();
         if transactional {
+            writeln!(s, "  __ran_txn = true").unwrap();
             writeln!(s, "  __t.__txn_{tm}").unwrap();
         } else {
+            writeln!(s, "  __t.setup").unwrap();
             writeln!(s, "  __t.{tm}").unwrap();
         }
         // `rescue Exception`, not a bare rescue: a bare one catches
@@ -2560,6 +2588,13 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
         // `__ok` keeps a test that already failed from being counted
         // twice — `__failed` is the tally's numerator and must not
         // exceed the test count.
+        //
+        // When `transactional` is true, `__t.__txn_{tm}` already ran
+        // `teardown` inside the transaction (before rollback); only
+        // run it here if fixture reset raised before entering `__txn_`.
+        if transactional {
+            writeln!(s, "unless __ran_txn").unwrap();
+        }
         writeln!(s, "begin").unwrap();
         writeln!(s, "  __t.teardown").unwrap();
         writeln!(s, "rescue Exception => __e").unwrap();
@@ -2576,6 +2611,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, g
         }
         writeln!(s, "  end").unwrap();
         writeln!(s, "end").unwrap();
+        if transactional {
+            writeln!(s, "end").unwrap();
+        }
     }
     let n = test_methods.len();
     writeln!(s, "if __failed > 0").unwrap();

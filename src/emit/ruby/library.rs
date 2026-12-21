@@ -3688,7 +3688,12 @@ fn invalidate_on_fk_write(lc: &mut LibraryClass, name: &Symbol, fk: &Symbol) {
     };
     if let ExprNode::Case { arms, .. } = &mut *index.body.node {
         for arm in arms.iter_mut() {
-            if matches!(&arm.pattern, Pattern::Lit { value: Literal::Sym { value } } if value == fk) {
+            let matches_fk = match &arm.pattern {
+                Pattern::Lit { value: Literal::Sym { value } } => value == fk,
+                Pattern::Lit { value: Literal::Str { value } } => value.as_str() == fk.as_str(),
+                _ => false,
+            };
+            if matches_fk {
                 arm.body = keep_target_unless_key_changes(&arm.body, name, fk);
             }
         }
@@ -17524,7 +17529,14 @@ fn scoped_has_many_batch_expr(
                 return false;
             }
             ExprNode::Send { recv, method, args, block, .. } => {
-                if matches!(method.as_str(), "limit" | "offset") {
+                // Keep per-owner pagination, grouping, distinctness, and custom
+                // column projections on the lazy reader: batching across owners
+                // would merge groups across owners or omit the foreign key
+                // needed to partition loaded rows by owner.
+                if matches!(
+                    method.as_str(),
+                    "limit" | "offset" | "group" | "having" | "select" | "reselect" | "distinct" | "uniq"
+                ) {
                     return false;
                 }
                 if let Some(r) = recv
