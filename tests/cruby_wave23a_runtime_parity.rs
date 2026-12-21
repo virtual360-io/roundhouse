@@ -143,6 +143,12 @@ class ProbesControllerTest < ActionDispatch::IntegrationTest
       Turbo::StreamsChannel.broadcast_replace_to("loop:page", target: "x", html: "y")
     end
     assert_equal 0, Broadcasts.log.length
+
+    seen = []
+    Turbo::StreamsChannel.stub(:broadcast_refresh_later_to, ->(*streams, **) { seen << streams }) do
+      Turbo::StreamsChannel.broadcast_refresh_later_to("board:1")
+    end
+    assert_equal [["board:1"]], seen
   end
 
   test "GlobalID::Locator.use dispatches to custom locator" do

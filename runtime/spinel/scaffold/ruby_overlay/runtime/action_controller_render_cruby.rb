@@ -19,12 +19,14 @@ module ActionController
     TEXTUAL_CONTENT_TYPE_RE = /\A(?:text\/|application\/(?:json|javascript|ecmascript|xml|x-www-form-urlencoded)\b|[^;\s]+\+(?:json|xml)\b)/i
 
     def render(pos_body = RENDER_BODY_UNSET, body: RENDER_BODY_UNSET, status: :ok, content_type: nil, location: nil, **extra)
+      if pos_body.equal?(RENDER_BODY_UNSET) && body.equal?(RENDER_BODY_UNSET)
+        return super(status: status, content_type: content_type, location: location, **extra)
+      end
+
       resolved_body = if !pos_body.equal?(RENDER_BODY_UNSET)
         pos_body
-      elsif !body.equal?(RENDER_BODY_UNSET)
-        body.nil? ? "" : body.to_s
       else
-        ""
+        body.nil? ? "" : body.to_s
       end
 
       raw_ct = content_type.nil? ? nil : head_option_content_type(content_type).to_s
@@ -50,45 +52,34 @@ end
 #   `broadcast_render_later_to`, recording each emitted `<turbo-stream>` action.
 # - Honor `Thread.current[:__rh_suppressing_turbo_broadcasts]` when models run
 #   inside `suppressing_turbo_broadcasts { ... }`.
+# Defined directly on `StreamsChannel.singleton_class` via `alias_method` rather
+# than `prepend` so Minitest's `Turbo::StreamsChannel.stub(:broadcast_*, ...)`
+# replaces the method cleanly without recursing through a prepended wrapper.
 if defined?(Turbo::StreamsChannel)
-  module Turbo
-    module StreamsChannelCrubyParity
-      def broadcast_replace_to(*args, **kwargs)
+  class << Turbo::StreamsChannel
+    %i[
+      broadcast_replace_to
+      broadcast_update_to
+      broadcast_remove_to
+      broadcast_append_to
+      broadcast_prepend_to
+      broadcast_refresh_to
+      broadcast_refresh_later_to
+    ].each do |meth_name|
+      orig_name = :"__rh_orig_#{meth_name}"
+      next unless method_defined?(meth_name) && !method_defined?(orig_name)
+      alias_method orig_name, meth_name
+      define_method(meth_name) do |*args, **kwargs|
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        super
+        send(orig_name, *args, **kwargs)
       end
+    end
 
-      def broadcast_update_to(*args, **kwargs)
-        return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        super
-      end
+    unless method_defined?(:__rh_orig_broadcast_render_to)
+      alias_method :__rh_orig_broadcast_render_to, :broadcast_render_to if method_defined?(:broadcast_render_to)
+    end
 
-      def broadcast_remove_to(*args, **kwargs)
-        return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        super
-      end
-
-      def broadcast_append_to(*args, **kwargs)
-        return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        super
-      end
-
-      def broadcast_prepend_to(*args, **kwargs)
-        return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        super
-      end
-
-      def broadcast_refresh_to(*args, **kwargs)
-        return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        super
-      end
-
-      def broadcast_refresh_later_to(*args, **kwargs)
-        return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
-        super
-      end
-
-      def broadcast_render_to(stream, partial: nil, locals: {}, **opts)
+    def broadcast_render_to(stream, partial: nil, locals: {}, **opts)
         return nil if Thread.current[:__rh_suppressing_turbo_broadcasts]
         stream_name = if defined?(Turbo::Streams::StreamName) && Turbo::Streams::StreamName.respond_to?(:stream_name_from)
           Turbo::Streams::StreamName.stream_name_from(stream)
@@ -112,7 +103,7 @@ if defined?(Turbo::StreamsChannel)
             ActionController::Current.controller = prev_controller
           end
         end
-        return super if html.nil? && defined?(super)
+        return __rh_orig_broadcast_render_to(stream, partial: partial, locals: locals, **opts) if html.nil? && respond_to?(:__rh_orig_broadcast_render_to, true)
         return nil if html.nil?
 
         matched = false
@@ -193,9 +184,6 @@ if defined?(Turbo::StreamsChannel)
           meth.call(*pos_args, **kw_args)
         end
       end
-    end
-
-    StreamsChannel.singleton_class.prepend(StreamsChannelCrubyParity)
   end
 end
 
