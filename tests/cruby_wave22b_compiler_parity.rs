@@ -84,8 +84,6 @@ end
         .write(
             "test/models/wave22b_compiler_parity_test.rb",
             r##"require "test_helper"
-require "puma"
-require "puma/server"
 
 class Wave22bCompilerParityTest < ActionDispatch::IntegrationTest
   attr_accessor :probe_label
@@ -121,7 +119,6 @@ class Wave22bCompilerParityTest < ActionDispatch::IntegrationTest
     assert_equal 200, reply.code
     assert_equal "ok", reply.body
     assert_equal "Wave22bCompilerParityTest::CustomError", CustomError.name
-    assert defined?(Puma::Server)
   end
 
   test "render action_name helper, helper respond_to?, **badge in link_to/tag.span, set-cookie, and public static files" do
@@ -193,4 +190,18 @@ end
         )
         .run_test("test/models/wave22b_compiler_parity_test.rb")
         .assert_passes();
+}
+
+#[test]
+fn cruby_preserves_puma_test_requires_in_preamble() {
+    let (dir, _errors) = emit_and_run::real_blog()
+        .write(
+            "test/models/puma_require_probe_test.rb",
+            "require \"test_helper\"\nrequire \"puma\"\nrequire \"puma/server\"\n\nclass PumaRequireProbeTest < ActiveSupport::TestCase\n  test \"ok\" do\n    assert true\n  end\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Ruby);
+    let emitted = std::fs::read_to_string(dir.join("test/models/puma_require_probe_test.rb"))
+        .expect("emitted puma_require_probe_test.rb");
+    assert!(emitted.contains("require \"puma\""), "{emitted}");
+    assert!(emitted.contains("require \"puma/server\""), "{emitted}");
 }
