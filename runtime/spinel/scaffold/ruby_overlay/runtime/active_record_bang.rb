@@ -1196,7 +1196,9 @@ module GlobalID
       to_s == other.to_s
     end
   end
+end
 
+module ActiveRecord
   class Connection
     # Rails' `DatabaseStatements#exec_query(sql, name = "SQL", binds = [], ...)`:
     # accept the optional log name and bind array, substituting binds through
