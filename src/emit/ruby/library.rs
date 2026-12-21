@@ -11978,7 +11978,7 @@ fn rewrite_renamed_concern_super(
     params: &[crate::dialect::Param],
     block_param: Option<&crate::dialect::Param>,
 ) {
-    if let ExprNode::Super { args } = &*e.node {
+    if let ExprNode::Super { args, block: super_block } = &*e.node {
         let span = e.span;
         let mut const_path: Vec<Symbol> = vec![Symbol::from("")];
         const_path.extend(
@@ -12015,8 +12015,12 @@ fn rewrite_renamed_concern_super(
             },
         );
         let mut call_args = vec![Expr::new(span, ExprNode::SelfRef)];
-        let is_forwarding = args.is_none() && params.iter().any(|p| p.forwarding);
-        let block = if is_forwarding {
+        let is_forwarding = args.is_none() && super_block.is_none() && params.iter().any(|p| p.forwarding);
+        let block = if let Some(explicit_block) = super_block {
+            let mut cloned_block = explicit_block.clone();
+            rewrite_renamed_concern_super(&mut cloned_block, class_name, orig_method, params, block_param);
+            Some(cloned_block)
+        } else if is_forwarding {
             None
         } else {
             block_param.and_then(|bp| {
