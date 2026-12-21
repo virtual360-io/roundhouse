@@ -1539,7 +1539,9 @@ fn parse_set(value: &Node<'_>, file: &str, exclusion: bool, class_consts: &super
         let child = assoc.value();
         match key.as_str() {
             "prepend" => {} // Read once by parse_validator.
-            "in" | "within" => match inclusion_values(&child, class_consts).or_else(|| inclusion_call(&child, file)) {
+            "in" | "within" => match inclusion_values(&child, class_consts)
+                .or_else(|| inclusion_call(&child, file, Some(class_consts)))
+            {
                 Some(spec) => values = Some(spec),
                 None => gaps.push(format!("{label}: in")),
             },
@@ -1607,7 +1609,7 @@ fn parse_comparison(value: &Node<'_>, file: &str) -> RuleParse {
             "greater_than" | "greater_than_or_equal_to" | "equal_to" | "less_than" | "less_than_or_equal_to" | "other_than" => {
                 let bound = match class_side_lambda_body(&child, file) {
                     Some(body) => Some(body),
-                    None => match inclusion_call(&child, file) {
+                    None => match inclusion_call(&child, file, None) {
                         Some(InclusionSpec::Call(bound)) => Some(bound),
                         _ => super::super::expr::ingest_expr(&child, file)
                             .ok()
@@ -2120,7 +2122,11 @@ fn inclusion_values(node: &Node<'_>, class_consts: &super::ClassConsts) -> Optio
 /// without a receiver or reads `self` would run on the record here, not
 /// the class: it stays a gap, as does anything else (more parameters, a
 /// body ingest can't read).
-fn inclusion_call(node: &Node<'_>, file: &str) -> Option<InclusionSpec> {
+fn inclusion_call(
+    node: &Node<'_>,
+    file: &str,
+    class_consts: Option<&super::ClassConsts>,
+) -> Option<InclusionSpec> {
     use crate::expr::{Expr, ExprNode};
     if let Some(name) = symbol_value(node) {
         return Some(InclusionSpec::Call(Expr::new(
@@ -2142,11 +2148,24 @@ fn inclusion_call(node: &Node<'_>, file: &str) -> Option<InclusionSpec> {
         {
             block.clone()
         }
-        // A set computed from constants (`in: DATE_FORMATS.map(&:last)`, `I18n.available_locales.map(&:to_s)`): Rails
-        // evaluates it once as the class loads; with no read of self it is the same set at validation time. Not one
-        // rooted at a class (`PtySession.drivers.keys`): an enum recipient's stored values may not be the labels Rails
-        // validates, which the enum fold decides.
-        ExprNode::Send { recv: Some(_), .. } if !reads_implicit_self(&expr) && rooted_at_a_value_constant(&expr) => {
+        // A set computed from constants (`in: DATE_FORMATS.map(&:last)`, `I18n.available_locales.map(&:to_s)`)
+        // or a bare untainted value constant whose definition uses splats or runtime methods (`in: RESERVED_KEYS`):
+        // Rails evaluates it once as the class loads; with no read of self and no subsequent reassignment or
+        // mutation (`!tainted_names.contains`), it is the same set at validation time. Not one rooted at a class
+        // (`PtySession.drivers.keys`): an enum recipient's stored values may not be the labels Rails validates,
+        // which the enum fold decides.
+        ExprNode::Send { recv: Some(_), .. }
+            if !reads_implicit_self(&expr) && rooted_at_a_value_constant(&expr) =>
+        {
+            return Some(InclusionSpec::Call(expr));
+        }
+        ExprNode::Const { path }
+            if !reads_implicit_self(&expr)
+                && rooted_at_a_value_constant(&expr)
+                && !class_consts.is_some_and(|cc| {
+                    path.len() == 1 && cc.tainted_names.contains(path[0].as_str())
+                }) =>
+        {
             return Some(InclusionSpec::Call(expr));
         }
         _ => return None,

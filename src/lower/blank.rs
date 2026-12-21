@@ -604,12 +604,17 @@ fn try_rewrite(
         // sites, and an argument it could not type adds nothing to it: when
         // one caller passes `Array(x)` and another passes `body["errors"]`,
         // the parameter is `Array`, and `raw.present?` folded to
-        // `!raw.empty?` raises on the nil the second hands in.
+        // `!raw.empty?` raises on the nil the second hands in. Likewise,
+        // narrowing a call-site-inferred `User | Nil` in the `else` of
+        // `person.is_a?(User)` yields `AlwaysNil` even when a dynamic/test
+        // caller passes a `String`; keep runtime dispatch rather than
+        // folding `person.present?` to constant `false`.
         let received_var = matches!(&*r.node, ExprNode::Var { id, .. } if received.contains(id));
         let grounding = match (grounding, received_var) {
             (Grounding::Container { nilable: false, whitespace }, true) => {
                 Grounding::Container { nilable: true, whitespace }
             }
+            (Grounding::AlwaysNil, true) => Grounding::Runtime,
             (g, _) => g,
         };
         (pred, grounding, r.ty.clone(), is_effect_free_reader(r))

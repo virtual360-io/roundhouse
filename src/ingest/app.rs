@@ -2269,6 +2269,19 @@ end
                             }
                             names.extend(more);
                         }
+                        FilterParametersLine::Partial { replace, filters: more } => {
+                            // Keep all sibling literal Symbols/Strings/Regexps from the array
+                            // while still recording the survey note for the non-literal element(s).
+                            seen = true;
+                            if replace {
+                                names.clear();
+                            }
+                            names.extend(more);
+                            survey::record(&IngestError::Unsupported {
+                                file: file.display().to_string(),
+                                message: "config.filter_parameters contains non-literal elements alongside literals; request.filtered_parameters applies only the literal filters".to_string(),
+                            })
+                        }
                         FilterParametersLine::Computed { replace } => {
                             // A computed `=` still replaces what came before
                             // it; only its own operand goes unread.
@@ -8019,7 +8032,7 @@ pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
 /// Each `super` of a spliced method, as the call to the shadowed definition kept under `target`; a bare one passes
 /// the method's own arguments, as Ruby's does.
 fn redirect_super(e: &mut crate::expr::Expr, target: &crate::ident::Symbol, forwarded: &[crate::expr::Expr], block: Option<&crate::expr::Expr>) {
-    if let crate::expr::ExprNode::Super { args } = &*e.node {
+    if let crate::expr::ExprNode::Super { args, .. } = &*e.node {
         let args = args.clone().unwrap_or_else(|| forwarded.to_vec());
         // The method's own block, which `super` hands on as Ruby's does.
         *e.node = crate::expr::ExprNode::Send { recv: None, method: target.clone(), args, block: block.cloned(), parenthesized: true };
@@ -17368,6 +17381,10 @@ pub(crate) enum FilterParametersLine {
     /// filter: a Symbol or String as its String literal (`"passw"`), a
     /// Regexp as written (`/\bapi_key/i`).
     Literal { replace: bool, filters: Vec<String> },
+    /// An array literal containing at least one Symbol, String or Regexp
+    /// literal alongside a non-literal element (e.g. a Proc/lambda). The
+    /// literal entries are still lifted so sibling filters are not dropped.
+    Partial { replace: bool, filters: Vec<String> },
     /// Any other operand: an interpolated Regexp, a Proc, a computed
     /// list. `replace` is true for a plain `=`, which still discards the
     /// filters before it.
@@ -17433,8 +17450,11 @@ pub(crate) fn extract_filter_parameters(source: &[u8]) -> Vec<FilterParametersLi
             }
         }
         out.push(match filters.flatten() {
-            Some(filters) => FilterParametersLine::Literal { replace, filters },
-            None => FilterParametersLine::Computed { replace },
+            Some((filters, false)) => FilterParametersLine::Literal { replace, filters },
+            Some((filters, true)) if !filters.is_empty() => {
+                FilterParametersLine::Partial { replace, filters }
+            }
+            _ => FilterParametersLine::Computed { replace },
         });
     }
     out
@@ -17452,28 +17472,37 @@ fn filter_parameters_mutation(rest: &str) -> bool {
         || matches!(name.as_str(), "push" | "append" | "concat" | "unshift" | "prepend" | "insert" | "replace" | "clear" | "delete" | "delete_at" | "delete_if" | "keep_if" | "pop" | "shift" | "fill")
 }
 
-/// The filters of an operand that is one `[...]`, `%i[...]` or `%w[...]`
-/// literal of Symbols, Strings and plain Regexps, as Ruby source. A
-/// Symbol or String is kept only when it is a plain name (letters,
-/// digits, `_`, `.`), since it is written back as a String literal.
-fn filter_parameter_list(parsed: &ruby_prism::ParseResult<'_>, text: &str) -> Option<Vec<String>> {
+/// The literal filters of an operand that is one `[...]`, `%i[...]` or `%w[...]`
+/// array, paired with whether any element in the array was non-literal (e.g. a
+/// Proc/lambda). A Symbol or String is kept only when it is a plain name
+/// (letters, digits, `_`, `.`), since it is written back as a String literal.
+fn filter_parameter_list(
+    parsed: &ruby_prism::ParseResult<'_>,
+    text: &str,
+) -> Option<(Vec<String>, bool)> {
     let program = parsed.node();
     let statements: Vec<_> = program.as_program_node()?.statements().body().iter().collect();
     let [operand] = statements.as_slice() else { return None };
     let array = operand.as_array_node()?;
-    array
-        .elements()
-        .iter()
-        .map(|element| {
-            if element.as_regular_expression_node().is_some() {
-                let loc = element.location();
-                return Some(text[loc.start_offset()..loc.end_offset()].to_string());
+    let mut literals = Vec::new();
+    let mut has_non_literal = false;
+    for element in array.elements().iter() {
+        if element.as_regular_expression_node().is_some() {
+            let loc = element.location();
+            literals.push(text[loc.start_offset()..loc.end_offset()].to_string());
+            continue;
+        }
+        if let Some(name) = super::util::symbol_or_string_value(&element) {
+            let plain = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+            if plain {
+                literals.push(format!("{name:?}"));
+                continue;
             }
-            let name = super::util::symbol_or_string_value(&element)?;
-            let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-            plain.then(|| format!("{name:?}"))
-        })
-        .collect()
+        }
+        has_non_literal = true;
+    }
+    Some((literals, has_non_literal))
 }
 
 /// `(Vips.block_untrusted(true) seen, operations named by Vips.block(

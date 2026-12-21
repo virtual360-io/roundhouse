@@ -1030,7 +1030,7 @@ fn collect_expr_local_names(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) 
 fn block_shadows_local_around_implicit_super(expr: &Expr, target: &Symbol) -> bool {
     fn walk(e: &Expr, target: &Symbol, shadowed: bool) -> bool {
         match &*e.node {
-            ExprNode::Super { args } if shadowed => match args {
+            ExprNode::Super { args, .. } if shadowed => match args {
                 None => return true,
                 Some(list)
                     if list.first().is_some_and(|a| matches!(&*a.node, ExprNode::ForwardArgs)) =>
@@ -1177,7 +1177,7 @@ fn rename_unshadowed_local(expr: &mut Expr, from: &Symbol, to: &Symbol) {
 }
 
 fn expr_has_bare_super(expr: &Expr) -> bool {
-    if matches!(&*expr.node, ExprNode::Super { args: None }) {
+    if matches!(&*expr.node, ExprNode::Super { args: None, .. }) {
         return true;
     }
     let mut found = false;
@@ -1341,7 +1341,7 @@ fn rewrite_process_action_super(
             }
             *args = rewritten;
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, .. } => {
             let call_first = |target: Expr| {
                 syn(ExprNode::Send {
                     recv: Some(target),

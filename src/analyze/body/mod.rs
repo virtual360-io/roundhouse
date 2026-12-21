@@ -1838,12 +1838,24 @@ impl<'a> BodyTyper<'a> {
             self.analyze_expr(r, ctx);
             return match r.ty.as_ref() {
                 // Not past a `respond_to?` of the program's own, which may answer otherwise, nor a class object's, whose class side answers.
+                // Also not when a subclass may define the method (open-world exception/Object subclasses in tests or libraries).
                 Some(t @ Ty::Class { id, .. })
                     if self.is_instance(r, ctx)
                         && self.never_responds(t, &asked)
                         && !self.chain_defines(id, &Symbol::from("respond_to?"))
                         && !self.chain_defines(id, &Symbol::from("respond_to_missing?"))
-                        && self.reaches_object(id) =>
+                        && self.reaches_object(id)
+                        && !matches!(
+                            id.0.as_str(),
+                            "Object"
+                                | "BasicObject"
+                                | "Exception"
+                                | "StandardError"
+                                | "RuntimeError"
+                                | "ScriptError"
+                                | "SystemCallError"
+                        )
+                        && self.descendants_never_answer(id, &asked) =>
                 {
                     Some(false)
                 }
@@ -2744,11 +2756,14 @@ impl<'a> BodyTyper<'a> {
                 Ty::Bottom
             }
 
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, block } => {
                 if let Some(args) = args {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
                     }
+                }
+                if let Some(b) = block {
+                    self.analyze_expr(b, ctx);
                 }
                 // Not resolved where the next method is not a known one: an untyped `super` stays the gradual escape it was.
                 ctx.super_method

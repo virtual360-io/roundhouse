@@ -1438,7 +1438,7 @@ fn let_method(name: &str, body: Expr, span: Span, owner: &ClassId) -> MethodDef 
 fn teardown_method(hooks: Vec<Expr>, owner: &ClassId) -> MethodDef {
     let syn = Span::synthetic();
     // Each hook in its own `ensure`, not one around them all: RSpec runs every `after` hook when an earlier one raises.
-    let mut body = Expr::new(syn, ExprNode::Super { args: Some(Vec::new()) });
+    let mut body = Expr::new(syn, ExprNode::Super { args: Some(Vec::new()), block: None });
     let count = hooks.len();
     for (i, hook) in hooks.into_iter().rev().enumerate() {
         // Only the outermost is the method body's own `ensure`: a nested one needs its `begin`/`end`.

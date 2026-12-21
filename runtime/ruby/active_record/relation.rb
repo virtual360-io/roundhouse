@@ -1856,8 +1856,10 @@ module ActiveRecord
       out = copy_string_list(@joins)
       # Not every name the SQL qualifies by: only a hash condition (`"name".`) or `references(:name)` joins in Rails.
       # The model's own table qualifies its hash conditions; that names no association.
+      # `references(:assoc)` joins the association's unaliased table (so `ORDER BY columns.position` resolves);
+      # a hash condition `where(assoc: { ... })` keeps the `"assoc".` marker for the aliased join.
       named = @wheres.join(" ").gsub("#{quoted_table}.", "")
-      @references.each { |name| named = named + " \"" + name + "\"." }
+      @references.each { |name| named = named + " \"__ref_" + name + "\"." }
       copy_string_list(@model._eager_load_joins(@includes, named, @joins.join(" "))).each do |join|
         out << join unless out.include?(join)
       end

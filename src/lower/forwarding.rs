@@ -211,7 +211,7 @@ pub(super) fn project_with_plans(
                         });
                     (Some(args), constructor_splat)
                 }
-                ExprNode::Super { args: Some(args) } => (Some(args), false),
+                ExprNode::Super { args: Some(args), .. } => (Some(args), false),
                 _ => (None, false),
             };
             if let Some(args) = args.filter(|_| !constructor_splat) {

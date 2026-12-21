@@ -168,11 +168,14 @@ fn collect_untyped(e: &Expr, path: &str, out: &mut Vec<String>) {
         ExprNode::Return { value } => {
             collect_untyped(value, &format!("{path}/return.value"), out)
         }
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for (i, a) in args.iter().enumerate() {
                     collect_untyped(a, &format!("{path}/super.arg[{i}]"), out);
                 }
+            }
+            if let Some(b) = block {
+                collect_untyped(b, &format!("{path}/super.block"), out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {

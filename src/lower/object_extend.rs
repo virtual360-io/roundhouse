@@ -359,7 +359,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
     fn forwards_only_to_super(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::ForwardArgs => false,
-            ExprNode::Super { args: Some(args) }
+            ExprNode::Super { args: Some(args), .. }
                 if args.len() == 1 && matches!(&*args[0].node, ExprNode::ForwardArgs) =>
             {
                 true
@@ -601,8 +601,8 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
 
     fn is_forwarding_super(e: &Expr) -> bool {
         match &*e.node {
-            ExprNode::Super { args: None } => true,
-            ExprNode::Super { args: Some(args) } => {
+            ExprNode::Super { args: None, .. } => true,
+            ExprNode::Super { args: Some(args), .. } => {
                 args.is_empty() || (args.len() == 1 && matches!(&*args[0].node, ExprNode::ForwardArgs))
             }
             _ => false,
@@ -653,6 +653,10 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
     fn rewrite_supers(e: &mut Expr, arg_name: Option<&str>) {
         if is_forwarding_super(e) {
             let span = e.span;
+            let existing_block = match &mut *e.node {
+                ExprNode::Super { block, .. } => block.take(),
+                _ => None,
+            };
             let args = match arg_name {
                 Some(name) => vec![Expr::new(
                     span,
@@ -663,7 +667,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
                 )],
                 None => Vec::new(),
             };
-            *e.node = ExprNode::Super { args: Some(args) };
+            *e.node = ExprNode::Super { args: Some(args), block: existing_block };
             return;
         }
         e.node.for_each_child_mut(&mut |c| rewrite_supers(c, arg_name));
@@ -1348,6 +1352,7 @@ fn lift_net_http_socket_rbuf_fill_extends(app: &mut App) {
                             name: recv_arg.clone(),
                         },
                     )]),
+                    block: None,
                 },
             )
         };

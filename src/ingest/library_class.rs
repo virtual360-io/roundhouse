@@ -2191,12 +2191,12 @@ fn route_super_to_synthesized(
     methods: &mut [MethodDef],
 ) -> Result<(), String> {
     fn contains_super(expr: &Expr, bare_only: bool) -> bool {
-        let mut found = matches!(&*expr.node, ExprNode::Super { args } if !bare_only || args.is_none());
+        let mut found = matches!(&*expr.node, ExprNode::Super { args, .. } if !bare_only || args.is_none());
         expr.node.for_each_child(&mut |child| found |= contains_super(child, bare_only));
         found
     }
     fn rewrite(expr: &mut Expr, target: &Symbol, params: &[Param]) {
-        if let ExprNode::Super { args } = &mut *expr.node {
+        if let ExprNode::Super { args, .. } = &mut *expr.node {
             // Bare `super` passes the method's own arguments on.
             let args = args.take().unwrap_or_else(|| params.iter().map(|p| local(p.name.as_str())).collect());
             *expr.node = ExprNode::Send {
@@ -5386,17 +5386,20 @@ fn walk_decl_body_hosted<'pr>(
                     }
                     "attr_reader" | "attr_writer" | "attr_accessor"
                     | "cattr_reader" | "cattr_writer" | "cattr_accessor"
-                    | "mattr_reader" | "mattr_writer" | "mattr_accessor" => {
+                    | "mattr_reader" | "mattr_writer" | "mattr_accessor"
+                    | "identified_by" => {
                         // Lower to method definitions at ingest time
                         // (per the YAGNI-on-round-trip decision):
                         //   attr_reader :foo  → def foo; @foo; end
                         //   attr_writer :foo  → def foo=(v); @foo = v; end
                         //   attr_accessor :foo → both
+                        //   identified_by :foo (ActionCable::Connection) → attr_accessor :foo
                         // The `cattr_*` / `mattr_*` (ActiveSupport class- and
                         // module-level attribute accessors) use @@ storage
                         // shared across the class hierarchy. We model the
                         // class form (Rails also makes instance-level
                         // copies; models synthesize those separately).
+                        let is_identified_by = kw == "identified_by";
                         let is_class_attr =
                             kw.starts_with("cattr_") || kw.starts_with("mattr_");
                         let mut names: Vec<Symbol> = Vec::new();
@@ -5405,6 +5408,8 @@ fn walk_decl_body_hosted<'pr>(
                             for arg in args.arguments().iter() {
                                 if let Some(s) = symbol_value(&arg) {
                                     names.push(Symbol::from(s));
+                                } else if is_identified_by {
+                                    unread_splat = true;
                                 } else if let Some(splat) = arg.as_splat_node() {
                                     // `attr_reader *PROPERTIES` (mission_control's JobsRelation): the names a constant of the
                                     // body above holds as a literal list. Not dropped where it holds no such list.
@@ -5426,7 +5431,7 @@ fn walk_decl_body_hosted<'pr>(
                                 }
                             }
                         }
-                        if unread_splat {
+                        if unread_splat || (is_identified_by && names.is_empty()) {
                             if let Ok(e) = ingest_expr(&stmt, file) {
                                 out.unknown_calls.push(e);
                             }
@@ -5467,8 +5472,8 @@ fn walk_decl_body_hosted<'pr>(
                             end: call.location().end_offset() as u32,
                         };
                         for name in &names {
-                            let want_reader = kw.ends_with("_reader") || kw.ends_with("_accessor");
-                            let want_writer = kw.ends_with("_writer") || kw.ends_with("_accessor");
+                            let want_reader = is_identified_by || kw.ends_with("_reader") || kw.ends_with("_accessor");
+                            let want_writer = is_identified_by || kw.ends_with("_writer") || kw.ends_with("_accessor");
                             if want_reader {
                                 let mut method = if is_class_attr {
                                     synth_mattr_reader(owner, name, recv)
@@ -8353,6 +8358,8 @@ fn ingest_included_filter_statement(
                 filters.push(f);
             } else if let Some(f) = block_form_concern_filter(inner, file) {
                 filters.push(f);
+            } else if let Some(f) = rescue_from_concern_filter(inner, file) {
+                filters.push(f);
             } else if let Some(name) = callback_macro_name(inner) {
                 // A callback macro `parse_filter_call` does not model
                 // (`append_before_action`, `self.before_action`, a forgery
@@ -8886,6 +8893,40 @@ fn block_form_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<
     Some(Filter {
         target_span: crate::span::Span::synthetic(),
         kind,
+        target: Symbol::from("__block__"),
+        from_concern: None,
+        only: Vec::new(),
+        except: Vec::new(),
+        only_style: crate::expr::ArrayStyle::default(),
+        except_style: crate::expr::ArrayStyle::default(),
+        if_cond: None,
+        unless_cond: None,
+        if_cond_expr: None,
+        unless_cond_expr: None,
+        unread_guard: false,
+        unread_options: false,
+        only_present: false,
+        block: Some(expr),
+        prepend: false,
+        forgery_strategy: None,
+    })
+}
+
+/// A `rescue_from ExceptionClass, with: :handler` (or block-form `rescue_from`)
+/// inside a concern's `included do … end` block. Spliced into every including
+/// controller as a `ControllerBodyItem::Unknown` at the `include` site (just
+/// like `block_form_concern_filter`), where `collect_rescue_handlers` lowers
+/// it identically to a controller-body `rescue_from`.
+fn rescue_from_concern_filter(stmt: &ruby_prism::Node<'_>, file: &str) -> Option<crate::dialect::Filter> {
+    use crate::dialect::{Filter, FilterKind};
+    let call = stmt.as_call_node()?;
+    if call.receiver().is_some() || constant_id_str(&call.name()) != "rescue_from" {
+        return None;
+    }
+    let expr = ingest_expr(stmt, file).ok()?;
+    Some(Filter {
+        target_span: crate::span::Span::synthetic(),
+        kind: FilterKind::Before,
         target: Symbol::from("__block__"),
         from_concern: None,
         only: Vec::new(),

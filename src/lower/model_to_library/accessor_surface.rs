@@ -330,6 +330,7 @@ mod tests {
             &super::super::hydration_keeps_defaults(app),
             false,
             &crate::lower::arel::collect_relation_arg_callee_slots(app),
+            false,
         )
         .0
     }

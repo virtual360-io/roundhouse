@@ -1510,6 +1510,7 @@ impl<'a> BodyTyper<'a> {
         if args.iter().any(|a| matches!(&*a.node, ExprNode::KeywordSplat { .. })) {
             return;
         }
+        let arg_count = args.len();
         let Some(last) = args.last_mut() else { return };
         let ExprNode::Hash { kwargs, .. } = &mut *last.node else { return };
         if !*kwargs {
@@ -1552,12 +1553,24 @@ impl<'a> BodyTyper<'a> {
         let Some(Ty::Fn(fn_ty)) = sig else { return };
         let FnTy { params, .. } = *fn_ty;
         let Some(last_param) = params.last() else { return };
+        // Only rewrite trailing kwargs `f(a, k: v)` into a positional Hash
+        // `f(a, { k: v })` when the callee has no keyword params and the
+        // trailing Hash actually lands on that last Hash parameter (not on an
+        // earlier optional parameter, e.g. `def f(a, b = nil, opts = {})`
+        // called as `f(x, b: 1)`).
+        let has_keyword_params = params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::Keyword { .. } | ParamKind::KeywordRest));
         let last_kind_positional = matches!(
             last_param.kind,
             ParamKind::Required | ParamKind::Optional
         );
         let last_ty_is_hash = matches!(*last_param.ty, Ty::Hash { .. });
-        if last_kind_positional && last_ty_is_hash {
+        let lands_on_last = arg_count == params.len()
+            && params[..params.len() - 1]
+                .iter()
+                .all(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional));
+        if !has_keyword_params && last_kind_positional && last_ty_is_hash && lands_on_last {
             *kwargs = false;
         }
     }

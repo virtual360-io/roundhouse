@@ -871,6 +871,8 @@ pub enum ExprNode {
     /// class's method, not the current one.
     Super {
         args: Option<Vec<Expr>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<Expr>,
     },
     /// `next` inside an iterator block. `value` is `None` for bare
     /// `next`, `Some(expr)` for `next val`. Divergent control flow
@@ -1202,11 +1204,14 @@ impl ExprNode {
                 f(fallback);
             }
             ExprNode::Return { value } => f(value),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, block } => {
                 if let Some(args) = args {
                     for a in args {
                         f(a);
                     }
+                }
+                if let Some(b) = block {
+                    f(b);
                 }
             }
             ExprNode::Next { value } | ExprNode::Break { value } => {
@@ -1419,11 +1424,14 @@ impl ExprNode {
                 f(fallback);
             }
             ExprNode::Return { value } => f(value),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, block } => {
                 if let Some(args) = args {
                     for a in args {
                         f(a);
                     }
+                }
+                if let Some(b) = block {
+                    f(b);
                 }
             }
             ExprNode::Next { value } | ExprNode::Break { value } => {

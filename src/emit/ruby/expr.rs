@@ -828,13 +828,19 @@ fn emit_node(n: &ExprNode) -> String {
                 format!("return {}", paren_multiline(emit_expr(value)))
             }
         }
-        ExprNode::Super { args } => match args {
-            None => "super".to_string(),
-            Some(args) => {
-                let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
-                format!("super({})", args_s.join(", "))
+        ExprNode::Super { args, block } => {
+            let base = match args {
+                None => "super".to_string(),
+                Some(args) => {
+                    let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
+                    format!("super({})", args_s.join(", "))
+                }
+            };
+            match block {
+                None => base,
+                Some(b) => emit_do_block(&base, b),
             }
-        },
+        }
         ExprNode::Next { value } => match value {
             None => "next".to_string(),
             Some(v) => format!("next {}", paren_multiline(emit_expr(v))),

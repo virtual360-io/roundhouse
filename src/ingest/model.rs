@@ -3631,6 +3631,10 @@ pub(super) struct ClassConsts {
     /// folded or not — anything an unqualified constant path's first
     /// segment could resolve to before Ruby reaches the top level.
     defined_names: crate::det::HashSet<String>,
+    /// Constants written more than once, written conditionally, mutated, or
+    /// aliased into a mutable binding (`ConstTaint::scan`), so runtime lookup
+    /// at validation time would disagree with the value at class load time.
+    pub(super) tainted_names: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3695,6 +3699,7 @@ impl ClassConsts {
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
         let (tainted, keys_tainted) = ConstTaint::scan_keys(stmts, Default::default());
+        self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
             self.collect_stmt(stmt, &tainted, &keys_tainted, file);
         }
@@ -5202,17 +5207,31 @@ fn parse_callback(
                 match key.as_str() {
                     // Every lifecycle listed (rails-settings-cached's `on: %i[create update destroy]`) is no `on:`
                     // at all; a subset of them fires on each lifecycle it names.
-                    // Not a validation hook's: there `on:` is the validation context, which a plain `valid?` lacks.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some_and(|list| {
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some_and(|list| {
                         let mut named: Vec<String> = list.elements().iter().filter_map(|e| symbol_value(&e)).collect();
                         named.sort();
                         named.dedup();
-                        list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        if matches!(hook, CallbackHook::AfterCommit) {
+                            list.elements().iter().count() >= 3 && named == ["create", "destroy", "update"]
+                        } else {
+                            false
+                        }
                     }) => {
                         saw_on = true;
                     }
-                    // A subset of them fires on each lifecycle it names, as several single-`on:` callbacks would.
-                    "on" if matches!(hook, CallbackHook::AfterCommit) && assoc.value().as_array_node().is_some() => {
+                    // A subset of lifecycles (`on: %i[create update]`) fires on each lifecycle it names,
+                    // as several single-`on:` callbacks would. Custom validation contexts stay declined.
+                    "on" if matches!(
+                        hook,
+                        CallbackHook::AfterCommit
+                            | CallbackHook::BeforeValidation
+                            | CallbackHook::AfterValidation
+                    ) && assoc.value().as_array_node().is_some() => {
                         saw_on = true;
                         let list = assoc.value().as_array_node()?;
                         // `on: []` never fires in Rails, and no `on` here reads as every lifecycle.

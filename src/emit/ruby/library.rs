@@ -6857,8 +6857,8 @@ fn ground_helper_super(body: &mut Expr, name: &Symbol, params: &[crate::dialect:
     fn walk(e: &mut Expr, name: &Symbol, params: &[crate::dialect::Param], simple: bool) {
         e.node.for_each_child_mut(&mut |c| walk(c, name, params, simple));
         let args = match &*e.node {
-            ExprNode::Super { args: Some(args) } => args.clone(),
-            ExprNode::Super { args: None } if simple => params
+            ExprNode::Super { args: Some(args), .. } => args.clone(),
+            ExprNode::Super { args: None, .. } if simple => params
                 .iter()
                 .map(|p| Expr::new(e.span, ExprNode::Var { id: crate::ident::VarId(0), name: p.name.clone() }))
                 .collect(),
@@ -18022,11 +18022,14 @@ end
         let aliased = format!("LEFT OUTER JOIN {table} {name} ON {}", on.replace("{t}", name));
         let plain = format!("LEFT OUTER JOIN {table} ON {}", on.replace("{t}", &table));
         let names = |q: &str| format!("conditions.include?(\"\\\"{q}\\\".\")");
+        let ref_marker = |q: &str| format!("conditions.include?(\"\\\"__ref_{q}\\\".\")");
         let _ = write!(
             joins,
-            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \")\n    return {aliased:?} if {}\n    return {plain:?} if {}\n",
+            "  when \"{name}\"\n    return nil if joined.include?(\"JOIN {table} \") || joined.include?(\"JOIN \\\"{table}\\\" \")\n    return {aliased:?} if {}\n    return {plain:?} if {} || {} || {}\n",
             names(name),
-            names(&table)
+            names(&table),
+            ref_marker(name),
+            ref_marker(&table)
         );
     }
     if !joins.is_empty() {
@@ -18554,7 +18557,7 @@ fn load_time_stable(conditional: &crate::dialect::ConditionalDefinitions) -> boo
 /// Whether every `super` in `expr` passes its arguments (`super(x)`), not
 /// the current method's (`super`).
 fn supers_all_explicit(expr: &Expr) -> bool {
-    if matches!(&*expr.node, ExprNode::Super { args: None }) {
+    if matches!(&*expr.node, ExprNode::Super { args: None, .. }) {
         return false;
     }
     let mut all = true;
@@ -18564,7 +18567,7 @@ fn supers_all_explicit(expr: &Expr) -> bool {
 
 /// Each `super(args)` in `expr` becomes `private(args)` on self.
 fn replace_supers(expr: &mut Expr, private: &Symbol) {
-    if let ExprNode::Super { args: Some(args) } = &*expr.node {
+    if let ExprNode::Super { args: Some(args), .. } = &*expr.node {
         let args = args.clone();
         *expr.node = ExprNode::Send { recv: None, method: private.clone(), args, block: None, parenthesized: true };
     }
@@ -18596,8 +18599,8 @@ fn contains_yield_or_block(expr: &Expr) -> bool {
 /// when it calls none.
 fn super_given(expr: &Expr, given: usize) -> Option<usize> {
     let own = match &*expr.node {
-        ExprNode::Super { args: None } => Some(given),
-        ExprNode::Super { args: Some(args) } => Some(if args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+        ExprNode::Super { args: None, .. } => Some(given),
+        ExprNode::Super { args: Some(args), .. } => Some(if args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
             0
         } else {
             args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. } | ExprNode::KeywordSplat { .. })).count()

@@ -9940,6 +9940,72 @@ fn apply_route_helpers_demand(files: &mut Vec<(String, String)>) {
     ));
 }
 
+/// On CRuby, define `Current.set(attrs = nil, **kwargs, &block)` on each
+/// `ActiveSupport::CurrentAttributes` subclass that does not already define a
+/// custom `self.set`. App bodies lower literal `Current.set(k: v) { ... }`
+/// inline (`lower::current_set`), whereas migrations, scripts, and dynamic
+/// callers still invoke `Current.set(...)` at runtime.
+fn append_cruby_current_attributes_set(files: &mut Vec<(String, String)>, app: &App) {
+    for class_id in &app.current_attribute_classes {
+        let name = class_id.0.as_str();
+        let has_custom_set = app.library_classes.iter().any(|lc| {
+            lc.name == *class_id
+                && lc.methods.iter().any(|m| {
+                    m.receiver == crate::dialect::MethodReceiver::Class
+                        && m.name.as_str() == "set"
+                        && !m.name_span.is_synthetic()
+                })
+        });
+        if has_custom_set {
+            continue;
+        }
+        let owner = crate::emit::ruby::library_file_owner(name, app);
+        let rel = crate::emit::ruby::class_paths::class_rb(&owner)
+            .to_string_lossy()
+            .into_owned();
+        let Some((_, content)) = files.iter_mut().find(|(p, _)| *p == rel) else {
+            continue;
+        };
+        let parts: Vec<&str> = name.split("::").filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let mut snippet = String::from("\n");
+        for (i, seg) in parts.iter().enumerate() {
+            let indent = "  ".repeat(i);
+            let kw = if i + 1 == parts.len() { "class" } else { "module" };
+            snippet.push_str(&format!("{indent}{kw} {seg}\n"));
+        }
+        let ind = "  ".repeat(parts.len());
+        snippet.push_str(&format!(
+            "{ind}def self.set(attrs = nil, **kwargs, &block)\n\
+             {ind}  merged = {{}}\n\
+             {ind}  merged.merge!(attrs) if attrs.is_a?(Hash)\n\
+             {ind}  merged.merge!(kwargs) unless kwargs.empty?\n\
+             {ind}  unless block\n\
+             {ind}    merged.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             {ind}    return nil\n\
+             {ind}  end\n\
+             {ind}  previous = {{}}\n\
+             {ind}  begin\n\
+             {ind}    merged.each do |key, value|\n\
+             {ind}      previous[key] = public_send(key)\n\
+             {ind}      public_send(:\"#{{key}}=\", value)\n\
+             {ind}    end\n\
+             {ind}    yield(instance)\n\
+             {ind}  ensure\n\
+             {ind}    previous.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             {ind}  end\n\
+             {ind}end\n"
+        ));
+        for i in (0..parts.len()).rev() {
+            let indent = "  ".repeat(i);
+            snippet.push_str(&format!("{indent}end\n"));
+        }
+        content.push_str(&snippet);
+    }
+}
+
 // Not left to the class files alone: a gem that builds a path to one of its files from `__FILE__` (aasm's
 // `require_persistence`) names its place under the mount, where the tree carries the gem's data too.
 fn apply_gem_file_stubs(files: &mut Vec<(String, String)>, app: &App) {
@@ -13130,6 +13196,9 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         } else {
             files.push((path, content));
         }
+    }
+    if cruby && !app.current_attribute_classes.is_empty() {
+        append_cruby_current_attributes_set(&mut files, app);
     }
     // Vendored extras whose bodies drive surface no spinel package
     // carries (`facades::EXTRAS_FACADES`) get raising façades at the same

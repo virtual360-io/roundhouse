@@ -231,6 +231,7 @@ pub(crate) fn materialize_models(
         materialization,
         crate::build_target::BuildTarget::Ruby.param_binds_enabled(None),
         false,
+        false,
     )
 }
 
@@ -239,6 +240,7 @@ fn materialize_models_with_param_binds(
     materialization: crate::lower::model_to_library::Materialization<'_>,
     param_binds: bool,
     has_many_relation: bool,
+    cruby_unset_defaults: bool,
 ) -> (Vec<LibraryClass>, crate::lower::controller_to_library::params::ParamsSpecs) {
     // Collect controller `permit(...)` declarations so the model lowerer
     // can synthesize `from_params(p: <Resource>Params)` factories sized
@@ -290,6 +292,7 @@ fn materialize_models_with_param_binds(
         &crate::lower::model_to_library::hydration_keeps_defaults(app),
         has_many_relation,
         &relation_arg_slots,
+        cruby_unset_defaults,
     ).0;
     (lcs, params_specs)
 }
@@ -325,6 +328,7 @@ fn lowered_model_lcs_with_param_binds(
         app,
         crate::lower::model_to_library::Materialization::Emit,
         param_binds,
+        cruby,
         cruby,
     );
     library::preserve_record_receiver_returns(&mut lcs, app);
@@ -676,8 +680,21 @@ pub(crate) fn lowered_controller_lcs_with_layout(app: &App) -> Vec<LibraryClass>
 fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bool) -> Vec<LibraryClass> {
     // FULL: the CRuby/JRuby trees ship the overlay (JsonRender) so the
     // widened respond_to arms all resolve; these files dedupe last-wins
-    // over the spinel-shape ones.
-    let mut lcs = lower_controllers_for_spinel(app, FormatBreadth::FULL, param_binds, true);
+    // over the spinel-shape ones. Controller-body `allow_browser` macros
+    // also lower here (where `request.user_agent` is always available).
+    let lowered_controllers = app.controllers.iter().any(|c| {
+        c.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ControllerBodyItem::Unknown { expr, .. }
+                if matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, method, .. } if method.as_str() == "allow_browser")
+        ))
+    }).then(|| {
+        let mut cloned = app.controllers.clone();
+        crate::ingest::allow_browser::lower_controller_allow_browser(&mut cloned);
+        cloned
+    });
+    let controllers_slice = lowered_controllers.as_deref().unwrap_or(&app.controllers);
+    let mut lcs = lower_controllers_for_spinel_slice(app, controllers_slice, FormatBreadth::FULL, param_binds, true);
     library::apply_scope_lowering(&mut lcs, app);
     library::apply_helper_lowering(&mut lcs, app);
     // A record handed to a path helper becomes its slug here, not
@@ -704,6 +721,16 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
 /// receivers to a TableRef.
 fn lower_controllers_for_spinel(
     app: &App,
+    format_breadth: FormatBreadth,
+    param_binds: bool,
+    cruby: bool,
+) -> Vec<LibraryClass> {
+    lower_controllers_for_spinel_slice(app, &app.controllers, format_breadth, param_binds, cruby)
+}
+
+fn lower_controllers_for_spinel_slice(
+    app: &App,
+    controllers: &[crate::dialect::Controller],
     format_breadth: FormatBreadth,
     param_binds: bool,
     cruby: bool,
@@ -737,7 +764,7 @@ fn lower_controllers_for_spinel(
     let route_ids = crate::lower::routes::ruby_family_helper_id_segments(app);
     let relation_arg_slots = crate::lower::arel::collect_relation_arg_callee_slots(app);
     crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_routes_and_relation_slots(
-        &app.controllers,
+        controllers,
         model_extras,
         crate::lower::controller_to_library::LowerControllerOptions {
             ruby_read_values: true,
@@ -1580,7 +1607,11 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // per named route. Generated from `app.routes`; supersedes the
     // hand-written `runtime/ruby/action_view/route_helpers.rb` (which
     // is being kept for backward compat until callers migrate).
-    let mut route_helper_funcs = crate::lower::lower_ruby_family_route_helpers(app);
+    let mut route_helper_funcs = if cruby {
+        crate::lower::lower_cruby_route_helpers(app)
+    } else {
+        crate::lower::lower_ruby_family_route_helpers(app)
+    };
     crate::lower::routes_to_library::guard_required_segments(&mut route_helper_funcs, app, cruby);
     // The segment interpolations stay bare. `to_param` used to be
     // applied here, to every segment of every helper — which reads as
@@ -1590,11 +1621,49 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
     // site, where the record still is one
     // (`library::apply_route_param_lowering`).
     if !route_helper_funcs.is_empty() {
-        files.extend(library::emit_module_file_pair(
+        let mut pair = library::emit_module_file_pair(
             &route_helper_funcs,
             app,
             PathBuf::from("app/route_helpers.rb"),
-        ));
+        );
+        if cruby {
+            if let Some(rb) = pair.iter_mut().find(|f| f.path == PathBuf::from("app/route_helpers.rb")) {
+                rb.content.push_str(
+                    "\nmodule RouteHelpers\n\
+                     \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
+                     \x20\x20\x20\x20return path if extra.nil? || extra.empty?\n\
+                     \x20\x20\x20\x20anchor_val = nil\n\
+                     \x20\x20\x20\x20filtered = {}\n\
+                     \x20\x20\x20\x20extra.each do |k, v|\n\
+                     \x20\x20\x20\x20\x20\x20next if v.nil?\n\
+                     \x20\x20\x20\x20\x20\x20ks = k.to_s\n\
+                     \x20\x20\x20\x20\x20\x20if handle_anchor && ks == \"anchor\"\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20anchor_val = v\n\
+                     \x20\x20\x20\x20\x20\x20\x20\x20next\n\
+                     \x20\x20\x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20\x20\x20next if ks == \"only_path\" || ks == \"host\" || ks == \"protocol\" || ks == \"port\" || ks == \"subdomain\" || ks == \"domain\" || ks == \"trailing_slash\" || ks == \"script_name\"\n\
+                     \x20\x20\x20\x20\x20\x20next if (v.is_a?(Array) || v.is_a?(Hash)) && v.empty?\n\
+                     \x20\x20\x20\x20\x20\x20filtered[k] = v\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = path\n\
+                     \x20\x20\x20\x20unless filtered.empty?\n\
+                     \x20\x20\x20\x20\x20\x20q = ActionView::ViewHelpers.to_query(filtered)\n\
+                     \x20\x20\x20\x20\x20\x20out = out + (out.include?(\"?\") ? \"&\" : \"?\") + q unless q.empty?\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20\x20\x20out = \"#{out}##{ActionView::ViewHelpers.url_encode(anchor_val.to_s)}\" unless anchor_val.nil?\n\
+                     \x20\x20\x20\x20out\n\
+                     \x20\x20end\n\n\
+                     \x20\x20def self.included(base)\n\
+                     \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :_append_extra_query || base.method_defined?(name)\n\
+                     \x20\x20\x20\x20\x20\x20base.define_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20end\n\
+                     end\n"
+                );
+            }
+        }
+        files.extend(pair);
     }
 
     // Seeds — `db/seeds.rb` as a `Seeds.run` module method. Mirrors

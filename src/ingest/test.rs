@@ -532,7 +532,7 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
         return Ok(None);
     }
     let syn = Span::synthetic();
-    let mut exprs = vec![Expr::new(syn, ExprNode::Super { args: Some(Vec::new()) })];
+    let mut exprs = vec![Expr::new(syn, ExprNode::Super { args: Some(Vec::new()), block: None })];
     // `after_create { |record| … }` is handed the record: here, self.
     if let Some(param) = params.first() {
         exprs.push(Expr::new(
@@ -960,7 +960,7 @@ pub(crate) fn wrap_teardown_blocks(helpers: &mut Vec<MethodDef>, class_name: &Cl
     let super_call = || {
         Expr::new(
             syn,
-            ExprNode::Super { args: Some(Vec::new()) },
+            ExprNode::Super { args: Some(Vec::new()), block: None },
         )
     };
     let own = helpers.iter().position(|m| m.name.as_str() == "teardown");

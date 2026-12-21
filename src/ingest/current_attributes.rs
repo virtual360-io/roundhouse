@@ -381,7 +381,7 @@ enum SuperTarget {
 
 fn rewrite_super(expr: &mut Expr, target: &SuperTarget) {
     expr.node.for_each_child_mut(&mut |c| rewrite_super(c, target));
-    let ExprNode::Super { args } = &*expr.node else { return };
+    let ExprNode::Super { args, .. } = &*expr.node else { return };
     let span = expr.span;
     let node = match target {
         SuperTarget::Read(ivar) if args.as_ref().is_none_or(|a| a.is_empty()) => ExprNode::Ivar { name: ivar.clone() },

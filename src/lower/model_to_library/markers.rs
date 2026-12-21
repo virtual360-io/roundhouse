@@ -2590,7 +2590,7 @@ pub(super) fn chain_parent_hooks(methods: &mut [MethodDef], reversed: bool, pare
         {
             continue;
         }
-        let call = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(Vec::new()) });
+        let call = Expr::new(Span::synthetic(), ExprNode::Super { args: Some(Vec::new()), block: None });
         let mut stmts = match &*method.body.node {
             ExprNode::Seq { exprs } => exprs.clone(),
             _ => vec![method.body.clone()],

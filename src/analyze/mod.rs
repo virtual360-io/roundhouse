@@ -8468,9 +8468,12 @@ impl Analyzer {
             }
             ExprNode::Raise { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
             ExprNode::Return { value } => self.collect_send_sites(value, self_class, class_body, helpers, fwd, out),
-            ExprNode::Super { args } => {
+            ExprNode::Super { args, block } => {
                 if let Some(args) = args {
                     for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, out); }
+                }
+                if let Some(block) = block {
+                    self.collect_send_sites(block, self_class, class_body, helpers, fwd, out);
                 }
             }
             ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {

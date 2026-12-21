@@ -477,8 +477,33 @@ fn lower_assert_raises(span: Span, args: &[Expr], block: Option<&Expr>) -> Optio
     let caught_name = Symbol::from("__caught");
     // `assert_raises(K, match: "text")` (core's helper): the kwargs hash is
     // not a rescue class. A String or Regex `match:` becomes a message check.
-    let classes: Vec<Expr> =
+    // Minitest's `assert_raises(*exp, msg)` also takes an optional trailing
+    // failure-message String (literal or dynamic, e.g. `assert_raises(E, path)`),
+    // which must not be emitted into `rescue E, msg => __caught`.
+    let mut classes: Vec<Expr> =
         args.iter().filter(|a| !matches!(&*a.node, ExprNode::Hash { .. })).cloned().collect();
+    if classes.len() >= 2 {
+        let last = classes.last().unwrap();
+        let clearly_string = matches!(
+            &*last.node,
+            ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }
+        ) || matches!(last.ty.as_ref().map(crate::ty::Ty::peel_nilable), Some(crate::ty::Ty::Str));
+        let non_const_after_consts = !matches!(
+            &*last.node,
+            ExprNode::Const { .. } | ExprNode::Splat { .. }
+        ) && !matches!(
+            &*last.node,
+            ExprNode::Send { method, .. } if matches!(method.as_str(), "class" | "const_get")
+        ) && !matches!(
+            last.ty.as_ref().map(crate::ty::Ty::peel_nilable),
+            Some(crate::ty::Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module")
+        ) && classes[..classes.len() - 1]
+            .iter()
+            .all(|c| matches!(&*c.node, ExprNode::Const { .. }));
+        if clearly_string || non_const_after_consts {
+            classes.pop();
+        }
+    }
     let matcher = args.iter().find_map(|a| match &*a.node {
         ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| match &*k.node {
             ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "match" => Some(v.clone()),
