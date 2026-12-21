@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require "erb"
 # A request's cookie round trip, once per distinct input, on CRuby/JRuby.
 #
 # A browser resends the same Cookie header on every request, and
@@ -145,7 +146,11 @@ if defined?(ActionController::CookieJar)
             @_erbout = buf
             begin
               val = blk.call(*a)
-              out = buf.empty? && val.is_a?(String) ? val : buf.to_s
+              out = if buf.empty? && val.is_a?(String)
+                val.respond_to?(:html_safe?) && val.html_safe? ? val : ActionView::ViewHelpers.html_escape(val)
+              else
+                buf.to_s
+              end
             ensure
               @_erbout = prev
             end
@@ -178,24 +183,26 @@ if defined?(ActionController::CookieJar)
             captured = blk ? capture(&blk) : nil
             pos_args = []
             kw_args = {}
+            first_pos = meth.parameters.find { |k, _| k == :req || k == :opt }&.last
             meth.parameters.each do |kind, pname|
+              is_yield = !captured.nil? && !merged_locals.key?(pname) && (pname == :yield_body || pname == first_pos)
               case kind
               when :req
-                pos_args << (pname == :yield_body && !merged_locals.key?(pname) ? captured : merged_locals[pname])
+                pos_args << (is_yield ? captured : merged_locals[pname])
               when :opt
                 if merged_locals.key?(pname)
                   pos_args << merged_locals[pname]
-                elsif pname == :yield_body && !captured.nil?
+                elsif is_yield
                   pos_args << captured
                 else
                   pos_args << nil
                 end
               when :keyreq
-                kw_args[pname] = (pname == :yield_body && !merged_locals.key?(pname) ? captured : merged_locals[pname])
+                kw_args[pname] = (is_yield ? captured : merged_locals[pname])
               when :key
                 if merged_locals.key?(pname)
                   kw_args[pname] = merged_locals[pname]
-                elsif pname == :yield_body && !captured.nil?
+                elsif is_yield
                   kw_args[pname] = captured
                 end
               end
