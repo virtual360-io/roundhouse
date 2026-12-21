@@ -1942,7 +1942,41 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
             .iter()
             .filter_map(|l| l.test_class.parent.as_ref().map(|p| p.0.as_str()))
             .collect();
+        let controller_stems: crate::det::HashMap<&str, String> = app
+            .controllers
+            .iter()
+            .map(|c| (c.name.0.as_str(), crate::naming::underscore(c.name.0.as_str())))
+            .collect();
+        // Collect constant references per test file so CRuby test files can
+        // require lazily-loaded controllers (e.g. `Api::V1::BoardCommentsController::LIMIT`)
+        // and sibling test classes (e.g. `BoardCardTemplateTest::TEMPLATE`) split
+        // from the same source file.
+        let mut sibling_test_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut controller_deps: Vec<Vec<String>> = Vec::with_capacity(test_lowered.len());
+        let mut test_required_by_sibling: crate::det::HashSet<String> = crate::det::HashSet::default();
         for lowered in &test_lowered {
+            let class_name = lowered.test_class.name.0.as_str();
+            let parent_name = lowered.test_class.parent.as_ref().map(|p| p.0.as_str());
+            let mut sibs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut ctls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            if cruby {
+                collect_test_extra_requires(
+                    lowered,
+                    class_name,
+                    parent_name,
+                    &test_paths,
+                    &controller_stems,
+                    &mut sibs,
+                    &mut ctls,
+                );
+            }
+            for s in &sibs {
+                test_required_by_sibling.insert(s.clone());
+            }
+            sibling_test_deps.push(sibs.into_iter().collect());
+            controller_deps.push(ctls.into_iter().collect());
+        }
+        for (idx, lowered) in test_lowered.iter().enumerate() {
             let lc = &lowered.test_class;
             let class_name = lc.name.0.as_str();
             let out_path = test_paths[class_name].clone();
@@ -2110,6 +2144,15 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 let rel = parent_path.strip_prefix("test").unwrap_or(parent_path).with_extension("");
                 writeln!(preamble, "require_relative \"../{}\"", rel.display()).unwrap();
             }
+            for sib_name in &sibling_test_deps[idx] {
+                if let Some(sib_path) = test_paths.get(sib_name.as_str()) {
+                    let rel = sib_path.strip_prefix("test").unwrap_or(sib_path).with_extension("");
+                    writeln!(preamble, "require_relative \"../{}\"", rel.display()).unwrap();
+                }
+            }
+            for ctl_stem in &controller_deps[idx] {
+                writeln!(preamble, "require_relative \"../../app/controllers/{ctl_stem}\"").unwrap();
+            }
             for (_, anchor) in &fixture_siblings {
                 // Test files live at `test/{models,controllers}/…`,
                 // fixture anchors at `test/fixtures/<stem>`, so the
@@ -2131,12 +2174,27 @@ pub(crate) fn emit_spinel_with_param_binds(app: &App, param_binds: bool, cruby: 
                 }
             }
             emitted.content = format!("{preamble}{}", emitted.content);
+            if cruby
+                && let Some(tm) = app.test_modules.iter().find(|tm| tm.name == lc.name)
+                && !tm.top_level_loads.is_empty()
+            {
+                let mut loads_block = String::new();
+                for load_expr in &tm.top_level_loads {
+                    let line = expr::with_emitted_file(&test_rb_path, || {
+                        super::ruby::expr::emit_expr(load_expr)
+                    });
+                    writeln!(loads_block, "{line}").unwrap();
+                }
+                loads_block.push('\n');
+                emitted.content = splice_after_requires(&emitted.content, &loads_block);
+            }
             // A base with no tests of its own is loaded by its subclasses'
             // files; a driver there would report on it once per require.
             let is_bare_base = test_parents.contains(class_name)
                 && lowered.test_class.methods.iter().all(|m| !m.name.as_str().starts_with("test_"));
             if !is_bare_base {
-                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby));
+                let guard_as_main = cruby && test_required_by_sibling.contains(class_name);
+                emitted.content.push_str(&render_autorun_shim(&lc_for_emit, &reset_lines, cruby, guard_as_main));
             }
             let rbs_path = emitted.path.clone();
             files.push(emitted);
@@ -2237,7 +2295,64 @@ fn rbs_only_from_funcs(
 /// against the test); `teardown` runs outside it so it fires whether
 /// or not the body raised, and a raise from teardown itself still
 /// aborts the file rather than being swallowed.
-fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -> String {
+fn collect_test_extra_requires(
+    lowered: &crate::lower::test_module_to_library::LoweredTestModule,
+    self_class: &str,
+    parent_class: Option<&str>,
+    test_paths: &crate::det::HashMap<&str, PathBuf>,
+    controller_stems: &crate::det::HashMap<&str, String>,
+    sibs: &mut std::collections::BTreeSet<String>,
+    ctls: &mut std::collections::BTreeSet<String>,
+) {
+    fn walk(
+        expr: &crate::expr::Expr,
+        self_class: &str,
+        parent_class: Option<&str>,
+        test_paths: &crate::det::HashMap<&str, PathBuf>,
+        controller_stems: &crate::det::HashMap<&str, String>,
+        sibs: &mut std::collections::BTreeSet<String>,
+        ctls: &mut std::collections::BTreeSet<String>,
+    ) {
+        if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+            let mut prefix = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    prefix.push_str("::");
+                }
+                prefix.push_str(seg);
+                if let Some(stem) = controller_stems.get(prefix.as_str()) {
+                    ctls.insert(stem.clone());
+                }
+                if prefix.as_str() != self_class
+                    && parent_class != Some(prefix.as_str())
+                    && test_paths.contains_key(prefix.as_str())
+                {
+                    sibs.insert(prefix.clone());
+                }
+            }
+        }
+        expr.node.for_each_child(&mut |c| {
+            walk(c, self_class, parent_class, test_paths, controller_stems, sibs, ctls)
+        });
+    }
+    for (_, value) in &lowered.constants {
+        walk(value, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+    }
+    for m in &lowered.test_class.methods {
+        walk(&m.body, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+    }
+    for inner in &lowered.inner_classes {
+        for (_, value) in &inner.constants {
+            walk(value, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+        }
+        for m in &inner.methods {
+            walk(&m.body, self_class, parent_class, test_paths, controller_stems, sibs, ctls);
+        }
+    }
+}
+
+fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool, guard_as_main: bool) -> String {
     let class_name = lc.name.0.as_str();
     let test_methods: Vec<&str> = lc
         .methods
@@ -2282,6 +2397,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
             writeln!(s, "  end").unwrap();
         }
         writeln!(s, "end").unwrap();
+    }
+    if guard_as_main {
+        writeln!(s, "if File.expand_path($PROGRAM_NAME) == File.expand_path(__FILE__)").unwrap();
     }
     writeln!(s, "__failed = 0").unwrap();
     writeln!(s, "__skipped = 0").unwrap();
@@ -2419,6 +2537,9 @@ fn render_autorun_shim(lc: &LibraryClass, reset_lines: &[String], cruby: bool) -
         " tests passed"
     )
     .unwrap();
+    if guard_as_main {
+        writeln!(s, "end").unwrap();
+    }
     s
 }
 

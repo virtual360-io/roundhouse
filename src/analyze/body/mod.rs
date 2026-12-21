@@ -692,6 +692,10 @@ pub struct BodyTyper<'a> {
     scope_bindings: std::cell::RefCell<Option<active_storage::ScopeBindings>>,
     /// The block parameter a literal symbol list binds (`%i[a b].each { |m| }`), for the Lambda arm.
     block_selector_param: std::cell::RefCell<Option<(Symbol, Vec<Symbol>)>>,
+    /// Constants dynamically brought into scope by an earlier `load ... unless defined?(Const)`
+    /// statement in the enclosing `Seq` (so a subsequent read of `Const` is not stamped as
+    /// `DiagnosticKind::Unsupported { construct: "constant" }`).
+    dynamically_loaded_constants: std::cell::RefCell<crate::det::HashSet<String>>,
 }
 
 impl<'a> BodyTyper<'a> {
@@ -979,6 +983,7 @@ impl<'a> BodyTyper<'a> {
             block_depth: std::cell::Cell::new(0),
             scope_bindings: std::cell::RefCell::new(None),
             block_selector_param: std::cell::RefCell::new(None),
+            dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
         }
     }
 
@@ -2706,6 +2711,14 @@ impl<'a> BodyTyper<'a> {
                 }
                 let ty = match ty {
                     Ty::Var { .. } if platform_guarded => const_resolution::platform_constant_type(written_class_id(path).0.as_str()).unwrap_or(ty),
+                    Ty::Var { .. }
+                        if self
+                            .dynamically_loaded_constants
+                            .borrow()
+                            .contains(written_class_id(path).0.as_str()) =>
+                    {
+                        Ty::Untyped
+                    }
                     ty => ty,
                 };
                 if indexed_source && matches!(ty, Ty::Var { .. }) {
@@ -4929,7 +4942,13 @@ impl<'a> BodyTyper<'a> {
                 // `.call` sites refine their parameter types and the
                 // assignment is retyped. A reassignment drops the entry.
                 let mut lambda_locals: HashMap<Symbol, lambda_local::Stored> = HashMap::default();
+                let mut added_dynamic_consts: Vec<String> = Vec::new();
                 for i in 0..exprs.len() {
+                    collect_dynamically_loaded_consts(
+                        &exprs[i],
+                        &self.dynamically_loaded_constants,
+                        &mut added_dynamic_consts,
+                    );
                     let read_structurally_later = match &*exprs[i].node {
                         ExprNode::Assign { target: LValue::Var { name, .. }, .. } => {
                             exprs[i + 1..].iter().any(|later| reads_structurally(later, name))
@@ -5578,6 +5597,12 @@ impl<'a> BodyTyper<'a> {
                         }
                     }
                 }
+                if !added_dynamic_consts.is_empty() {
+                    let mut set = self.dynamically_loaded_constants.borrow_mut();
+                    for name in added_dynamic_consts {
+                        set.remove(&name);
+                    }
+                }
                 last
             }
 
@@ -5862,6 +5887,56 @@ pub(super) fn lit_ty(lit: &Literal) -> Ty {
 }
 
 /// The class path as written, joined with `::`.
+fn collect_dynamically_loaded_consts(
+    stmt: &Expr,
+    active: &std::cell::RefCell<crate::det::HashSet<String>>,
+    added: &mut Vec<String>,
+) {
+    fn has_load(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv: None, method, args, .. }
+                if method.as_str() == "load" && !args.is_empty() =>
+            {
+                return true;
+            }
+            ExprNode::Send { recv: Some(r), method, args, .. }
+                if method.as_str() == "load"
+                    && !args.is_empty()
+                    && matches!(&*r.node, ExprNode::Const { path } if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Kernel"])) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found |= has_load(c));
+        found
+    }
+    fn collect_defined_consts(e: &Expr, out: &mut Vec<String>) {
+        if let ExprNode::Defined { operand } = &*e.node
+            && let ExprNode::Const { path } = &*operand.node
+        {
+            out.push(written_class_id(path).0.as_str().to_string());
+            return;
+        }
+        e.node.for_each_child(&mut |c| collect_defined_consts(c, out));
+    }
+    if let ExprNode::If { cond, then_branch, else_branch } = &*stmt.node
+        && (has_load(then_branch) || has_load(else_branch))
+    {
+        let mut names = Vec::new();
+        collect_defined_consts(cond, &mut names);
+        if !names.is_empty() {
+            let mut set = active.borrow_mut();
+            for name in names {
+                if set.insert(name.clone()) {
+                    added.push(name);
+                }
+            }
+        }
+    }
+}
+
 fn written_class_id(path: &[Symbol]) -> ClassId {
     if let [name] = path {
         return ClassId(name.clone());

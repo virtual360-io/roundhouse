@@ -83,6 +83,7 @@ fn ingest_test_classes(
     if top_classes.is_empty() {
         return Ok(Vec::new());
     }
+    let top_level_loads = collect_top_level_loads(&root, file)?;
     let (mut test_nodes, helper_nodes): (Vec<_>, Vec<_>) =
         top_classes.into_iter().partition(|(_, c)| is_test_class_node(c));
     // No candidate matches: the historical single-class shape, where
@@ -98,7 +99,7 @@ fn ingest_test_classes(
             return Ok(Vec::new());
         };
         test_nodes.push(helper_nodes.remove(first));
-        return ingest_test_class(&test_nodes[0], &helper_nodes, &file_requires, file).map(|tm| vec![tm]);
+        return ingest_test_class(&test_nodes[0], &helper_nodes, &file_requires, &top_level_loads, file).map(|tm| vec![tm]);
     }
     // A later class in this file on one of these (or reopening it) sees
     // it left out or kept. Only for this file: the caller's lists are
@@ -107,7 +108,7 @@ fn ingest_test_classes(
     let modules: IngestResult<Vec<TestModule>> = test_nodes
         .iter()
         .map(|class| {
-            let tm = ingest_test_class(class, &helper_nodes, &file_requires, file)?;
+            let tm = ingest_test_class(class, &helper_nodes, &file_requires, &top_level_loads, file)?;
             let name = tm.name.0.as_str().to_string();
             TEST_CONCERNS.with(|c| {
                 let mut c = c.borrow_mut();
@@ -223,6 +224,7 @@ fn ingest_test_class(
     (scope, class): &ScopedClass<'_>,
     top_level_helper_nodes: &[ScopedClass<'_>],
     file_requires: &[String],
+    top_level_loads: &[Expr],
     file: &str,
 ) -> IngestResult<TestModule> {
     let mut name_path = scope.clone();
@@ -436,6 +438,7 @@ fn ingest_test_class(
         prepends,
         unharnessed: unharnessed_base.map(|b| ClassId(Symbol::from(b.as_str()))),
         file_requires: file_requires.to_vec(),
+        top_level_loads: top_level_loads.to_vec(),
     })
 }
 
@@ -1199,6 +1202,57 @@ fn collect_top_level_classes<'pr>(
 }
 
 type ScopedClass<'pr> = (Vec<String>, ruby_prism::ClassNode<'pr>);
+
+/// Collect top-level `load` statements (bare `load(...)` or `load(...) unless/if ...`)
+/// at file scope in a test file, e.g. `load Rails.root.join("script/tool").to_s unless defined?(Tool)`.
+fn collect_top_level_loads(root: &Node<'_>, file: &str) -> IngestResult<Vec<Expr>> {
+    fn is_load_call(node: &Node<'_>) -> bool {
+        let Some(call) = node.as_call_node() else {
+            return false;
+        };
+        if call.name().as_slice() != b"load" || call.arguments().is_none() {
+            return false;
+        }
+        match call.receiver() {
+            None => true,
+            Some(r) => constant_path_of(&r).is_some_and(|p| p == ["Kernel"]),
+        }
+    }
+    fn statements_are_load(node: &Node<'_>) -> bool {
+        if is_load_call(node) {
+            return true;
+        }
+        if let Some(s) = node.as_statements_node() {
+            let body: Vec<_> = s.body().iter().collect();
+            return body.len() == 1 && is_load_call(&body[0]);
+        }
+        false
+    }
+    fn is_top_level_load_stmt(stmt: &Node<'_>) -> bool {
+        if is_load_call(stmt) {
+            return true;
+        }
+        if let Some(u) = stmt.as_unless_node() {
+            return u.else_clause().is_none()
+                && u.statements().is_some_and(|s| statements_are_load(&s.as_node()));
+        }
+        if let Some(i) = stmt.as_if_node() {
+            return i.subsequent().is_none()
+                && i.statements().is_some_and(|s| statements_are_load(&s.as_node()));
+        }
+        false
+    }
+    let Some(program) = root.as_program_node() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for stmt in program.statements().body().iter() {
+        if is_top_level_load_stmt(&stmt) {
+            out.push(ingest_expr(&stmt, file)?);
+        }
+    }
+    Ok(out)
+}
 
 /// Heuristic: a class is "the test class" when its name ends with
 /// `Test` (e.g. `ViewHelpersTest`, `InflectorTest`) OR when its parent

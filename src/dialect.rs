@@ -2694,6 +2694,12 @@ pub struct TestModule {
     /// where raw `db/migrate/*.rb` files are carried beside the tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_requires: Vec<String>,
+    /// Top-level `load` statements (including `load ... unless defined?(Const)`)
+    /// at file scope outside the test class body — e.g. script tests that load a
+    /// standalone Ruby script before declaring the test class. Replayed at file
+    /// scope on CRuby before the test class body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_level_loads: Vec<Expr>,
 }
 
 impl TestModule {

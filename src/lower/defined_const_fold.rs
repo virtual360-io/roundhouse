@@ -617,11 +617,48 @@ fn lit(like: &Expr, value: Literal, ty: Ty) -> Expr {
     out
 }
 
+/// True when `e` contains a `Kernel.load` / bare `load(...)` call.
+/// Used to avoid folding away `defined?(Const)` guards that lazily load a
+/// standalone script (`load HOOK unless defined?(::HookModule)`), since the
+/// constant is brought into scope dynamically at runtime rather than at
+/// compile time.
+fn calls_kernel_load(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Send { recv: None, method, args, .. }
+            if method.as_str() == "load" && !args.is_empty() =>
+        {
+            return true;
+        }
+        ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "load"
+                && !args.is_empty()
+                && matches!(&*r.node, ExprNode::Const { path } if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Kernel"])) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= calls_kernel_load(c));
+    found
+}
+
 /// Fold `e` in place; true when anything under it changed. `cond`:
 /// only `e`'s truthiness is read (an `if`/`while` condition, the left
 /// of `&&`/`||`, the operand of `!`, or the right of a `&&`/`||` that
 /// is itself one).
 fn walk(e: &mut Expr, owner: Option<&ClassId>, facts: &Facts, lt: bool, cond: bool) -> bool {
+    if let ExprNode::If { then_branch, else_branch, .. } = &mut *e.node
+        && (calls_kernel_load(then_branch) || calls_kernel_load(else_branch))
+    {
+        // Preserve `defined?(Const)` on `load ... unless defined?(Const)`:
+        // folding the guard to `nil` would reload the script on every call
+        // and strip the evidence that the constant is loaded dynamically.
+        let mut changed = false;
+        changed |= walk(then_branch, owner, facts, lt, false);
+        changed |= walk(else_branch, owner, facts, lt, false);
+        return changed;
+    }
     let child_cond: &[bool] = match &*e.node {
         ExprNode::If { .. } | ExprNode::While { .. } => &[true],
         ExprNode::BoolOp { .. } => &[true, cond],

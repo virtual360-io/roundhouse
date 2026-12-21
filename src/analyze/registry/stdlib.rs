@@ -2020,10 +2020,15 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     ]);
     register_stdlib_class(classes, "OpenSSL::PKey", &[("read", Ty::Untyped), ("new_raw_private_key", class("OpenSSL::PKey::PKey"))], &[]);
     register_stdlib_class(classes, "OpenSSL::PKey::PKey", &[], &[("sign", Ty::Str), ("verify", Ty::Bool)]);
-    register_stdlib_class(classes, "OpenSSL::PKey::RSA", &[("new", class("OpenSSL::PKey::RSA"))], &[
-        ("sign", Ty::Str), ("verify", Ty::Bool), ("public_key", class("OpenSSL::PKey::RSA")),
-        ("private?", Ty::Bool), ("public?", Ty::Bool), ("to_der", Ty::Str), ("to_pem", Ty::Str),
-    ]);
+    register_stdlib_class(
+        classes,
+        "OpenSSL::PKey::RSA",
+        &[("new", Ty::SelfInstance), ("generate", Ty::SelfInstance), ("create", Ty::SelfInstance)],
+        &[
+            ("sign", Ty::Str), ("verify", Ty::Bool), ("public_key", class("OpenSSL::PKey::RSA")),
+            ("private?", Ty::Bool), ("public?", Ty::Bool), ("to_der", Ty::Str), ("to_pem", Ty::Str),
+        ],
+    );
     classes.get_mut(&ClassId(Symbol::from("OpenSSL::PKey::RSA"))).unwrap().parent =
         Some(ClassId(Symbol::from("OpenSSL::PKey::PKey")));
     register_stdlib_class(classes, "OpenSSL::X509::Certificate", &[("new", class("OpenSSL::X509::Certificate"))], &[
@@ -2108,6 +2113,38 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         gem.class_methods
             .entry(Symbol::from("loaded_specs"))
             .or_insert(Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) });
+    }
+    // `require "rubygems/package"`: RubyGems' built-in tar writer/reader (`Gem::Package::TarWriter`,
+    // `Gem::Package::TarReader`) shipped with Ruby's default rubygems library.
+    {
+        let pkg = classes.entry(ClassId(Symbol::from("Gem::Package"))).or_default();
+        pkg.is_module = true;
+        register_stdlib_class(classes, "Gem::Package::TarWriter", &[("new", Ty::SelfInstance)], &[
+            ("add_file", Ty::SelfInstance),
+            ("add_file_simple", Ty::SelfInstance),
+            ("mkdir", Ty::SelfInstance),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+            ("flush", Ty::Nil),
+        ]);
+        register_stdlib_class(classes, "Gem::Package::TarReader::Entry", &[], &[
+            ("full_name", Ty::Str),
+            ("read", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+            ("file?", Ty::Bool),
+            ("directory?", Ty::Bool),
+            ("symlink?", Ty::Bool),
+            ("size", Ty::Int),
+            ("header", Ty::Untyped),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+        register_stdlib_class(classes, "Gem::Package::TarReader", &[("new", Ty::SelfInstance)], &[
+            ("each", Ty::SelfInstance),
+            ("each_entry", Ty::SelfInstance),
+            ("rewind", Ty::Nil),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
     }
     // Ruby's exact fraction (tzinfo's Timestamp keeps its sub-second as one); CRuby and spinel both carry it.
     {

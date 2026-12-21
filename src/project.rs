@@ -6690,6 +6690,8 @@ fn ruby_family_runtime_files(
     apply_yjit(&mut files, app);
     if flavor == RubyFlavor::CRuby {
         carry_ruby_project_extras(fixture, &mut files)?;
+        carry_rails_root_joined_files(app, fixture, &mut files)?;
+        emit_script_app_shims(&mut files);
     }
     Ok(files)
 }
@@ -9046,7 +9048,7 @@ fn apply_job_registry(files: &mut [(String, String)], app: &App) {
 fn apply_job_registry_locate(files: &mut [(String, String)], app: &App) {
     const HEAD: &str = "  # >>> generated: job-registry-locate\n";
     const TAIL: &str = "  # <<< generated: job-registry-locate\n";
-    if !calls_arguments_deserialize(app) {
+    if !calls_arguments_deserialize(app) && app.job_plans.is_empty() {
         return;
     }
     let mut generated = format!("{HEAD}  def self.locate(model_name, id)\n    case model_name\n");
@@ -10320,6 +10322,17 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
         app.controllers.iter().map(|c| c.name.0.as_str()).collect();
     for r in &flat {
         let class = r.controller.0.as_str();
+        if lazy_requires && class == "Rails::PwaController" && !defined.contains(class) {
+            let sym = crate::lower::routes_to_library::controller_symbol(class);
+            if seen.insert(sym.clone()) {
+                writeln!(
+                    arms,
+                    "    when :{sym} then @__ctl_{sym} ||= require_relative(\"runtime/rails_pwa_controller\") || true; Rails::PwaController.new"
+                )
+                .unwrap();
+            }
+            continue;
+        }
         if lazy_requires && !defined.contains(class) {
             continue;
         }
@@ -10374,6 +10387,7 @@ fn apply_controller_dispatch(files: &mut [(String, String)], app: &App, lazy_req
     // require path walked up one level (`test/` → tree root).
     let test_arms = arms
         .replace("app/controllers/", "../app/controllers/")
+        .replace("runtime/rails_pwa_controller", "../runtime/rails_pwa_controller")
         .replace("    when ", "                 when ");
     let generated_test_case = format!(
         "    controller = case matched.controller\n{test_arms}                 else ActiveStorage::Routes.instantiate_controller(matched.controller)\n                 end"
@@ -10786,6 +10800,8 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Thread::Queue" | "Thread::SizedQueue" | "Thread::Mutex"
         | "ThreadError" | "ClosedQueueError" | "RegexpError" | "Comparable" | "Enumerable"
         | "LoadError" | "Proc" | "Range" | "Method" | "Gem::Version"
+        | "Gem::Package" | "Gem::Package::TarWriter" | "Gem::Package::TarReader"
+        | "Gem::Package::TarReader::Entry"
         // Ruby's and spinel's (`lib/sp_exc.c`) own; no strict runtime raises or rescues them.
         | "ScriptError" | "SyntaxError" | "SystemExit" | "SignalException" | "Interrupt"
         | "NoMemoryError" | "SecurityError" | "SystemStackError"
@@ -15781,7 +15797,7 @@ fn drop_facades_the_program_defines(files: &mut [(String, String)]) {
 /// Constant → bundled library that provides it. One table, read by
 /// both the pass that writes the requires and the gate that checks a
 /// tree for missing ones — a second copy is how the rule drifts.
-const BUNDLED: [(&str, &str); 35] = [
+const BUNDLED: [(&str, &str); 38] = [
     // INERT in our trees, and deliberately: `runtime/spinel/base64.rb`
     // defines `Base64` without requiring the library, which the second
     // condition below reads as "the program defines it" and drops the
@@ -15877,10 +15893,15 @@ const BUNDLED: [(&str, &str); 35] = [
     ("Monitor", "monitor"),
     ("MonitorMixin", "monitor"),
     ("Socket", "socket"),
+    ("TCPServer", "socket"),
+    ("TCPSocket", "socket"),
     ("UNIXServer", "socket"),
     ("UNIXSocket", "socket"),
     ("Open3", "open3"),
     ("Find", "find"),
+    // `Gem::Package::TarWriter` / `Gem::Package::TarReader`: RubyGems' tar
+    // library, loaded via `require "rubygems/package"`.
+    ("Gem::Package", "rubygems/package"),
     // `REXML::Document.new(xml)` - a bundled gem an app requires by hand
     // (Rails does not load it); spinel takes `packages/rexml`. Without the
     // require the constant is not REXML's at all on spinel: another
@@ -17820,6 +17841,332 @@ fn carry_source_file_path_targets(
             out.push((rel, content));
         }
     }
+}
+
+/// Carry literal `Rails.root.join(...)` files referenced by the app or its tests
+/// (plus Rails 8 PWA templates when `Rails::PwaController` is routed) into a
+/// CRuby output tree without overwriting any file the compiler emitted.
+///
+/// Every candidate path is validated against traversal, secret names/extensions,
+/// literal YAML credentials, and symlink escapes outside `fixture`.
+fn carry_rails_root_joined_files(
+    app: &App,
+    fixture: &Path,
+    files: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    use crate::expr::{Expr, ExprNode, Literal};
+    use std::collections::BTreeSet;
+
+    fn is_rails_root(expr: &Expr) -> bool {
+        let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else {
+            return false;
+        };
+        if method.as_str() != "root" || !args.is_empty() {
+            return false;
+        }
+        matches!(
+            &*r.node,
+            ExprNode::Const { path }
+                if path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).eq(["Rails"])
+        )
+    }
+
+    fn collect(expr: &Expr, out: &mut BTreeSet<String>) {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+            && method.as_str() == "join"
+            && !args.is_empty()
+            && is_rails_root(r)
+        {
+            let mut segs: Vec<&str> = Vec::with_capacity(args.len());
+            let mut all_lit = true;
+            for arg in args {
+                if let ExprNode::Lit { value: Literal::Str { value } } = &*arg.node
+                    && !value.is_empty()
+                {
+                    segs.push(value.as_str());
+                } else {
+                    all_lit = false;
+                    break;
+                }
+            }
+            if all_lit {
+                out.insert(segs.join("/"));
+            }
+        }
+        expr.node.for_each_child(&mut |c| collect(c, out));
+    }
+
+    fn normalize_safe_rel(raw: &str) -> Option<String> {
+        if raw.starts_with('/') || raw.starts_with('\\') || raw.contains('\0') {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => return None,
+                other => {
+                    if other.contains('\\') || other.contains(':') {
+                        return None;
+                    }
+                    parts.push(other);
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let top = parts[0];
+        if matches!(
+            top,
+            "storage" | "tmp" | "log" | "node_modules" | "vendor" | ".git" | "out" | "sorbet"
+        ) {
+            return None;
+        }
+        Some(parts.join("/"))
+    }
+
+    fn is_secret_rel(rel: &str) -> bool {
+        let secret_exts = [
+            ".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".ejson", ".enc", ".der", ".env",
+        ];
+        for seg in rel.split('/') {
+            let lower = seg.to_ascii_lowercase();
+            if lower == "master.key"
+                || lower.starts_with(".env")
+                || secret_exts.iter().any(|ext| lower.ends_with(ext))
+            {
+                return true;
+            }
+            if !lower.ends_with(".md")
+                && ["secret", "password", "credential", "token", "private_key"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn yaml_contains_literal_credentials(content: &str) -> bool {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let key = raw_key.trim().trim_start_matches('-').trim().to_ascii_lowercase();
+            let val = raw_val.trim();
+            if val.is_empty() || val.contains("<%") {
+                continue;
+            }
+            if matches!(
+                key.as_str(),
+                "password" | "secret" | "token" | "api_key" | "access_key" | "secret_key_base"
+            ) {
+                return true;
+            }
+            if key == "url" && val.contains("://") && val.contains('@') {
+                return true;
+            }
+        }
+        false
+    }
+
+    let canonical_fixture = match fs::canonicalize(fixture) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("canonicalize {}: {e}", fixture.display())),
+    };
+
+    let mut candidates = BTreeSet::new();
+    crate::lower::for_each_hook_body_ref(app, &mut |e| collect(e, &mut candidates));
+    for view in &app.views {
+        collect(&view.body, &mut candidates);
+    }
+    for lc in &app.library_classes {
+        for (_, val) in &lc.constants {
+            collect(val, &mut candidates);
+        }
+    }
+    for tm in &app.test_modules {
+        for load_expr in &tm.top_level_loads {
+            collect(load_expr, &mut candidates);
+        }
+        for (_, val) in &tm.constants {
+            collect(val, &mut candidates);
+        }
+        if let Some(setup) = &tm.setup {
+            collect(setup, &mut candidates);
+        }
+        for test in &tm.tests {
+            collect(&test.body, &mut candidates);
+        }
+        for helper in &tm.helpers {
+            collect(&helper.body, &mut candidates);
+        }
+        for inner in &tm.inner_classes {
+            for (_, val) in &inner.constants {
+                collect(val, &mut candidates);
+            }
+            for method in &inner.methods {
+                collect(&method.body, &mut candidates);
+            }
+        }
+    }
+    if crate::lower::routes::flatten_routes_reachable(app)
+        .iter()
+        .any(|r| r.controller.0.as_str() == "Rails::PwaController")
+    {
+        for pwa in [
+            "app/views/pwa/service-worker.js",
+            "app/views/pwa/service-worker.js.erb",
+            "app/views/pwa/service_worker.js",
+            "app/views/pwa/service_worker.js.erb",
+        ] {
+            candidates.insert(pwa.to_string());
+        }
+    }
+
+    let mut existing: crate::det::HashSet<String> =
+        files.iter().map(|(p, _)| p.clone()).collect();
+
+    for raw in candidates {
+        let Some(rel) = normalize_safe_rel(&raw) else {
+            continue;
+        };
+        if existing.contains(&rel) || is_secret_rel(&rel) {
+            continue;
+        }
+        // Verify no path component from `fixture` down to `rel` is a symlink.
+        let mut cursor = fixture.to_path_buf();
+        let mut safe_chain = true;
+        let mut exists = true;
+        for seg in rel.split('/') {
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        safe_chain = false;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    exists = false;
+                    break;
+                }
+                Err(e) => return Err(format!("stat {}: {e}", cursor.display())),
+            }
+        }
+        if !exists || !safe_chain {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cursor)
+            .map_err(|e| format!("stat {}: {e}", cursor.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        let real = fs::canonicalize(&cursor)
+            .map_err(|e| format!("canonicalize {}: {e}", cursor.display()))?;
+        if !real.starts_with(&canonical_fixture) {
+            continue;
+        }
+        let content = match fs::read_to_string(&cursor) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e) => return Err(format!("read {}: {e}", cursor.display())),
+        };
+        if (rel.ends_with(".yml") || rel.ends_with(".yaml"))
+            && yaml_contains_literal_credentials(&content)
+        {
+            continue;
+        }
+        existing.insert(rel.clone());
+        files.push((rel, content));
+    }
+    Ok(())
+}
+
+/// Emit two-line `require_relative` shims for standalone scripts under `bin/` or
+/// `script/` (regardless of which pass carried them) that `require_relative` a
+/// path under `app/<dir>/<stem>` which Roundhouse compiled into `app/models/<stem>.rb`.
+fn emit_script_app_shims(files: &mut Vec<(String, String)>) {
+    let mut existing: crate::det::HashSet<String> =
+        files.iter().map(|(p, _)| p.clone()).collect();
+    let scripts: Vec<(String, String)> = files
+        .iter()
+        .filter(|(p, _)| p.starts_with("bin/") || p.starts_with("script/"))
+        .cloned()
+        .collect();
+    let mut shims: Vec<(String, String)> = Vec::new();
+    for (script_rel, content) in &scripts {
+        let script_dir = script_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        for line in content.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("require_relative") else {
+                continue;
+            };
+            let rest = rest.trim();
+            let quoted = rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(rest)
+                .trim();
+            let Some(target) = quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            else {
+                continue;
+            };
+            let mut parts: Vec<&str> = if script_dir.is_empty() {
+                Vec::new()
+            } else {
+                script_dir.split('/').collect()
+            };
+            let mut valid = true;
+            for seg in target.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        if parts.pop().is_none() {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    other => parts.push(other),
+                }
+            }
+            if !valid || parts.len() < 3 || parts[0] != "app" || parts[1] == "models" {
+                continue;
+            }
+            let joined = parts.join("/");
+            let shim_rel = if joined.ends_with(".rb") {
+                joined
+            } else {
+                format!("{joined}.rb")
+            };
+            if existing.contains(&shim_rel) {
+                continue;
+            }
+            let sub_under_app = parts[2..].join("/");
+            let stem_rel = sub_under_app.strip_suffix(".rb").unwrap_or(&sub_under_app);
+            let model_rel = format!("app/models/{stem_rel}.rb");
+            if !existing.contains(&model_rel) {
+                continue;
+            }
+            let hops = "../".repeat(parts.len() - 2);
+            let shim = format!(
+                "# frozen_string_literal: true\nrequire_relative \"{hops}models/{stem_rel}\"\n"
+            );
+            existing.insert(shim_rel.clone());
+            shims.push((shim_rel, shim));
+        }
+    }
+    files.extend(shims);
 }
 
 /// Orchestrates the `--site` mode of the `roundhouse` binary: for
