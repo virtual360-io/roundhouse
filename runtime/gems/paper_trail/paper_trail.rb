@@ -207,7 +207,8 @@ module PaperTrail
       raw_changes =
         case event
         when "create"
-          current_attrs.each_with_object({}) { |(k, v), h| h[k] = [nil, v] unless v.nil? }
+          sc = @record.respond_to?(:saved_changes) ? @record.saved_changes.transform_keys(&:to_s) : {}
+          sc.empty? ? current_attrs.each_with_object({}) { |(k, v), h| h[k] = [nil, v] unless v.nil? } : sc
         when "update"
           (@record.respond_to?(:saved_changes) ? @record.saved_changes : {}).transform_keys(&:to_s)
         when "destroy"
@@ -353,10 +354,9 @@ module ActiveRecord
       end
 
       before_save(:__paper_trail_capture_before_save)
-      before_destroy(:__paper_trail_capture_before_save)
+      before_destroy(:__paper_trail_record_destroy)
       after_create(:__paper_trail_record_create)
       after_update(:__paper_trail_record_update)
-      after_destroy(:__paper_trail_record_destroy)
     end
 
     def paper_trail
@@ -376,6 +376,7 @@ module ActiveRecord
     end
 
     def __paper_trail_record_destroy
+      @__paper_trail_object_before = attributes.dup
       paper_trail.record_destroy
     end
   end

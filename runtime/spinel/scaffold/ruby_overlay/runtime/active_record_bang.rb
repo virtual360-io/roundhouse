@@ -1226,6 +1226,71 @@ module ActiveRecord
   end
   Base.prepend(UpdateColumnsDynamicFallback)
 
+  # Rails' ActiveRecord::Dirty diffs a newly created record's `saved_changes`
+  # against the table's schema column defaults (so unchanged default-valued
+  # columns such as `admin: false` do not report `saved_change_to_admin?`,
+  # and changing them on create reports `[false, true]` instead of `[nil, true]`).
+  class Base
+    def self._rh_column_defaults
+      return @__rh_column_defaults if instance_variable_defined?(:@__rh_column_defaults) && !@__rh_column_defaults.nil?
+      return {} unless respond_to?(:table_name) && table_name && !table_name.empty?
+      return {} unless defined?(Db) && Db.respond_to?(:current_dbh)
+      dbh = Db.current_dbh
+      return {} if dbh.nil?
+
+      quoted = ActiveRecord::Base.connection.quote(table_name.to_s)
+      rows = dbh.execute("PRAGMA table_info(#{quoted})")
+      col_types = respond_to?(:schema_column_types) ? schema_column_types : {}
+      json_cols = respond_to?(:schema_json_coder_columns) ? schema_json_coder_columns : []
+      defaults = {}
+      rows.each do |row|
+        col = row[1].to_s
+        raw = row[4]
+        next if raw.nil?
+        raw_s = raw.to_s.strip
+        next if raw_s.upcase == "NULL"
+        unquoted = if raw_s.length >= 2 && ((raw_s.start_with?("'") && raw_s.end_with?("'")) || (raw_s.start_with?('"') && raw_s.end_with?('"')))
+          raw_s[1..-2].gsub("''", "'")
+        else
+          raw_s
+        end
+        col_sym = col.to_sym
+        ctype = col_types[col_sym]
+        sql_type = row[2].to_s.downcase
+        val = if ctype == :boolean || sql_type.include?("bool")
+          !%w[0 false f off no].include?(unquoted.downcase)
+        elsif ctype == :integer || sql_type.include?("int")
+          unquoted.to_i
+        elsif ctype == :float || ctype == :decimal || sql_type.include?("real") || sql_type.include?("float") || sql_type.include?("dec")
+          unquoted.to_f
+        elsif ctype == :json || json_cols.include?(col_sym)
+          begin
+            JSON.parse(unquoted)
+          rescue StandardError
+            unquoted
+          end
+        else
+          unquoted
+        end
+        defaults[col] = val
+      end
+      @__rh_column_defaults = defaults
+    rescue StandardError
+      {}
+    end
+  end
+
+  module DirtyCreateDefaultsBaseline
+    def __track_saved_changes(was_new)
+      if was_new && @__last_saved_attributes.nil?
+        defaults = self.class._rh_column_defaults
+        @__last_saved_attributes = defaults unless defaults.empty?
+      end
+      super
+    end
+  end
+  Base.prepend(DirtyCreateDefaultsBaseline)
+
   # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#delete(sql)`:
   # execute a DELETE statement and return the affected row count.
   if const_defined?(:Connection)

@@ -564,6 +564,7 @@ module ActiveRecord
 
   class Base
     def self.reset_column_information
+      @__rh_column_defaults = nil
       nil
     end
 

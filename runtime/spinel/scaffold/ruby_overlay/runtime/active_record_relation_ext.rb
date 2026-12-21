@@ -1616,6 +1616,36 @@ module ActiveRecord
   end
   Relation.prepend(RelationInstantiationNotifications)
 
+  # Expand `where(assoc: record)` hashes on CRuby when `assoc` is not itself a
+  # schema column, matching Rails' `PredicateBuilder` for polymorphic
+  # (`<assoc>_type` + `<assoc>_id`, e.g. `Version.where(item: record)`) and
+  # standard `<assoc>_id` associations.
+  module RelationRecordHashConditions
+    def hash_conditions(hash)
+      if hash.is_a?(Hash) && @model.respond_to?(:schema_columns)
+        cols = @model.schema_columns
+        needs_expand = hash.any? do |k, v|
+          !cols.include?(k.to_sym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
+        end
+        if needs_expand
+          merged = {}
+          hash.each do |k, v|
+            ksym = k.to_sym
+            if !cols.include?(ksym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
+              merged[:"#{k}_type"] = v.nil? ? nil : v.class.base_class.name if cols.include?(:"#{k}_type")
+              merged[:"#{k}_id"] = v.nil? ? nil : v._primary_key_value
+            else
+              merged[k] = v
+            end
+          end
+          return super(merged)
+        end
+      end
+      super
+    end
+  end
+  Relation.prepend(RelationRecordHashConditions)
+
   # Rails' `ActiveRecord::Migration.suppress_messages` / `#suppress_messages`
   # (used by migration tests to silence DDL log output).
   class Migration

@@ -805,8 +805,19 @@ module ActionText
     def self.from_attachable_sgid(sgid, options = {})
       token = sgid.to_s
       return nil if token.empty?
-      model_name = ActionText::SignedGlobalId.model_of(token)
-      id = ActionText::SignedGlobalId.id_of(token)
+      uri = ActionText::SignedGlobalId.verified_uri(token)
+      return nil if uri.empty?
+      if defined?(GlobalID::Locator) && GlobalID::Locator.respond_to?(:locate)
+        opts = options.is_a?(Hash) ? options.merge(for: LOCATOR_NAME) : { for: LOCATOR_NAME }
+        located = begin
+          GlobalID::Locator.locate(uri, **opts)
+        rescue ActiveRecord::RecordNotFound
+          nil
+        end
+        return located unless located.nil?
+      end
+      model_name = ActionText::SignedGlobalId.model_in(uri)
+      id = ActionText::SignedGlobalId.id_in(uri)
       return nil if model_name.empty? || id == 0
       return ActiveStorage::Blob.find_by(id: id) if model_name == "ActiveStorage::Blob"
       located = ActionText::Attachable.locate(model_name, id)
