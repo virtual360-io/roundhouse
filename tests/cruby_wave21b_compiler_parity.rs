@@ -47,6 +47,7 @@ const WAVE21B_CONTROLLER: &str = r##"class Wave21bController < ApplicationContro
   include Wave21bRescueConcern
 
   allow_browser versions: :modern
+  allow_browser versions: { safari: 17.2 }, block: -> { next }
   allow_browser versions: { chrome: 123, firefox: 125 }
 
   def show

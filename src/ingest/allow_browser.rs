@@ -132,44 +132,41 @@ pub fn lower_controller_allow_browser(controllers: &mut [Controller]) {
         if gates.is_empty() {
             continue;
         }
-        let mut methods_src = String::new();
+        // Parse each gate in isolation so a failure on one declaration never
+        // drops sibling gates in the same controller.
+        let mut actions = Vec::new();
         for (method_name, gate) in &gates {
-            methods_src.push_str(&method_source(gate, method_name));
-        }
-        let src = format!(
-            "class {} < ApplicationController\n  private\n{}end\n",
-            controller.name.0.as_str(),
-            methods_src
-        );
-        // Isolated in its own `prism::scope` — see the concern-form
-        // call above for why.
-        let (result, diags) = crate::ingest::prism::scope(|| {
-            crate::ingest::controller::ingest_controller(src.as_bytes(), "<allow_browser>")
-        });
-        let parsed = match (result, diags.is_empty()) {
-            (Ok(Some(c)), true) => c,
-            (Ok(None), true) => continue,
-            (Ok(_), false) => {
-                super::survey::record_synthesis_failure(
-                    "<allow_browser>",
-                    &format!("allow_browser gate for `{}`", controller.name.0.as_str()),
-                    &diags,
-                );
-                continue;
-            }
-            (Err(err), _) => {
-                super::survey::record(&err);
-                continue;
-            }
-        };
-        let actions: Vec<_> = parsed
-            .body
-            .into_iter()
-            .filter_map(|item| match item {
+            let src = format!(
+                "class {} < ApplicationController\n  private\n{}end\n",
+                controller.name.0.as_str(),
+                method_source(gate, method_name)
+            );
+            // Isolated in its own `prism::scope` — see the concern-form
+            // call above for why.
+            let (result, diags) = crate::ingest::prism::scope(|| {
+                crate::ingest::controller::ingest_controller(src.as_bytes(), "<allow_browser>")
+            });
+            let parsed = match (result, diags.is_empty()) {
+                (Ok(Some(c)), true) => c,
+                (Ok(None), true) => continue,
+                (Ok(_), false) => {
+                    super::survey::record_synthesis_failure(
+                        "<allow_browser>",
+                        &format!("allow_browser gate for `{}`", controller.name.0.as_str()),
+                        &diags,
+                    );
+                    continue;
+                }
+                (Err(err), _) => {
+                    super::survey::record(&err);
+                    continue;
+                }
+            };
+            actions.extend(parsed.body.into_iter().filter_map(|item| match item {
                 ControllerBodyItem::Action { action, .. } => Some(action),
                 _ => None,
-            })
-            .collect();
+            }));
+        }
         if actions.is_empty() {
             continue;
         }
@@ -339,7 +336,9 @@ fn gate_from_call(call: &Expr, constants: &[(Symbol, Expr)]) -> Option<Gate> {
             "versions" => floors_src = Some(floors_source(v, constants)?),
             "block" => {
                 let ExprNode::Lambda { body, .. } = &*v.node else { return None };
-                fallback_src = Some(crate::emit::ruby::expr::emit_expr(body));
+                let mut rewritten = body.clone();
+                rewrite_top_level_next_to_return(&mut rewritten);
+                fallback_src = Some(crate::emit::ruby::expr::emit_expr(&rewritten));
             }
             "only" => only = symbol_list(v)?,
             "except" => except = symbol_list(v)?,
@@ -355,6 +354,31 @@ fn gate_from_call(call: &Expr, constants: &[(Symbol, Expr)]) -> Option<Gate> {
         only,
         except,
     })
+}
+
+/// Rewrite top-level `next` inside a `block: -> { ... }` fallback into `return`
+/// so the lowered `def` gate method stays valid Ruby while leaving `next`
+/// inside nested blocks and loops untouched.
+fn rewrite_top_level_next_to_return(expr: &mut Expr) {
+    match &mut *expr.node {
+        ExprNode::Lambda { .. } => return,
+        ExprNode::While { cond, .. } => {
+            rewrite_top_level_next_to_return(cond);
+            return;
+        }
+        ExprNode::Next { value } => {
+            if let Some(v) = value {
+                rewrite_top_level_next_to_return(v);
+            }
+            let ret_val = value
+                .take()
+                .unwrap_or_else(|| Expr::new(expr.span, ExprNode::Lit { value: Literal::Nil }));
+            *expr.node = ExprNode::Return { value: ret_val };
+            return;
+        }
+        _ => {}
+    }
+    expr.node.for_each_child_mut(&mut rewrite_top_level_next_to_return);
 }
 
 /// The `versions:` value as the runtime's `Hash[String, String]`
