@@ -37,9 +37,9 @@ require_relative "base64"
 
 module GlobalID
   module Locator
-    # Rails' `GlobalID::Locator::UnscopedLocator` base class for custom
-    # locators registered with `GlobalID::Locator.use`.
-    class UnscopedLocator
+    # Rails' `GlobalID::Locator::BaseLocator` and `UnscopedLocator` base
+    # classes for custom locators registered with `GlobalID::Locator.use`.
+    class BaseLocator
       def locate(gid, options = nil)
         nil
       end
@@ -47,6 +47,9 @@ module GlobalID
       def locate_many(gids, options = nil)
         []
       end
+    end
+
+    class UnscopedLocator < BaseLocator
     end
 
     # `GlobalID::Locator.use(app, locator = nil, &block)` — inert registration
