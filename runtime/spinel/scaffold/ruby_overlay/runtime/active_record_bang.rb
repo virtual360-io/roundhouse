@@ -1860,10 +1860,6 @@ if defined?(Rails::AppPath)
         AppPath.new(to_pathname.cleanpath.to_s)
       end
 
-      def expand_path(*args)
-        AppPath.new(File.expand_path(@base, *args))
-      end
-
       def realpath
         AppPath.new(File.realpath(@base))
       end
