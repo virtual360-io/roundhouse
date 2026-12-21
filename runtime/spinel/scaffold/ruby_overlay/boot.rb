@@ -384,6 +384,7 @@ require_relative "runtime/action_controller_head"
 require_relative "runtime/action_controller_endpoint"
 require_relative "runtime/action_controller_render"
 require_relative "runtime/action_controller_turbo_stream_cruby"
+require_relative "runtime/action_controller_render_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
 require_relative "runtime/active_record_attribute_keys"

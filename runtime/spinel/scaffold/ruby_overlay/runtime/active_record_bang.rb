@@ -781,6 +781,12 @@ module ActiveRecord
     end
     private :_cast_dirty_temporal
 
+    # Rails' `ActiveModel::Naming#model_name`: instance delegator to the class's
+    # `model_name`, used by form helpers, polymorphic routes, and presenters.
+    def model_name
+      self.class.model_name
+    end
+
     # Bulk-insert / upsert SQL serialization: pass Arrays through `encode_written`
     # first (for PG array columns), then JSON-encode remaining Hash/Array values
     # (JSON / `serialize ..., coder: JSON` columns) so `insert_all` writes valid
@@ -1150,6 +1156,76 @@ module ActiveRecord
         "Validation failed"
       end
       super(msg)
+    end
+  end
+
+  # Support `update_columns` for columns added dynamically at runtime (e.g.
+  # via `connection.add_column` + `reset_column_information` in migration tests)
+  # that are not in the statically generated schema column list.
+  module UpdateColumnsDynamicFallback
+    def update_columns(attrs)
+      return super unless attrs.is_a?(Hash) && !attrs.empty?
+      static_cols = self.class.respond_to?(:schema_columns) ? self.class.schema_columns : nil
+      return super if static_cols.nil?
+
+      static_attrs = {}
+      dynamic_attrs = {}
+      attrs.each do |k, v|
+        sym = k.to_sym
+        if static_cols.include?(sym)
+          static_attrs[k] = v
+        else
+          dynamic_attrs[k.to_s] = v
+        end
+      end
+      return super if dynamic_attrs.empty?
+
+      raise ActiveRecord::ActiveRecordError, "cannot update a new record" if new_record?
+      live_cols = self.class.respond_to?(:column_names) ? self.class.column_names : []
+      dynamic_attrs.each_key do |col|
+        unless live_cols.include?(col)
+          raise ActiveRecord::StatementInvalid, "no such column: #{col}"
+        end
+      end
+
+      super(static_attrs) unless static_attrs.empty?
+      adapter = ActiveRecord.adapter
+      table_sql = self.class._table_sql
+      pk_col = adapter.quote_column_name(self.class.primary_key.to_s)
+      assignments = dynamic_attrs.map do |col, val|
+        qcol = adapter.quote_column_name(col)
+        qval = if val.nil?
+          "NULL"
+        elsif val == true
+          "1"
+        elsif val == false
+          "0"
+        elsif val.is_a?(Integer) || val.is_a?(Float)
+          val.to_s
+        elsif val.is_a?(Time)
+          Db.escape_string(ActiveSupport.format_db_time(val))
+        elsif defined?(Date) && val.is_a?(Date)
+          Db.escape_string(val.iso8601)
+        else
+          Db.escape_string(val.to_s)
+        end
+        "#{qcol} = #{qval}"
+      end
+      pk_val = id.is_a?(Integer) ? id.to_s : Db.escape_string(id.to_s)
+      Db.exec("UPDATE #{table_sql} SET #{assignments.join(", ")} WHERE #{pk_col} = #{pk_val}")
+      true
+    end
+  end
+  Base.prepend(UpdateColumnsDynamicFallback)
+
+  # Rails' `ActiveRecord::ConnectionAdapters::DatabaseStatements#delete(sql)`:
+  # execute a DELETE statement and return the affected row count.
+  if const_defined?(:Connection)
+    class Connection
+      def delete(sql, _name = nil, _binds = [])
+        Db.exec(sql.to_s)
+        Db.changes
+      end unless method_defined?(:delete)
     end
   end
 end
@@ -1872,5 +1948,57 @@ if defined?(Rails::AppPath)
         to_pathname.relative_path_from(Pathname.new(base_directory.to_s))
       end
     end
+  end
+end
+
+# Rails' `ActiveModel::Type` namespace (e.g. `ActiveModel::Type::Boolean.new.cast`),
+# mirroring `ActiveRecord::Type` on CRuby.
+module ActiveModel
+  module Type
+    class Value
+      def cast(value)
+        value
+      end
+    end unless const_defined?(:Value)
+
+    class Boolean < Value
+      FALSE_VALUES = [false, 0, "0", :"0", "f", :f, "F", :F, "false", :false, "FALSE", :FALSE, "off", :off, "OFF", :OFF].freeze
+
+      def cast(value)
+        return nil if value.nil? || value == ""
+        !FALSE_VALUES.include?(value)
+      end
+    end unless const_defined?(:Boolean)
+
+    class Integer < Value
+      def cast(value)
+        return nil if value.nil? || value == ""
+        value.to_i
+      end
+    end unless const_defined?(:Integer)
+
+    class Float < Value
+      def cast(value)
+        return nil if value.nil? || value == ""
+        value.to_f
+      end
+    end unless const_defined?(:Float)
+
+    class String < Value
+      def cast(value)
+        return nil if value.nil?
+        value.to_s
+      end
+    end unless const_defined?(:String)
+
+    def self.lookup(name, **_kwargs)
+      case name.to_sym
+      when :boolean then Boolean.new
+      when :integer then Integer.new
+      when :float then Float.new
+      when :string then String.new
+      else Value.new
+      end
+    end unless respond_to?(:lookup)
   end
 end

@@ -1770,7 +1770,7 @@ module ActiveRecord
     def format_select_specs(specs)
       cols = []
       specs.each do |spec|
-        cols << (spec.is_a?(Symbol) ? "#{@table}.#{spec}" : spec.to_s)
+        cols << (spec.is_a?(Symbol) ? "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(spec.to_s)}" : spec.to_s)
       end
       cols.join(", ")
     end
@@ -4410,7 +4410,7 @@ module ActiveRecord
     end
 
     def bound_sql
-      select_sql_with("#{@table}.*")
+      select_sql_with("#{quoted_table}.*")
     end
 
     # This relation rendered as a CONDITION value — `where(id: other)`
@@ -4420,7 +4420,7 @@ module ActiveRecord
     # `<table>.*` is right at top level and wrong here, and sqlite says
     # so out loud: "sub-select returns 5 columns - expected 1".
     def to_subquery_sql
-      select_sql_with("#{@table}.#{@model.primary_key}")
+      select_sql_with("#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)}")
     end
 
     # Shared body. `default_cols` is the projection when the caller
