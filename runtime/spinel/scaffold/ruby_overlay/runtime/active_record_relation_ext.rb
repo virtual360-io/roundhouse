@@ -861,25 +861,6 @@ module ActiveRecord
       end
     end
 
-    # Emit `instantiation.active_record` for explicit-`select` relations too
-    # (the default `@select_sql.nil?` path fires via `_hydrate_all`).
-    alias_method :rh_shared_load_records, :load_records
-
-    def load_records
-      records = rh_shared_load_records
-      if !@select_sql.nil? && records.is_a?(Array) && !records.empty? &&
-         defined?(ActiveSupport::Notifications) &&
-         ActiveSupport::Notifications.respond_to?(:listening?) &&
-         ActiveSupport::Notifications.listening?("instantiation.active_record")
-        ActiveSupport::Notifications.instrument(
-          "instantiation.active_record",
-          record_count: records.length,
-          class_name: @model.name
-        )
-      end
-      records
-    end
-
     private
 
     def resolve_belongs_to_conditions(condition)
@@ -1612,6 +1593,28 @@ module ActiveRecord
       all.find_each(start: start, finish: finish, batch_size: batch_size, error_on_ignore: error_on_ignore, order: order, &block)
     end
   end
+
+  # Emit `instantiation.active_record` for explicit-`select` relations too
+  # (the default `@select_sql.nil?` path fires via `_hydrate_all`). Uses
+  # `prepend` rather than `alias_method` so other prepended wrappers on
+  # `Relation#load_records` compose cleanly.
+  module RelationInstantiationNotifications
+    def load_records
+      records = super
+      if !@select_sql.nil? && records.is_a?(Array) && !records.empty? &&
+         defined?(ActiveSupport::Notifications) &&
+         ActiveSupport::Notifications.respond_to?(:listening?) &&
+         ActiveSupport::Notifications.listening?("instantiation.active_record")
+        ActiveSupport::Notifications.instrument(
+          "instantiation.active_record",
+          record_count: records.length,
+          class_name: @model.name
+        )
+      end
+      records
+    end
+  end
+  Relation.prepend(RelationInstantiationNotifications)
 
   # Rails' `ActiveRecord::Migration.suppress_messages` / `#suppress_messages`
   # (used by migration tests to silence DDL log output).
