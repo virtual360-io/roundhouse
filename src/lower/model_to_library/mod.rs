@@ -2032,7 +2032,17 @@ fn build_methods_with_finder_inputs(
         let writable_fields =
             permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields, &ids_writers));
         let permitted_fields = writable_fields.as_deref();
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), cruby_unset_defaults);
+        let has_before_callbacks = model.callbacks().any(|cb| {
+            matches!(
+                cb.hook,
+                crate::dialect::CallbackHook::BeforeValidation
+                    | crate::dialect::CallbackHook::BeforeCreate
+                    | crate::dialect::CallbackHook::BeforeSave
+            )
+        });
+        let model_cruby_unset =
+            cruby_unset_defaults && !keeps_defaults.contains(&model.name) && has_before_callbacks;
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), model_cruby_unset);
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See

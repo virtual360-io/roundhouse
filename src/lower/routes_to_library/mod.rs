@@ -2652,7 +2652,7 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
 fn append_cruby_extra_query(
     path: Expr,
     params: &mut Vec<Param>,
-    query_sig: &mut Vec<crate::ty::Param>,
+    _query_sig: &mut Vec<crate::ty::Param>,
     handle_anchor: bool,
 ) -> Expr {
     let extra_sym = Symbol::from("__rh_extra");
@@ -2667,11 +2667,6 @@ fn append_cruby_extra_query(
         forwarding: false,
         from_keyword: false,
         from_kwrest: false,
-    });
-    query_sig.push(crate::ty::Param {
-        name: extra_sym.clone(),
-        ty: Ty::Untyped.into(),
-        kind: crate::ty::ParamKind::KeywordRest,
     });
     with_ty(
         Expr::new(

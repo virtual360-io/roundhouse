@@ -2160,10 +2160,12 @@ fn inclusion_call(
             return Some(InclusionSpec::Call(expr));
         }
         ExprNode::Const { path }
-            if !reads_implicit_self(&expr)
+            if path.len() == 1
+                && !reads_implicit_self(&expr)
                 && rooted_at_a_value_constant(&expr)
-                && !class_consts.is_some_and(|cc| {
-                    path.len() == 1 && cc.tainted_names.contains(path[0].as_str())
+                && class_consts.is_some_and(|cc| {
+                    cc.runtime_array_names.contains(path[0].as_str())
+                        && !cc.tainted_names.contains(path[0].as_str())
                 }) =>
         {
             return Some(InclusionSpec::Call(expr));

@@ -9970,38 +9970,33 @@ fn append_cruby_current_attributes_set(files: &mut Vec<(String, String)>, app: &
         if parts.is_empty() {
             continue;
         }
-        let mut snippet = String::from("\n");
-        for (i, seg) in parts.iter().enumerate() {
-            let indent = "  ".repeat(i);
-            let kw = if i + 1 == parts.len() { "class" } else { "module" };
-            snippet.push_str(&format!("{indent}{kw} {seg}\n"));
-        }
-        let ind = "  ".repeat(parts.len());
-        snippet.push_str(&format!(
-            "{ind}def self.set(attrs = nil, **kwargs, &block)\n\
-             {ind}  merged = {{}}\n\
-             {ind}  merged.merge!(attrs) if attrs.is_a?(Hash)\n\
-             {ind}  merged.merge!(kwargs) unless kwargs.empty?\n\
-             {ind}  unless block\n\
-             {ind}    merged.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
-             {ind}    return nil\n\
-             {ind}  end\n\
-             {ind}  previous = {{}}\n\
-             {ind}  begin\n\
-             {ind}    merged.each do |key, value|\n\
-             {ind}      previous[key] = public_send(key)\n\
-             {ind}      public_send(:\"#{{key}}=\", value)\n\
-             {ind}    end\n\
-             {ind}    yield(instance)\n\
-             {ind}  ensure\n\
-             {ind}    previous.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
-             {ind}  end\n\
-             {ind}end\n"
-        ));
-        for i in (0..parts.len()).rev() {
-            let indent = "  ".repeat(i);
-            snippet.push_str(&format!("{indent}end\n"));
-        }
+        // Reopen the fully-qualified class directly (`class ::A::B`) so
+        // enclosing namespaces that are classes (not modules) are never
+        // reopened as `module A`, which would raise `TypeError: A is not a module`.
+        let qualified = parts.join("::");
+        let snippet = format!(
+            "\nclass ::{qualified}\n\
+             \x20 def self.set(attrs = nil, **kwargs, &block)\n\
+             \x20   merged = {{}}\n\
+             \x20   merged.merge!(attrs) if attrs.is_a?(Hash)\n\
+             \x20   merged.merge!(kwargs) unless kwargs.empty?\n\
+             \x20   unless block\n\
+             \x20     merged.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             \x20     return nil\n\
+             \x20   end\n\
+             \x20   previous = {{}}\n\
+             \x20   begin\n\
+             \x20     merged.each do |key, value|\n\
+             \x20       previous[key] = public_send(key)\n\
+             \x20       public_send(:\"#{{key}}=\", value)\n\
+             \x20     end\n\
+             \x20     yield(instance)\n\
+             \x20   ensure\n\
+             \x20     previous.each {{ |key, value| public_send(:\"#{{key}}=\", value) }}\n\
+             \x20   end\n\
+             \x20 end\n\
+             end\n"
+        );
         content.push_str(&snippet);
     }
 }

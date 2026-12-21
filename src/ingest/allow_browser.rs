@@ -202,7 +202,7 @@ pub fn lower_controller_allow_browser(controllers: &mut [Controller]) {
 /// ```
 fn method_source(gate: &Gate, method_name: &str) -> String {
     format!(
-        "  def {method_name}\n    if ActionController::BrowserBlocker.blocked?(request.user_agent, {})\n      {}\n    end\n  end\n",
+        "  def {method_name}\n    return if request.nil?\n    if ActionController::BrowserBlocker.blocked?(request.user_agent, {})\n      {}\n    end\n  end\n",
         gate.floors_src, gate.fallback_src
     )
 }
@@ -284,6 +284,10 @@ fn take_all_from_controller_body(controller: &mut Controller) -> Vec<(String, Ga
             _ => None,
         })
         .collect();
+    // Hierarchy-safe gate method prefix so a subclass's `allow_browser`
+    // declaration never shadows an inherited parent controller's gate method.
+    let controller_slug = crate::naming::underscore(controller.name.0.as_str()).replace('/', "__");
+    let base_name = format!("__rh_allow_browser_{controller_slug}");
     let mut found: Vec<(String, Gate)> = Vec::new();
     let mut index = 0usize;
     for item in controller.body.iter_mut() {
@@ -292,15 +296,15 @@ fn take_all_from_controller_body(controller: &mut Controller) -> Vec<(String, Ga
         };
         let Some(gate) = gate_from_call(expr, &constants) else { continue };
         let mut method_name = if index == 0 {
-            "allow_browser".to_string()
+            base_name.clone()
         } else {
-            format!("allow_browser_{}", index + 1)
+            format!("{base_name}_{}", index + 1)
         };
         while existing_names.contains(&method_name)
             || found.iter().any(|(n, _)| n == &method_name)
         {
             index += 1;
-            method_name = format!("allow_browser_{}", index + 1);
+            method_name = format!("{base_name}_{}", index + 1);
         }
         index += 1;
         let f = filter(&gate, &method_name);
