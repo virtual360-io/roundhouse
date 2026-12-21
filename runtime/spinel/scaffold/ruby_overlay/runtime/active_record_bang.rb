@@ -1594,44 +1594,16 @@ if defined?(Arel::Nodes) && Arel::Nodes.respond_to?(:quote_scalar)
 end
 
 # Honor `Thread.current[:__rh_sql_query_name]` in `sql.active_record` payloads
-# across both CRuby's `Notifications.sql` path and Spinel's `sql_open`/`sql_publish` path.
+# across every publish path (CRuby `Notifications.sql`, Spinel `sql_publish`,
+# and `active_support_core_ext` request timing) without duplicating timing logic.
 if defined?(ActiveSupport::Notifications)
   module ActiveSupportNotificationsSqlName
-    def sql(statement)
-      query_name = Thread.current[:__rh_sql_query_name]
-      return super if query_name.nil? || query_name == "SQL"
-      return nil unless listening?("sql.active_record")
-      return nil if Thread.current[:active_support_publishing_sql] == true
-      Thread.current[:active_support_publishing_sql] = true
-      begin
-        instrument("sql.active_record", { sql: statement, name: query_name }) { 0 }
-      ensure
-        Thread.current[:active_support_publishing_sql] = false
+    def publish(name, started, finished, payload)
+      if name == "sql.active_record" && payload.is_a?(Hash) && (payload[:name].nil? || payload[:name] == "SQL")
+        query_name = Thread.current[:__rh_sql_query_name]
+        payload = payload.merge(name: query_name) if query_name && query_name != "SQL"
       end
-      nil
-    end
-
-    def sql_open(statement)
-      res = super
-      Thread.current[:active_support_sql_name] = Thread.current[:__rh_sql_query_name] if Thread.current[:active_support_sql_open]
-      res
-    end
-
-    def sql_publish(statement, spent, cached)
-      query_name = Thread.current[:active_support_sql_name] || Thread.current[:__rh_sql_query_name] || "SQL"
-      Thread.current[:active_support_sql_name] = nil
-      return super if query_name == "SQL"
-      return nil unless listening?("sql.active_record")
-      return nil if Thread.current[:active_support_publishing_sql] == true
-      Thread.current[:active_support_publishing_sql] = true
-      begin
-        finish = monotonic_now
-        payload = cached ? { sql: statement, name: query_name, cached: true } : { sql: statement, name: query_name }
-        publish("sql.active_record", finish - spent, finish, payload)
-      ensure
-        Thread.current[:active_support_publishing_sql] = false
-      end
-      nil
+      super(name, started, finished, payload)
     end
   end
   ActiveSupport::Notifications.singleton_class.prepend(ActiveSupportNotificationsSqlName)
