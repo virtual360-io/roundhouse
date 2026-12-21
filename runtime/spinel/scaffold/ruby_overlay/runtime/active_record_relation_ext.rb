@@ -1701,6 +1701,30 @@ module ActiveRecord
       res
     end
 
+    def update_all(*args, **kwargs)
+      res = kwargs.empty? ? super(*args) : super(*args, **kwargs)
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def delete_all(*args)
+      res = super
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
+    def destroy_all(*args)
+      res = super
+      if @__assoc_owner && @__assoc_name
+        @__assoc_owner.instance_variable_set(:"@#{@__assoc_name}_loaded", false)
+      end
+      res
+    end
+
     def initialize_copy(other)
       super
       @__assoc_root = false
