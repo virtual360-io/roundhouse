@@ -1170,10 +1170,18 @@ module ActiveRecord
 
       static_attrs = {}
       dynamic_attrs = {}
+      live_cols = nil
       attrs.each do |k, v|
         sym = k.to_sym
         if static_cols.include?(sym)
           static_attrs[k] = v
+        elsif sym == :touch
+          live_cols ||= self.class.respond_to?(:column_names) ? self.class.column_names : []
+          if live_cols.include?("touch")
+            dynamic_attrs["touch"] = v
+          else
+            static_attrs[k] = v
+          end
         else
           dynamic_attrs[k.to_s] = v
         end
@@ -1182,7 +1190,7 @@ module ActiveRecord
 
       raise ActiveRecord::ActiveRecordError, "cannot update a new record" if new_record?
       _raise_readonly_record_error if respond_to?(:readonly?) && readonly?
-      live_cols = self.class.respond_to?(:column_names) ? self.class.column_names : []
+      live_cols ||= self.class.respond_to?(:column_names) ? self.class.column_names : []
       dynamic_attrs.each_key do |col|
         unless live_cols.include?(col)
           raise ActiveRecord::StatementInvalid, "no such column: #{col}"

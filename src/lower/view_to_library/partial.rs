@@ -1309,6 +1309,9 @@ pub(super) fn emit_yield(args: &[Expr], ctx: &ViewCtx) -> Expr {
     // nothing.
     if !ctx.record_carries_yield && ctx.locals.iter().any(|l| l == super::YIELD_BODY) {
         let body = var_ref(Symbol::from(super::YIELD_BODY));
+        if super::lazy_layout_body() {
+            return view_helpers_call("render_yield", vec![body]);
+        }
         return Expr::new(
             Span::synthetic(),
             ExprNode::Send { recv: Some(body), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
@@ -1654,7 +1657,7 @@ pub(super) fn emit_layout_block(
     // an outer one's body would otherwise reset the outer's.
     let cap = if ctx.accumulator.starts_with("_layout_body") { format!("{}_", ctx.accumulator) } else { "_layout_body".to_string() };
     let cap = cap.as_str();
-    if super::lazy_layout_body() {
+    let (mut out, captured_var) = if super::lazy_layout_body() {
         let seq_id = ctx.temp_seq.get();
         ctx.temp_seq.set(seq_id + 1);
         let cap_var = format!("_layout_body_{seq_id}");
@@ -1688,21 +1691,16 @@ pub(super) fn emit_layout_block(
                 value: lambda,
             },
         );
-        let call = named_partial_call_with_record(
-            layout,
-            None,
-            locals,
-            Some(var_ref(Symbol::from(cap_var))),
-            ctx,
-        )?;
-        return Some(vec![bind_lazy, accumulator_append_call(call, ctx)]);
-    }
-    let cap_ctx = ViewCtx {
-        accumulator: cap.to_string(),
-        ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))
+        (vec![bind_lazy], cap_var)
+    } else {
+        let cap_ctx = ViewCtx {
+            accumulator: cap.to_string(),
+            ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))
+        };
+        let mut eager = vec![super::assign_accumulator_string_new(cap)];
+        eager.extend(super::walker::walk_body(body, &cap_ctx));
+        (eager, cap.to_string())
     };
-    let mut out = vec![super::assign_accumulator_string_new(cap)];
-    out.extend(super::walker::walk_body(body, &cap_ctx));
     // A partial that reads its record local, or declares strict locals,
     // has no record slot to spare: the captured body goes by name, as
     // its `yield_body` local (`super::YIELD_BODY`), and the record is
@@ -1714,10 +1712,10 @@ pub(super) fn emit_layout_block(
     let module_camel = camelize_path(&snake_case(&module_dir));
     let stem = ctx.partial_stems.stem(&module_camel, &base);
     let call = if module_dir.is_empty() || ctx.yielding_partials.contains(&(module_camel, stem)) {
-        named_partial_call_with_record(layout, None, locals, Some(var_ref(Symbol::from(cap))), ctx)?
+        named_partial_call_with_record(layout, None, locals, Some(var_ref(Symbol::from(captured_var))), ctx)?
     } else {
         let mut entries: Vec<(Expr, Expr)> = locals.map(<[_]>::to_vec).unwrap_or_default();
-        entries.push((lit_sym(Symbol::from(super::YIELD_BODY)), var_ref(Symbol::from(cap))));
+        entries.push((lit_sym(Symbol::from(super::YIELD_BODY)), var_ref(Symbol::from(captured_var))));
         named_partial_call_with_record(layout, None, Some(&entries), None, ctx)?
     };
     out.push(accumulator_append_call(call, ctx));
