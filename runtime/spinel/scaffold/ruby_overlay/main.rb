@@ -489,16 +489,17 @@ module Main
       # keeps that type: the default is only the default. Same rule
       # the spinel dispatcher applies.
       # Not read back from the controller: a controller may answer `request_format` itself (Devise's FailureApp), as the spinel twin takes the dispatch's.
+      res_body = controller.respond_to?(:__rh_response_body) ? controller.__rh_response_body : controller.body
       if request_format == :json ||
          request_format == :turbo_stream ||
          controller.content_type != "text/html; charset=utf-8"
-        [controller.status, controller.response_body,
+        [controller.status, res_body,
          controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       elsif request_format == :rss
-        [controller.status, controller.response_body,
+        [controller.status, res_body,
          "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       else
-        [controller.status, controller.response_body,
+        [controller.status, res_body,
          "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       end
     end

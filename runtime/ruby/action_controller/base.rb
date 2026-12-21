@@ -1130,6 +1130,13 @@ module ActionController
       @body
     end
 
+    # Internal non-colliding reader for the rendered response body so a
+    # controller defining a private `def body` helper never shadows the
+    # dispatcher or test harness read.
+    def __rh_response_body
+      @body
+    end
+
     def response_body=(value)
       @body = value.to_s
       @performed = !value.nil?

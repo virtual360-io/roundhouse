@@ -351,3 +351,17 @@ module JsonRenderUtf8Overlay
   end
 end
 ActionController::JsonRender.singleton_class.prepend(JsonRenderUtf8Overlay) if defined?(ActionController::JsonRender)
+
+# Rails' `ActionDispatch::Cookies::CookieJar#[]` returns `nil` when a cookie
+# is absent or deleted, while keeping internal `raw(key)` returning `""` for
+# the shared signed/encrypted jar paths.
+module CookieJarNilAbsent
+  def [](key)
+    k = key.to_s
+    return nil if @deleted.key?(k)
+    return @out[k] if @out.key?(k)
+    return @inbound[k] if @inbound.key?(k)
+    nil
+  end
+end
+ActionController::CookieJar.prepend(CookieJarNilAbsent) if defined?(ActionController::CookieJar)

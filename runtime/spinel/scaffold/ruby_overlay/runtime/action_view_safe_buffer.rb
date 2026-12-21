@@ -144,7 +144,85 @@ end
 # is a CRuby-overlay type. A strict target gets its safe-string story
 # with the rest of them.
 module ActionText
+  if const_defined?(:Fragment)
+    class Fragment
+      # Rails' `ActionText::Fragment#to_html` strips outer whitespace
+      # (`source.to_html.strip`).
+      def to_html
+        to_s.strip
+      end
+    end
+  end
+
+  module ActionTextContentPlainText
+    # Rails' `ActionText::PlainTextConversion`: strip trailing newlines from
+    # text nodes (so inter-element `\n` between `</p>` and `<ul>` or
+    # `<action-text-attachment>` does not double up block spacing), using
+    # Nokogiri when available.
+    def to_plain_text
+      return super unless defined?(::Nokogiri)
+      parser = defined?(::Nokogiri::HTML5) ? ::Nokogiri::HTML5 : ::Nokogiri::HTML4
+      frag = parser.fragment(@html.to_s)
+      ActionText::Content.chomp_newlines(_rh_plain_text_children(frag, []))
+    end
+
+    def _rh_plain_text_children(node, list_stack)
+      out = +""
+      li_index = 0
+      node.children.each do |child|
+        if child.text?
+          out << ActionText::Content.chomp_newlines(child.text)
+        elsif child.element?
+          name = child.name.downcase
+          if name == "script" || name == "style"
+            next
+          elsif name == "br"
+            out << "\n"
+          elsif name == ActionText::Attachment.tag_name
+            attrs = {}
+            child.attribute_nodes.each { |a| attrs[a.name] = a.value }
+            out << ActionText::Attachment.new(attrs).to_plain_text
+          elsif name == "p" || name == "h1"
+            out << ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) << "\n\n"
+          elsif name == "div"
+            out << ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) << "\n"
+          elsif name == "blockquote"
+            out << ActionText::Content.quote_wrap(ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) + "\n\n")
+          elsif name == "figcaption"
+            out << "[" << ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack)) << "]"
+          elsif name == "ul" || name == "ol"
+            nested = !list_stack.empty?
+            list_stack.push(name)
+            begin
+              inner = ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack))
+            ensure
+              list_stack.pop
+            end
+            out << "\n" if nested
+            out << inner << "\n\n"
+          elsif name == "li"
+            li_index += 1
+            depth = list_stack.length
+            bullet = depth > 0 && list_stack[-1] == "ol" ? "#{li_index}." : "•"
+            inner = ActionText::Content.chomp_newlines(_rh_plain_text_children(child, list_stack))
+            out << ActionText::Content.indent(depth) << bullet << " " << inner << "\n"
+          else
+            out << _rh_plain_text_children(child, list_stack)
+          end
+        end
+      end
+      out
+    end
+    private :_rh_plain_text_children
+  end
+
   class Content
+    prepend ActionTextContentPlainText
+
+    def to_html
+      @html.to_s.strip
+    end
+
     def to_s
       SafeString.new(rendered_html)
     end

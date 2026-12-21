@@ -184,6 +184,7 @@ module ActionController
     # `@status =`, `@body =`, `@location =` from render/redirect_to/head).
     def status: () -> Integer
     def body: () -> String
+    def __rh_response_body: () -> String
     def response_body: () -> String
     def response_body=: (String? value) -> String
     def stream: () -> Array[String]

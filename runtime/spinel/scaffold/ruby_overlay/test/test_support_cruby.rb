@@ -583,13 +583,15 @@ end
 class TestBase
   # CRuby Nokogiri-backed `TurboStreamElement` so `capture_turbo_stream_broadcasts`
   # entries answer `at_css`, `css`, `text`, `inner_html`, `to_html`, and attribute
-  # reads on `<template>` payloads just like turbo-rails.
+  # reads on `<template>` payloads and extra `<turbo-stream>` attributes (such as
+  # `targets="..."` and `request-id="..."`) just like turbo-rails.
   class TurboStreamElement
-    def initialize(action, target, html = "", node = nil)
+    def initialize(action, target, html = "", node = nil, attributes: "")
       @action = action
       @target = target
       @html = html.to_s
       @node = node
+      @attributes = attributes.to_s
     end
 
     def self.scan(html, into)
@@ -634,20 +636,49 @@ class TestBase
       to_html
     end
 
+    def children
+      dom_node.children
+    end
+
     private
 
     def dom_node
       @node ||= begin
         markup = if defined?(Broadcasts) && Broadcasts.respond_to?(:render_fragment)
-          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html)
+          Broadcasts.render_fragment(action: @action.to_s.to_sym, target: @target.to_s, html: @html, attributes: @attributes)
         else
           target_attr = @target.nil? || @target.to_s.empty? ? "" : %( target="#{CGI.escapeHTML(@target.to_s)}")
           body = @action.to_s == "refresh" || @action.to_s == "remove" ? "" : "<template>#{@html}</template>"
-          %(<turbo-stream action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
+          %(<turbo-stream#{@attributes} action="#{CGI.escapeHTML(@action.to_s)}"#{target_attr}>#{body}</turbo-stream>)
         end
         Nokogiri::HTML::DocumentFragment.parse(markup).at_css("turbo-stream")
       end
     end
+  end
+
+  def capture_turbo_stream_broadcasts(streamables, &block)
+    from = block && Rails.application.config_turbo_broadcast_delta ? Broadcasts.log.length : 0
+    block.call if block
+    stream = turbo_stream_name(streamables)
+    elements = []
+    log = Broadcasts.log
+    from = 0 if from > log.length
+    i = from
+    while i < log.length
+      entry = log[i]
+      i += 1
+      next unless entry[:stream] == stream
+      if entry[:action] == :message
+        payload = entry[:payload].to_s
+        html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
+        TurboStreamElement.scan(html, elements)
+      else
+        action = entry[:action].to_s
+        target = action == "refresh" || (entry[:target].to_s.empty? && entry[:attributes].to_s.include?("targets=")) ? nil : entry[:target].to_s
+        elements << TurboStreamElement.new(action, target, entry[:html].to_s, nil, attributes: entry[:attributes].to_s)
+      end
+    end
+    elements
   end
 
   remove_method :travel_to, :travel, :travel_back, :freeze_time
@@ -714,116 +745,6 @@ class TestBase
       ActiveJob::ENQUEUE_ONLY.clear
       saved.times { ActiveJob.enqueue_without_running }
     end
-  end
-
-  # Carry `entry[:attributes]` (such as `targets="..."` and `request-id="..."`)
-  # and `entry[:html]` on captured `<turbo-stream>` elements.
-  class TurboStreamElement
-    def initialize(action, target, html = "", attributes = "")
-      @action = action
-      @target = target
-      @html = html.to_s
-      @extra_attrs = {}
-      unless attributes.nil? || attributes.to_s.empty?
-        TurboStreamElement.read_attributes("#{attributes}>", 0, @extra_attrs)
-      end
-    end
-
-    def self.scan(html, into)
-      at = 0
-      while (lt = html.index("<", at))
-        after = html[lt + 1, 1]
-        if html[lt, 4] == "<!--"
-          close = html.index("-->", lt + 4)
-          break if close.nil?
-          at = close + 3
-        elsif tag_named?(html, lt + 1, "turbo-stream")
-          attrs = {}
-          at = read_attributes(html, lt + 13, attrs)
-          inner = ""
-          close_tag = html.index("</turbo-stream>", at)
-          if close_tag
-            raw_inner = html[at...close_tag]
-            if (m = raw_inner.match(/\A\s*<template[^>]*>(.*)<\/template>\s*\z/m))
-              inner = m[1]
-            else
-              inner = raw_inner
-            end
-            at = close_tag + 15
-          end
-          el = new(attrs["action"], attrs["target"], inner)
-          el.instance_variable_set(:@extra_attrs, attrs)
-          into << el
-        elsif after == "/" || letter?(after)
-          at = read_attributes(html, lt + 1, {})
-          raw = RAW_TEXT.find { |name| tag_named?(html, lt + 1, name) }
-          at = raw_text_end(html, at, raw) if raw
-        else
-          at = lt + 1
-        end
-      end
-      into
-    end
-
-    def [](name)
-      key = name.to_s
-      return @action if key == "action"
-      return @target if key == "target"
-      @extra_attrs[key]
-    end
-
-    def to_html
-      attrs = +""
-      attrs << " action=\"#{ActionView::ViewHelpers.html_escape(@action)}\"" if @action
-      attrs << " target=\"#{ActionView::ViewHelpers.html_escape(@target)}\"" if @target
-      @extra_attrs.each do |k, v|
-        next if k == "action" || k == "target"
-        attrs << " #{k}=\"#{ActionView::ViewHelpers.html_escape(v.to_s)}\""
-      end
-      if @html.empty?
-        "<turbo-stream#{attrs}></turbo-stream>"
-      else
-        "<turbo-stream#{attrs}><template>#{@html}</template></turbo-stream>"
-      end
-    end
-    alias_method :to_s, :to_html
-
-    def inner_html
-      @html
-    end
-
-    def children
-      return [] if @html.empty?
-      if defined?(::Nokogiri)
-        frag = ::Nokogiri::HTML::DocumentFragment.parse(to_html)
-        node = frag.first_element_child
-        return node ? node.children : []
-      end
-      [@html]
-    end
-  end
-
-  def capture_turbo_stream_broadcasts(streamables, &block)
-    block.call if block
-    stream = turbo_stream_name(streamables)
-    elements = []
-    Broadcasts.log.each do |entry|
-      next unless entry[:stream] == stream
-      if entry[:action] == :message
-        payload = entry[:payload].to_s
-        html = payload.start_with?("\"") ? JSON.parse(payload).to_s : payload
-        TurboStreamElement.scan(html, elements)
-      else
-        action = entry[:action].to_s
-        elements << TurboStreamElement.new(
-          action,
-          action == "refresh" ? nil : entry[:target].to_s,
-          entry[:html].to_s,
-          entry[:attributes].to_s
-        )
-      end
-    end
-    elements
   end
 
   def self.inherited(subclass)

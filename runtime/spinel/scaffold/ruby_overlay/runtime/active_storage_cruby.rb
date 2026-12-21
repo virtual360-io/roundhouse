@@ -616,6 +616,30 @@ module ActiveStorage
       true
     end
     alias_method :update!, :update
+
+    # Rails ActiveRecord value equality: two Blob hydrations of the same
+    # persisted row compare equal and hash identically.
+    def ==(other)
+      super || (other.instance_of?(self.class) && !@id.nil? && @id != 0 && other.id == @id)
+    end
+    alias_method :eql?, :==
+
+    def hash
+      !@id.nil? && @id != 0 ? [self.class, @id].hash : super
+    end
+  end
+
+  if const_defined?(:Attachment)
+    class Attachment
+      def ==(other)
+        super || (other.instance_of?(self.class) && !@id.nil? && @id != 0 && other.id == @id)
+      end
+      alias_method :eql?, :==
+
+      def hash
+        !@id.nil? && @id != 0 ? [self.class, @id].hash : super
+      end
+    end
   end
 
   class BlobMetadata

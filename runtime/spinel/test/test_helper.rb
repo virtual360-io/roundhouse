@@ -3391,12 +3391,14 @@ module RequestDispatch
       copied_headers[controller.headers.key_at(hi)] = controller.headers.val_at(hi)
       hi += 1
     end
+    response_cookies = ActionController::CookieJar.new(controller.cookies.pending)
+    controller.cookies.pending.each { |k, _v| response_cookies.delete(k) if controller.cookies.deleted?(k) }
     @__response = ActionResponse.new(
       status:   controller.status,
-      body:     controller.response_body,
+      body:     controller.__rh_response_body,
       location: controller.location,
       flash:    controller.flash,
-      cookies:  ActionController::CookieJar.new(controller.cookies.pending),
+      cookies:  response_cookies,
       content_type: controller.content_type,
       cache_control_max_age: controller.cache_control_max_age,
       cache_control_public: controller.cache_control_public,
