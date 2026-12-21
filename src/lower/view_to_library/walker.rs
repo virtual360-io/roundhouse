@@ -1671,24 +1671,16 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     .as_ref()
                     .and_then(|r| super::form_with::form_param_ref_name(r))
                     .is_some_and(|name| ctx.form_records.iter().any(|b| b.form_param == name));
-                // Built-in HTML-wrapping view helpers whose block captures template markup
-                // (`link_to url, opts do ... end` when inline expansion declines): mark `_cap`
-                // via `ViewHelpers.raw` (SafeString on CRuby, String identity on strict targets)
-                // so the helper does not double-escape the captured markup.
-                let is_html_capturing_helper = recv.is_none()
-                    && matches!(
-                        method.as_str(),
-                        "link_to" | "button_to" | "form_tag" | "label_tag" | "content_tag"
-                    )
-                    && !ctx.app_helper_names.contains(method.as_str());
                 let mut cap_stmts = vec![assign_accumulator_string_new(cap)];
                 cap_stmts.extend(walk_body(body, &cap_ctx));
+                // Template capture blocks have already escaped dynamic interpolations
+                // inside `walk_body`; wrap `_cap` in `ActionView::ViewHelpers.raw`
+                // (SafeString on CRuby/Spinel, typed String on strict targets) so
+                // helpers composing captured markup with `safe_join` do not double-escape it.
                 cap_stmts.push(if on_view_context || on_form_builder {
                     Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(accumulator_result_ref(cap)), method: Symbol::from("html_safe"), args: Vec::new(), block: None, parenthesized: false })
-                } else if is_html_capturing_helper {
-                    view_helpers_call("raw", vec![accumulator_result_ref(cap)])
                 } else {
-                    accumulator_result_ref(cap)
+                    view_helpers_call("raw", vec![accumulator_result_ref(cap)])
                 });
                 let new_block = Expr::new(
                     block.span,

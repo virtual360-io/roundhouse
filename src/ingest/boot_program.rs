@@ -73,6 +73,11 @@ pub(super) fn build<V: Vfs + ?Sized>(
     };
     let no_engines = crate::det::HashSet::default();
     let class_body_reads = class_body_constant_reads(vfs, dir, path_gems);
+    let model_names: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str().trim_start_matches("::").to_string())
+        .collect();
     // Top-level constants an earlier boot statement assigned: this program's own, free to fill.
     let mut defined: crate::det::HashSet<String> = crate::det::HashSet::default();
     // Rails runs `ActiveSupport::Reloader.to_prepare` callbacks before
@@ -129,7 +134,7 @@ pub(super) fn build<V: Vfs + ?Sized>(
                     continue;
                 }
                 if let Some((phase, starts, exprs)) =
-                    config_to_prepare(&node, &file_name, &wanted, app_namespaces, &defined)
+                    config_to_prepare(&node, &file_name, &wanted, app_namespaces, &model_names, &defined)
                 {
                     match phase {
                         ToPreparePhase::Reloader => deferred_reloader_to_prepare.extend(exprs),
@@ -434,6 +439,7 @@ fn config_to_prepare(
     file: &str,
     wanted: &[(String, u32)],
     app_namespaces: &crate::det::HashSet<String>,
+    model_names: &crate::det::HashSet<String>,
     defined: &crate::det::HashSet<String>,
 ) -> Option<(ToPreparePhase, Vec<u32>, Vec<crate::expr::Expr>)> {
     let call = node.as_call_node()?;
@@ -494,13 +500,19 @@ fn config_to_prepare(
         {
             return None;
         }
+        // `boot_program` runs in `config/initializers.rb` before `Db.configure`
+        // opens a connection, so leave any `to_prepare` callback that touches
+        // an ActiveRecord model or `ActiveRecord` on the initializer ledger.
+        if references_active_record_model(&stmt, model_names) {
+            return None;
+        }
         let roots = constant_roots(&stmt);
         let has_app_const = roots.iter().any(|r| app_namespaces.contains(r));
         let all_known = !roots.is_empty()
             && roots.iter().all(|r| {
                 app_namespaces.contains(r)
                     || defined.contains(r)
-                    || matches!(r.as_str(), "Rails" | "ENV" | "Time" | "Date" | "DateTime")
+                    || matches!(r.as_str(), "Rails" | "ENV" | "Time" | "Date" | "DateTime" | "GlobalID")
             });
         if !has_app_const || !all_known {
             return None;
@@ -520,6 +532,45 @@ fn config_to_prepare(
     } else {
         Some((phase, starts, exprs))
     }
+}
+
+fn references_active_record_model(
+    node: &ruby_prism::Node<'_>,
+    model_names: &crate::det::HashSet<String>,
+) -> bool {
+    struct Finder<'a> {
+        model_names: &'a crate::det::HashSet<String>,
+        found: bool,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Finder<'_> {
+        fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+            let name = super::util::constant_id_str(&node.name());
+            if name == "ActiveRecord" || self.model_names.contains::<str>(name.as_ref()) {
+                self.found = true;
+            }
+        }
+        fn visit_constant_path_node(&mut self, node: &ruby_prism::ConstantPathNode<'pr>) {
+            if let Some(parts) = super::util::constant_path_of(&node.as_node()) {
+                let trimmed: Vec<&str> = parts
+                    .iter()
+                    .map(String::as_str)
+                    .skip_while(|s| s.is_empty())
+                    .collect();
+                if trimmed.first().is_some_and(|first| *first == "ActiveRecord") {
+                    self.found = true;
+                } else {
+                    let joined = trimmed.join("::");
+                    if self.model_names.contains(&joined) {
+                        self.found = true;
+                    }
+                }
+            }
+            ruby_prism::visit_constant_path_node(self, node);
+        }
+    }
+    let mut finder = Finder { model_names, found: false };
+    ruby_prism::Visit::visit(&mut finder, node);
+    finder.found
 }
 
 fn leaves_or_needs_application_self(expr: &Expr, outside_blocks: bool) -> bool {
