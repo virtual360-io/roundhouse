@@ -1138,7 +1138,7 @@ if defined?(RequestDispatch)
       ".xml"  => "application/xml; charset=utf-8"
     }.freeze
 
-    def dispatch_request(method, path, params, headers = {}, as = nil)
+    def dispatch_request(method, path, *rest, **kwargs)
       if (method == "GET" || method == "HEAD") && defined?(ActionController::PublicFiles)
         match_path = path.to_s.partition("?").first
         file = ActionController::PublicFiles.lookup(match_path)
