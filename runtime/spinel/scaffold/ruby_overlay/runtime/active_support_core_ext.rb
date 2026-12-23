@@ -1062,6 +1062,14 @@ end
 # tests and app helpers pass `ActionController::Parameters.new(...)` into model
 # sanitizers or strong-parameter boundaries.
 module ActionController
+  unless const_defined?(:UnfilteredParameters, false)
+    class UnfilteredParameters < ArgumentError
+      def initialize(msg = "unable to convert unpermitted parameters to hash")
+        super(msg)
+      end
+    end
+  end
+
   unless const_defined?(:Parameters, false)
     class Parameters
       def initialize(parameters = {})
@@ -1141,27 +1149,22 @@ module ActionController
       alias each_pair each
 
       def slice(*keys)
-        sub = self.class.new
+        sub = {}
         keys.each do |k|
           ks = k.to_s
           sub[ks] = @parameters[ks] if @parameters.key?(ks)
         end
-        sub.permit! if @permitted
-        sub
+        new_instance_with_inherited_permitted_status(sub)
       end
 
       def except(*keys)
         drop = keys.map(&:to_s)
-        sub = self.class.new(@parameters.reject { |k, _| drop.include?(k) })
-        sub.permit! if @permitted
-        sub
+        new_instance_with_inherited_permitted_status(@parameters.reject { |k, _| drop.include?(k) })
       end
 
       def merge(other)
-        other_h = other.is_a?(Parameters) ? other.to_unsafe_h : other.to_h
-        sub = self.class.new(@parameters.merge(other_h.transform_keys(&:to_s)))
-        sub.permit! if @permitted
-        sub
+        other_h = other.to_h
+        new_instance_with_inherited_permitted_status(@parameters.merge(other_h.transform_keys(&:to_s)))
       end
 
       def require(key)
@@ -1208,13 +1211,13 @@ module ActionController
       end
 
       def to_unsafe_h
-        @parameters.transform_values { |v| unwrap_value(v) }
+        @parameters.transform_values { |v| unwrap_value(v, :to_unsafe_h) }
       end
       alias to_unsafe_hash to_unsafe_h
 
       def to_h
-        raise "unable to convert unpermitted parameters to hash" unless @permitted
-        to_unsafe_h
+        raise ActionController::UnfilteredParameters unless @permitted
+        @parameters.transform_values { |v| unwrap_value(v, :to_h) }
       end
       alias to_hash to_h
 
@@ -1254,10 +1257,16 @@ module ActionController
         end
       end
 
-      def unwrap_value(v)
+      def new_instance_with_inherited_permitted_status(hash)
+        sub = self.class.new(hash)
+        sub.instance_variable_set(:@permitted, @permitted)
+        sub
+      end
+
+      def unwrap_value(v, method = :to_unsafe_h)
         case v
-        when Parameters then v.to_unsafe_h
-        when Array then v.map { |item| unwrap_value(item) }
+        when Parameters then v.public_send(method)
+        when Array then v.map { |item| unwrap_value(item, method) }
         else v
         end
       end

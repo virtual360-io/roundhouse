@@ -194,6 +194,20 @@ raise "expected to_h" unless permitted.to_h == { "x" => "1" }
 raise "expected as_json" unless p_obj.as_json == { "x" => "1", "nested" => { "y" => "2" } }
 merged = ActionController::Parameters.new(name: "Ada").permit(:name).merge(active: true)
 raise "expected merge to keep permitted" unless merged.permitted? && merged.to_h == { "name" => "Ada", "active" => true }
+merged_permitted = ActionController::Parameters.new(name: "Ada").permit(:name).merge(ActionController::Parameters.new(role: "user").permit(:role))
+raise "expected merge with permitted Parameters to work" unless merged_permitted.permitted? && merged_permitted.to_h == { "name" => "Ada", "role" => "user" }
+begin
+  ActionController::Parameters.new(name: "Ada").permit(:name).merge(ActionController::Parameters.new(admin: true))
+  raise "expected merge with unpermitted Parameters to raise ActionController::UnfilteredParameters"
+rescue ActionController::UnfilteredParameters
+  # expected
+end
+begin
+  ActionController::Parameters.new(name: "Ada").permit(:name).merge(meta: { admin: true }).to_h
+  raise "expected nested hash merged into Parameters to stay unpermitted"
+rescue ActionController::UnfilteredParameters
+  # expected
+end
 nested_arr = ActionController::Parameters.new(items: [{ name: "A", admin: true }]).permit(items: [:name]).to_h
 raise "expected nested array permit, got #{nested_arr.inspect}" unless nested_arr == { "items" => [{ "name" => "A" }] }
 ts = Time.utc(2026, 5, 6)
