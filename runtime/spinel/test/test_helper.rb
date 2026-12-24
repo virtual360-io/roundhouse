@@ -3743,7 +3743,7 @@ module RequestDispatch
     # and the equality test, if any, is the argument after that. Read as
     # the content string instead, the value was looked for in the
     # element's text and the predicate matched a literal "?".
-    if selector.to_s.include?("=?]") && content_or_opts.is_a?(String)
+    if selector.to_s.include?("=?]") && (content_or_opts.is_a?(String) || content_or_opts.is_a?(Integer) || content_or_opts.is_a?(Float))
       selector = selector.to_s.sub("=?]", "=\"#{content_or_opts}\"]")
       content_or_opts = opts
       opts = extra_opts

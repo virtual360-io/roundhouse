@@ -7833,13 +7833,13 @@ fn apply_app_initializers(files: &mut [(String, String)], app: &App, target: Req
         RequireTarget::Spinel => &[
             ("main.rb", "      SidekiqWorker.cli(argv)", false),
             ("main.rb", "    Thread.new do", true),
-            ("test/test_helper.rb", "class TestSkipped < Exception", false),
+            ("test/test_helper.rb", "ActiveJob.enqueue_without_running", false),
         ],
         RequireTarget::RubyFamily => &[
             ("main.rb", "  env = {", false),
             ("config.ru", "use ThrusterCache::Middleware", true),
             ("sidekiq.rb", "SidekiqWorker.cli(ARGV)", false),
-            ("test/test_helper.rb", "class TestSkipped < Exception", false),
+            ("test/test_helper.rb", "ActiveJob.enqueue_without_running", false),
         ],
     };
     let runner = crate::app::AFTER_INITIALIZE_RUNNER;

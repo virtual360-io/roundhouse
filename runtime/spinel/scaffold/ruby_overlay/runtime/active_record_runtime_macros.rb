@@ -10,19 +10,22 @@ module ActiveRecord
 
     RUNTIME_CALLBACKS.each do |kind|
       define_singleton_method(kind) do |*names, **options, &block|
-        __register_runtime_callback(kind, names, options, block)
+        has_own_compiled = method_defined?(kind, false) || private_method_defined?(kind, false)
+        __register_runtime_callback(kind, names, options, block, before_compiled: !has_own_compiled)
       end
     end
 
-    def self.__register_runtime_callback(kind, names, options, block, prepend: false)
+    def self.__register_runtime_callback(kind, names, options, block, prepend: false, before_compiled: false)
       unknown = options.keys - %i[if unless]
       raise ArgumentError, "roundhouse: #{kind} option #{unknown.inspect} is not supported at run time" unless unknown.empty?
       entries = names.map { |name| [name, options] }
       entries << [block, options] if block
       @__runtime_callbacks ||= Hash.new { |h, k| h[k] = [] }
+      @__early_runtime_callbacks ||= Hash.new { |h, k| h[k] = [] }
       @__prepended_runtime_callbacks ||= Hash.new { |h, k| h[k] = [] }
       # Rails replaces a symbol registered again, with the later options.
       @__runtime_callbacks[kind].reject! { |callback, _| callback.is_a?(Symbol) && names.include?(callback) }
+      @__early_runtime_callbacks[kind].reject! { |callback, _| callback.is_a?(Symbol) && names.include?(callback) }
       @__prepended_runtime_callbacks[kind].reject! { |callback, _| callback.is_a?(Symbol) && names.include?(callback) }
       if @__skipped_runtime_callbacks && @__skipped_runtime_callbacks[kind]
         @__skipped_runtime_callbacks[kind].reject! { |cb| entries.any? { |e, _| e == cb } }
@@ -43,6 +46,8 @@ module ActiveRecord
       end
       if prepend
         @__prepended_runtime_callbacks[kind].unshift(*entries)
+      elsif before_compiled
+        @__early_runtime_callbacks[kind].concat(entries)
       else
         @__runtime_callbacks[kind].concat(entries)
       end
@@ -52,37 +57,76 @@ module ActiveRecord
 
     def self.__ensure_callback_hook!(kind)
       __runtime_callbacks_module.module_eval do
-        next if method_defined?(kind == :after_initialize ? :initialize : kind, false)
         if kind == :after_initialize
-          # Not through the record's own `after_initialize`: the constructor calls it only when the app declares one.
-          define_method(:initialize) do |*args, **kwargs, &blk|
-            # The outermost wrapper runs the chain once the constructor is done; an ancestor's, reached through
-            # `super`, only passes on.
-            outer = !@__runtime_initializing
-            @__runtime_initializing = true
-            prev_kind = Thread.current[:__rh_active_callback_kind]
-            Thread.current[:__rh_active_callback_kind] = :after_initialize
-            begin
-              super(*args, **kwargs, &blk)
-            ensure
-              Thread.current[:__rh_active_callback_kind] = prev_kind
-            end
-            return unless outer
-            @__runtime_initializing = false
-            # Not on a loaded record's empty shell: the hydration factory runs them once its columns are set.
-            __run_runtime_callbacks(:after_initialize) unless Thread.current[:__roundhouse_hydrating]
-          end
-        else
-          # Rails runs callbacks in declaration order, and a gem's `include` comes before the app's own.
-          define_method(kind) do
-            __run_runtime_callbacks_once(kind) do
-              next nil if self.class.__compiled_callback_skipped?(kind, :__all__)
+          unless method_defined?(:initialize, false)
+            # Not through the record's own `after_initialize`: the constructor calls it only when the app declares one.
+            define_method(:initialize) do |*args, **kwargs, &blk|
+              # The outermost wrapper runs the chain once the constructor is done; an ancestor's, reached through
+              # `super`, only passes on.
+              outer = !@__runtime_initializing
+              @__runtime_initializing = true
+              prev_ran = @__runtime_after_init_ran
+              @__runtime_after_init_ran = false if outer
               prev_kind = Thread.current[:__rh_active_callback_kind]
-              Thread.current[:__rh_active_callback_kind] = kind
+              Thread.current[:__rh_active_callback_kind] = :after_initialize
               begin
-                super()
+                super(*args, **kwargs, &blk)
               ensure
                 Thread.current[:__rh_active_callback_kind] = prev_kind
+              end
+              return unless outer
+              @__runtime_initializing = false
+              ran = @__runtime_after_init_ran
+              @__runtime_after_init_ran = prev_ran
+              # Not on a loaded record's empty shell: the hydration factory runs them once its columns are set.
+              unless Thread.current[:__roundhouse_hydrating] || ran
+                __run_runtime_callbacks(:after_initialize, :pre)
+                __run_runtime_callbacks(:after_initialize, :post)
+              end
+            end
+          end
+          unless method_defined?(:after_initialize, false)
+            define_method(:after_initialize) do
+              @__runtime_after_init_ran = true
+              __run_runtime_callbacks_once(:after_initialize) do
+                next nil if self.class.__compiled_callback_skipped?(:after_initialize, :__all__)
+                prev_kind = Thread.current[:__rh_active_callback_kind]
+                Thread.current[:__rh_active_callback_kind] = :after_initialize
+                begin
+                  super()
+                ensure
+                  Thread.current[:__rh_active_callback_kind] = prev_kind
+                end
+              end
+            end
+          end
+        else
+          unless method_defined?(kind, false)
+            define_method(kind) do
+              __run_runtime_callbacks_once(kind) do
+                next nil if self.class.__compiled_callback_skipped?(kind, :__all__)
+                prev_kind = Thread.current[:__rh_active_callback_kind]
+                Thread.current[:__rh_active_callback_kind] = kind
+                begin
+                  super()
+                ensure
+                  Thread.current[:__rh_active_callback_kind] = prev_kind
+                end
+              end
+            end
+          end
+          if kind == :after_commit
+            %i[after_create_commit after_update_commit after_destroy_commit].each do |commit_hook|
+              next if method_defined?(commit_hook, false)
+              define_method(commit_hook) do
+                next nil if self.class.__compiled_callback_skipped?(:after_commit, :__all__)
+                prev_kind = Thread.current[:__rh_active_callback_kind]
+                Thread.current[:__rh_active_callback_kind] = :after_commit
+                begin
+                  super()
+                ensure
+                  Thread.current[:__rh_active_callback_kind] = prev_kind
+                end
               end
             end
           end
@@ -128,7 +172,7 @@ module ActiveRecord
       kind = __normalize_callback_kind(name, type)
       return nil if filter_list.empty? && block.nil?
       prepend_entry = options.delete(:prepend)
-      __register_runtime_callback(kind, filter_list, options, block, prepend: !!prepend_entry)
+      __register_runtime_callback(kind, filter_list, options, block, prepend: !!prepend_entry, before_compiled: false)
       nil
     end
 
@@ -148,6 +192,10 @@ module ActiveRecord
           @__runtime_callbacks[kind].clear
           changed = true
         end
+        if @__early_runtime_callbacks && @__early_runtime_callbacks[kind] && !@__early_runtime_callbacks[kind].empty?
+          @__early_runtime_callbacks[kind].clear
+          changed = true
+        end
         if @__prepended_runtime_callbacks && @__prepended_runtime_callbacks[kind] && !@__prepended_runtime_callbacks[kind].empty?
           @__prepended_runtime_callbacks[kind].clear
           changed = true
@@ -157,7 +205,9 @@ module ActiveRecord
         changed = true
       else
         effective_runtime = __runtime_callbacks_for(kind).map(&:first)
-        has_compiled_hook = kind == :after_initialize || method_defined?(kind) || private_method_defined?(kind)
+        has_compiled_hook = kind == :after_initialize ||
+          method_defined?(kind) || private_method_defined?(kind) ||
+          (kind == :after_commit && %i[after_create_commit after_update_commit after_destroy_commit].any? { |h| method_defined?(h) || private_method_defined?(h) })
         filter_list.each do |filter|
           in_runtime = effective_runtime.include?(filter)
           in_compiled = has_compiled_hook && filter.is_a?(Symbol) && (method_defined?(filter) || private_method_defined?(filter))
@@ -169,6 +219,11 @@ module ActiveRecord
             before_len = @__runtime_callbacks[kind].length
             @__runtime_callbacks[kind].reject! { |callback, _| callback == filter }
             changed = true if @__runtime_callbacks[kind].length != before_len
+          end
+          if @__early_runtime_callbacks && @__early_runtime_callbacks[kind]
+            before_len = @__early_runtime_callbacks[kind].length
+            @__early_runtime_callbacks[kind].reject! { |callback, _| callback == filter }
+            changed = true if @__early_runtime_callbacks[kind].length != before_len
           end
           if @__prepended_runtime_callbacks && @__prepended_runtime_callbacks[kind]
             before_len = @__prepended_runtime_callbacks[kind].length
@@ -231,7 +286,14 @@ module ActiveRecord
             ensure
               Thread.current[:__roundhouse_hydrating] = was
             end
-            record.__run_runtime_callbacks(:after_initialize) if record.is_a?(ActiveRecord::Base) && !was
+            if record.is_a?(ActiveRecord::Base) && !was
+              if record.instance_variable_get(:@__runtime_after_init_ran)
+                record.instance_variable_set(:@__runtime_after_init_ran, false)
+              else
+                record.__run_runtime_callbacks(:after_initialize, :pre)
+                record.__run_runtime_callbacks(:after_initialize, :post)
+              end
+            end
             record
           end
         end
@@ -248,16 +310,31 @@ module ActiveRecord
       @__runtime_callbacks_version = (@__runtime_callbacks_version || 0) + 1
     end
 
-    def self.__runtime_callbacks_for(kind)
+    def self.__runtime_callbacks_split_for(kind)
       own_pre = @__prepended_runtime_callbacks ? @__prepended_runtime_callbacks[kind] : []
+      own_early = @__early_runtime_callbacks ? @__early_runtime_callbacks[kind] : []
       own_post = @__runtime_callbacks ? @__runtime_callbacks[kind] : []
-      base = superclass.respond_to?(:__runtime_callbacks_for) ? superclass.__runtime_callbacks_for(kind) : []
-      combined = own_pre + base + own_post
+      base_pre, base_post = if superclass.respond_to?(:__runtime_callbacks_split_for)
+        superclass.__runtime_callbacks_split_for(kind)
+      else
+        [[], []]
+      end
+      pre = own_pre + base_pre + own_early
+      post = base_post + own_post
       skipped = @__skipped_runtime_callbacks && @__skipped_runtime_callbacks[kind]
-      skipped && !skipped.empty? ? combined.reject { |cb, _| skipped.include?(cb) } : combined
+      if skipped && !skipped.empty?
+        pre = pre.reject { |cb, _| skipped.include?(cb) }
+        post = post.reject { |cb, _| skipped.include?(cb) }
+      end
+      [pre, post]
     end
 
-    def self.__resolved_runtime_callbacks_for(kind)
+    def self.__runtime_callbacks_for(kind)
+      pre, post = __runtime_callbacks_split_for(kind)
+      pre + post
+    end
+
+    def self.__resolved_runtime_callbacks_split_for(kind)
       ver = ActiveRecord::Base.__runtime_callbacks_version
       if @__resolved_runtime_callbacks_ver != ver
         @__resolved_runtime_callbacks = {}
@@ -265,14 +342,32 @@ module ActiveRecord
       end
       cached = @__resolved_runtime_callbacks[kind]
       return cached unless cached.nil?
-      chain = __runtime_callbacks_for(kind)
-      resolved = if chain.empty?
-        NO_RUNTIME_CALLBACKS
+      pre, post = __runtime_callbacks_split_for(kind)
+      combined = pre + post
+      split_idx = pre.length
+      if combined.empty?
+        resolved = [NO_RUNTIME_CALLBACKS, NO_RUNTIME_CALLBACKS].freeze
       else
-        # An ancestor's symbol registered again below is the one entry, at its later place.
-        chain.each_with_index.reject { |(cb, _), i| cb.is_a?(Symbol) && chain[(i + 1)..].any? { |(later, _)| later == cb } }.map(&:first).freeze
+        kept_pre = []
+        kept_post = []
+        combined.each_with_index do |entry, i|
+          cb = entry.first
+          next if cb.is_a?(Symbol) && combined[(i + 1)..].any? { |(later, _)| later == cb }
+          if i < split_idx
+            kept_pre << entry
+          else
+            kept_post << entry
+          end
+        end
+        resolved = [kept_pre.empty? ? NO_RUNTIME_CALLBACKS : kept_pre.freeze,
+                    kept_post.empty? ? NO_RUNTIME_CALLBACKS : kept_post.freeze].freeze
       end
       @__resolved_runtime_callbacks[kind] = resolved
+    end
+
+    def self.__resolved_runtime_callbacks_for(kind)
+      pre, post = __resolved_runtime_callbacks_split_for(kind)
+      pre.empty? ? post : (post.empty? ? pre : (pre + post))
     end
 
     # The subclass's wrapper runs the whole chain, its ancestors' entries first; an ancestor's own wrapper, reached
@@ -282,15 +377,22 @@ module ActiveRecord
       return yield if running.include?(kind)
       running << kind
       begin
-        __run_runtime_callbacks(kind)
-        yield
+        __run_runtime_callbacks(kind, :pre)
+        result = yield
+        __run_runtime_callbacks(kind, :post)
+        result
       ensure
         running.delete(kind)
       end
     end
 
-    def __run_runtime_callbacks(kind)
-      chain = self.class.__resolved_runtime_callbacks_for(kind)
+    def __run_runtime_callbacks(kind, phase = nil)
+      chain = if phase.nil?
+        self.class.__resolved_runtime_callbacks_for(kind)
+      else
+        pre, post = self.class.__resolved_runtime_callbacks_split_for(kind)
+        phase == :pre ? pre : post
+      end
       return if chain.empty?
       chain.each do |callback, options|
         next unless __runtime_callback_condition(options)
