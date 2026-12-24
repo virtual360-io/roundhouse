@@ -35,6 +35,13 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
   create_table "jobs", force: :cascade do |t|
     t.string "role"
   end
+  create_table "rooms", force: :cascade do |t|
+    t.string "name", null: false
+  end
+  create_table "notes", force: :cascade do |t|
+    t.integer "room_id", null: false
+    t.string "body", null: false
+  end
 end
 "#;
 
@@ -112,6 +119,74 @@ const CHILD_DELEGATOR_RB: &str = r#"class ChildDelegator < BaseDelegator
 
   def self.f
     [ :child_f, super ]
+  end
+end
+
+class ReopenedChildDelegator < BaseDelegator
+end
+
+class ReopenedChildDelegator
+  include StepA
+
+  def self.f
+    [ :reopened_f, super ]
+  end
+end
+
+module FirstHostConcern
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def chosen_side
+      :first
+    end
+  end
+end
+
+module SecondHostConcern
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def chosen_side
+      :second
+    end
+  end
+end
+
+class MultiOpenHost
+  include FirstHostConcern
+end
+
+class MultiOpenHost
+  include SecondHostConcern
+end
+"#;
+
+const ROOM_RB: &str = r#"class Room < ApplicationRecord
+  has_many :notes
+end
+"#;
+
+const NOTE_RB: &str = r#"class Note < ApplicationRecord
+  belongs_to :room
+
+  class << self
+    def total_count
+      count + row_count
+    end
+
+    private
+
+    def row_count
+      count
+    end
+  end
+end
+"#;
+
+const ROOM_COUNTER_RB: &str = r#"class RoomCounter
+  def self.count_for(room)
+    room.notes.total_count
   end
 end
 "#;
@@ -307,6 +382,17 @@ class ConcernSuperScopeLoggerTest < ActionDispatch::IntegrationTest
     assert_equal [ :own_f, :tail_f ], ApiKey.f
     assert_equal [ :own_other_f, [ :near_other_f, :tail_other_f ] ], ApiKey.other_f
     assert_equal [ :child_f, :parent_f ], ChildDelegator.f
+    assert_equal [ :reopened_f, :parent_f ], ReopenedChildDelegator.f
+    assert_equal :second, MultiOpenHost.chosen_side
+
+    # 1b. Association-demanded public class method on untyped owner calling private helper
+    room_a = Room.create!(name: "Alpha")
+    room_b = Room.create!(name: "Beta")
+    Note.create!(room: room_a, body: "One")
+    Note.create!(room: room_b, body: "Two")
+    Note.create!(room: room_b, body: "Three")
+    assert_equal 2, RoomCounter.count_for(room_a)
+    refute room_a.notes.respond_to?(:row_count)
 
     # 2. Private class method with query root called bare from sibling class method
     Rating.create!(kind: "csat", score: 5)
@@ -412,6 +498,9 @@ fn cruby_concern_super_scope_visibility_logger_and_date_attr_pass() {
         .write("app/models/rating.rb", RATING_RB)
         .write("app/models/job.rb", JOB_RB)
         .write("app/models/job_form.rb", JOB_FORM_RB)
+        .write("app/models/room.rb", ROOM_RB)
+        .write("app/models/note.rb", NOTE_RB)
+        .write("app/models/room_counter.rb", ROOM_COUNTER_RB)
         .write("test/test_helper.rb", TEST_HELPER_RB)
         .write("test/models/concern_super_scope_logger_test.rb", SUITE_TEST_RB)
         .run_tests(&["test/models/concern_super_scope_logger_test.rb"])

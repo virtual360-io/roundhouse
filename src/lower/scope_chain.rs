@@ -978,14 +978,36 @@ pub fn survey_assoc_class_methods(
             }
         }
     }
-    // Seed implicit_demand from explicit public model_demand callees as well so
-    // forwarding helpers (e.g. `summary_count` -> private `A` -> private `B`
-    // querying `count`) are discovered transitively before pruning.
+    // Seed implicit_demand from explicit public model_demand and association-
+    // demanded callees as well so forwarding helpers (e.g. `summary_count` ->
+    // private `A` -> private `B` querying `count`, or untyped `@room.notes.total_count`
+    // calling private `row_count`) are discovered transitively before pruning.
     for (target, name) in &model_demand {
         if let Some((owner, method)) = class_method_owner(&app.models, target, name)
             && method.visibility != crate::dialect::MethodVisibility::Private
         {
             collect_implicit_self_sends(&method.body, &owner.name, &mut implicit_demand);
+        }
+    }
+    for (aname, mname) in &demand {
+        if is_relation_chain_method(mname.as_str())
+            || crate::catalog::is_relation_context_builder(mname.as_str())
+        {
+            continue;
+        }
+        for owner in &app.models {
+            let Some((target, _)) = assocs.has_many_fk(&owner.name, aname) else { continue };
+            if assocs.is_unseedable(Some(&owner.name), aname) {
+                continue;
+            }
+            if scopes.get(target).is_some_and(|s| s.contains_key(mname)) {
+                continue;
+            }
+            if let Some((owner_model, method)) = class_method_owner(&app.models, target, mname)
+                && method.visibility != crate::dialect::MethodVisibility::Private
+            {
+                collect_implicit_self_sends(&method.body, &owner_model.name, &mut implicit_demand);
+            }
         }
     }
     loop {
