@@ -102,7 +102,8 @@ module Db
   # cap covers the lobsters sequence's per-iteration distinct-SQL
   # working set with room; a prepared stmt is ~KBs, so worst case is a
   # few MB per connection.
-  STMT_CACHE_CAP = 1024
+  _rh_stmt_cap_env = ENV["ROUNDHOUSE_STMT_CACHE_CAP"].to_i
+  STMT_CACHE_CAP = _rh_stmt_cap_env > 0 ? _rh_stmt_cap_env : 1024
   # Skip caching SQL strings with very large post-FROM tails (e.g., wide transient
   # `IN (...)` lists) or non-SELECT statements past this byte threshold so one-off
   # multi-kilobyte statements do not bloat per-connection C memory. Wide-table
@@ -110,8 +111,9 @@ module Db
   # while the post-`FROM` tail stays within `STMT_CACHE_MAX_SQL_BYTES`, and total
   # retained SQLite C statement memory (`stmt.memused`) per connection is bounded
   # by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
-  STMT_CACHE_MAX_SQL_BYTES = 12_288
-  STMT_CACHE_MAX_TOTAL_SQL_BYTES = 32_768
+  _rh_stmt_sql_env = ENV["ROUNDHOUSE_STMT_CACHE_MAX_SQL_BYTES"].to_i
+  STMT_CACHE_MAX_SQL_BYTES = _rh_stmt_sql_env > 0 ? _rh_stmt_sql_env : 12_288
+  STMT_CACHE_MAX_TOTAL_SQL_BYTES = STMT_CACHE_MAX_SQL_BYTES > 32_768 ? STMT_CACHE_MAX_SQL_BYTES : 32_768
   _rh_stmt_max_env = ENV["ROUNDHOUSE_STMT_CACHE_MAX_BYTES"].to_i
   STMT_CACHE_MAX_TOTAL_BYTES = _rh_stmt_max_env > 0 ? _rh_stmt_max_env : (32 * 1024 * 1024)
   STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
@@ -181,7 +183,7 @@ module Db
     i = 0
     while i < n
       v = row[i]
-      bytes += 40 + v.bytesize if v.is_a?(String)
+      bytes += 40 + v.bytesize if v.instance_of?(::String)
       i += 1
     end
     bytes
@@ -193,7 +195,7 @@ module Db
     n = out.length
     while i < n
       v = out[i]
-      out[i] = v.dup if v.is_a?(String) && !v.frozen?
+      out[i] = v.dup if v.instance_of?(::String) && !v.frozen?
       i += 1
     end
     out
@@ -2034,16 +2036,19 @@ module Db
   # consumer wanting more rows promotes to a real re-executed
   # statement (rare). Enabled per-request by the dispatch; nil ⇒ off
   # (tests, scripts) with a single fiber-storage read of overhead.
-  QC_CAPTURE_ROWS = 256
+  _rh_qc_cap_rows_env = ENV["ROUNDHOUSE_QC_CAPTURE_ROWS"].to_i
+  QC_CAPTURE_ROWS = _rh_qc_cap_rows_env > 0 ? _rh_qc_cap_rows_env : 256
   _rh_qc_entries_env = ENV["ROUNDHOUSE_QC_MAX_ENTRIES"].to_i
   QC_MAX_ENTRIES = _rh_qc_entries_env > 0 ? _rh_qc_entries_env : 1_024
   _rh_qc_rows_env = ENV["ROUNDHOUSE_QC_MAX_ROWS"].to_i
   QC_MAX_CACHED_ROWS = _rh_qc_rows_env > 0 ? _rh_qc_rows_env : 32_768
-  QC_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+  _rh_qc_entry_bytes_env = ENV["ROUNDHOUSE_QC_MAX_ENTRY_BYTES"].to_i
+  QC_MAX_ENTRY_BYTES = _rh_qc_entry_bytes_env > 0 ? _rh_qc_entry_bytes_env : (4 * 1024 * 1024)
   _rh_qc_bytes_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_BYTES"].to_i
   QC_MAX_TOTAL_BYTES = _rh_qc_bytes_env > 0 ? _rh_qc_bytes_env : (32 * 1024 * 1024)
-  XREQ_QC_MAX_TOTAL_SQL_BYTES = 16_384
-  XREQ_QC_MAX_TAIL_SQL_BYTES = 16_384
+  _rh_xreq_sql_env = ENV["ROUNDHOUSE_XREQ_QC_MAX_SQL_BYTES"].to_i
+  XREQ_QC_MAX_TOTAL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
+  XREQ_QC_MAX_TAIL_SQL_BYTES = _rh_xreq_sql_env > 0 ? _rh_xreq_sql_env : 16_384
   XREQ_NON_DETERMINISTIC_RE = /\b(?:CURRENT_TIME(?:STAMP)?|CURRENT_DATE|RANDOM|RANDOMBLOB|CHANGES|LAST_INSERT_ROWID|TOTAL_CHANGES|SQLITE_VERSION|DATETIME\s*\(\s*(?:\)|['"]now['"])|DATE\s*\(\s*(?:\)|['"]now['"])|TIME\s*\(\s*(?:\)|['"]now['"])|JULIANDAY\s*\(\s*(?:\)|['"]now['"])|STRFTIME\s*\([^,)]*(?:\)|,\s*['"]now['"])|UNIXEPOCH\s*\(\s*(?:\)|['"]now['"]))/i.freeze
   XREQ_ATTACHED_SCHEMA_RE = /\b(?:FROM|JOIN)\s+(?:["`\[][^"`\]]+["`\]]|\w+)\s*\./i.freeze
 
@@ -2436,7 +2441,7 @@ module Db
       ensure
         stmt.close if !stmt.nil? && !keep
       end
-      handle.replay = { rows: rows, names: hit[:names], types: hit[:types], eof: !keep, sql: hit[:sql], bytes: hit[:bytes].to_i }
+      handle.replay = { rows: rows, names: hit[:names], types: hit[:types], eof: !keep, sql: hit[:sql], bytes: hit[:bytes].to_i, has_strings: true }
       if keep
         # The stmt is left on the row after them; the connection's open set
         # owns it until the replay takes it over or is finalized.
@@ -2522,6 +2527,8 @@ module Db
     # wrong result.)
     parameterized = sql.include?("?")
     qcache = own_qcache
+    conn = current_dbh
+    begin_snapshot(conn)
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
       # A replay is not a round trip, and `capture_sql` does not count
       # it — the same rule as Rails' SQLCounter, which skips CACHE
@@ -2533,8 +2540,6 @@ module Db
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
-    conn  = current_dbh
-    begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
     if cache.nil?
       cache = {}
@@ -2640,7 +2645,7 @@ module Db
     handle = StmtHandle.new(stmt, cached, open, sql)
     handle.sql_spent = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     open[stmt] = handle
-    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0 } if !qcache.nil? && !parameterized
+    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0, has_strings: false } if !qcache.nil? && !parameterized
     handle
   end
 
@@ -2657,7 +2662,9 @@ module Db
     sql = binds[0].to_s
     key = binds[1].to_s
     return prepare_plain(key) if binds.length <= 2
-    qcache = (@secondary_pools.empty? || _active_secondary_pool(sql).nil?) ? own_qcache : nil
+    primary = @secondary_pools.empty? || _active_secondary_pool(sql).nil?
+    qcache = primary ? own_qcache : nil
+    begin_snapshot(current_dbh) if primary
     cacheable = !qcache.nil? && !key.include?("?")
     if cacheable && (hit = qcache[key])
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
@@ -2675,7 +2682,7 @@ module Db
       end
       i += 2
     end
-    handle.capture = { rows: [], names: handle.stmt.columns, types: (handle.stmt.respond_to?(:types) ? handle.stmt.types : nil), eof: false, sql: key, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0 } if cacheable
+    handle.capture = { rows: [], names: handle.stmt.columns, types: (handle.stmt.respond_to?(:types) ? handle.stmt.types : nil), eof: false, sql: key, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0, has_strings: false } if cacheable
     handle
   end
 
@@ -2688,6 +2695,8 @@ module Db
     end
     check_writable!(sql)
     qcache = own_qcache
+    conn = current_dbh
+    begin_snapshot(conn)
     parameterized = sql.include?("?")
     if !qcache.nil? && !parameterized && (hit = qcache[sql])
       if sql_instrumenting? && ActiveSupport::Notifications.respond_to?(:sql_cached)
@@ -2697,8 +2706,6 @@ module Db
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
     t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
-    conn = current_dbh
-    begin_snapshot(conn)
     begin
       stmt = conn.prepare(sql)
     rescue StandardError
@@ -2717,7 +2724,7 @@ module Db
   def self.statement_handle(open, stmt, sql, cached, capture_rows)
     handle = StmtHandle.new(stmt, cached, open, sql)
     open[stmt] = handle
-    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0 } if capture_rows
+    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, epoch: @qc_write_epoch, bytes: 0, has_strings: false } if capture_rows
     handle
   end
 
@@ -2759,9 +2766,16 @@ module Db
         return [] if n == 0
         out = Array.new(n)
         i = 0
-        while i < n
-          out[i] = dup_row_strings(src[i])
-          i += 1
+        if hit[:has_strings] == false
+          while i < n
+            out[i] = src[i].dup
+            i += 1
+          end
+        else
+          while i < n
+            out[i] = dup_row_strings(src[i])
+            i += 1
+          end
         end
         return out
       end
@@ -2789,28 +2803,40 @@ module Db
       if n > QC_CAPTURE_ROWS
         entry.capture = nil
       else
+        captured = Array.new(n)
         total_bytes = 0
-        i = 0
+        has_strings = false
         exceeded = false
+        i = 0
         while i < n
-          total_bytes += row_approx_bytes(rows[i])
+          row = rows[i]
+          cols_len = row.length
+          row_bytes = 64 + cols_len * 8
+          dup_row = row.dup
+          j = 0
+          while j < cols_len
+            v = dup_row[j]
+            if v.instance_of?(::String)
+              has_strings = true
+              row_bytes += 40 + v.bytesize
+              dup_row[j] = v.dup unless v.frozen?
+            end
+            j += 1
+          end
+          total_bytes += row_bytes
           if total_bytes > QC_MAX_ENTRY_BYTES
             exceeded = true
             break
           end
+          captured[i] = dup_row
           i += 1
         end
         if exceeded
           entry.capture = nil
         else
-          captured = Array.new(n)
-          i = 0
-          while i < n
-            captured[i] = dup_row_strings(rows[i])
-            i += 1
-          end
           c[:rows] = captured
           c[:bytes] = total_bytes
+          c[:has_strings] = has_strings
           c[:eof] = true
         end
       end
@@ -2824,7 +2850,8 @@ module Db
     entry = handle
     if (hit = entry.replay)
       if entry.pos < hit[:rows].length
-        entry.row = dup_row_strings(hit[:rows][entry.pos])
+        src_row = hit[:rows][entry.pos]
+        entry.row = hit[:has_strings] == false ? src_row.dup : dup_row_strings(src_row)
         entry.pos += 1
         return true
       end
@@ -2886,12 +2913,27 @@ module Db
         # re-execution rather than a replay.
         entry.capture = nil
       else
-        next_bytes = c[:bytes].to_i + row_approx_bytes(row)
+        cols_len = row.length
+        row_bytes = 64 + cols_len * 8
+        dup_row = row.dup
+        row_has_str = false
+        j = 0
+        while j < cols_len
+          v = dup_row[j]
+          if v.instance_of?(::String)
+            row_has_str = true
+            row_bytes += 40 + v.bytesize
+            dup_row[j] = v.dup unless v.frozen?
+          end
+          j += 1
+        end
+        next_bytes = c[:bytes].to_i + row_bytes
         if next_bytes > QC_MAX_ENTRY_BYTES
           entry.capture = nil
         else
           c[:bytes] = next_bytes
-          c[:rows] << dup_row_strings(row)
+          c[:has_strings] = true if row_has_str
+          c[:rows] << dup_row
         end
       end
     end
