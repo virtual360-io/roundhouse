@@ -1,6 +1,7 @@
 module ActionView
   class Base
     @lookup_context: LookupContext?
+    def self._form_with_entry: () -> nil
     def form_with: () -> nil
     def lookup_context: () -> LookupContext
     def view_renderer: () -> nil

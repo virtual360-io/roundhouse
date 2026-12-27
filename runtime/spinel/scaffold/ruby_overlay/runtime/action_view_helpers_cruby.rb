@@ -401,6 +401,25 @@ module ActionView
       value.is_a?(Proc) ? value.call.to_s : value.to_s
     end
 
+    def self.render_yield_into(io, value)
+      if value.is_a?(Proc)
+        if value.arity == 0
+          io << value.call.to_s
+        else
+          mark = io.respond_to?(:length) ? io.length : nil
+          begin
+            value.call(io)
+          rescue Exception
+            io.slice!(mark, io.length - mark) if mark && io.respond_to?(:slice!) && io.length > mark
+            raise
+          end
+        end
+      elsif !value.nil?
+        io << value.to_s
+      end
+      nil
+    end
+
     # Rails' `tag_options` for a single dynamic attribute: expand nested Hash
     # values (`data: { fact: "save" }`, `aria: { label: "x" }`, `class: { a: true }`)
     # through `render_attrs`, honor boolean attributes (`disabled: true/false`),
@@ -1732,4 +1751,53 @@ module ActionView
       []
     end
   end unless const_defined?(:RenderParser, false)
+end
+
+if defined?(ActionView::Base)
+  module ActionView
+    class Base
+      @_rh_form_with_observed = false
+
+      def self._form_with_entry
+        new.form_with if @_rh_form_with_observed
+      end
+
+      class << self
+        def method_added(name)
+          @_rh_form_with_observed = true if name == :form_with || name == :initialize
+          super
+        end
+
+        def singleton_method_added(name)
+          @_rh_form_with_observed = true if name == :new || name == :allocate
+          super
+        end
+
+        def include(*mods)
+          @_rh_form_with_observed = true unless mods.empty?
+          super
+        end
+
+        def prepend(*mods)
+          @_rh_form_with_observed = true unless mods.empty?
+          super
+        end
+
+        def extend(*mods)
+          @_rh_form_with_observed = true unless mods.empty?
+          super
+        end
+      end
+
+      singleton_class.define_singleton_method(:include) do |*mods|
+        ActionView::Base.instance_variable_set(:@_rh_form_with_observed, true) unless mods.empty?
+        super(*mods)
+      end
+
+      singleton_class.define_singleton_method(:prepend) do |*mods|
+        ActionView::Base.instance_variable_set(:@_rh_form_with_observed, true) unless mods.empty?
+        super(*mods)
+      end
+    end
+  end
 end

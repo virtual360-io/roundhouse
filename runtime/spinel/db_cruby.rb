@@ -102,7 +102,7 @@ module Db
   # cap covers the lobsters sequence's per-iteration distinct-SQL
   # working set with room; a prepared stmt is ~KBs, so worst case is a
   # few MB per connection.
-  STMT_CACHE_CAP = 512
+  STMT_CACHE_CAP = 1024
   # Skip caching SQL strings with very large post-FROM tails (e.g., wide transient
   # `IN (...)` lists) or non-SELECT statements past this byte threshold so one-off
   # multi-kilobyte statements do not bloat per-connection C memory. Wide-table
@@ -112,7 +112,7 @@ module Db
   # by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
   STMT_CACHE_MAX_SQL_BYTES = 12_288
   STMT_CACHE_MAX_TOTAL_SQL_BYTES = 32_768
-  STMT_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+  STMT_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024
   STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
 
   class StmtHandle
@@ -574,6 +574,20 @@ module Db
     # takes the gem's defaults, which are the same flags minus URI.
     flags = SQLite3::Constants::Open::READWRITE | SQLite3::Constants::Open::CREATE
     flags |= SQLite3::Constants::Open::URI if path.start_with?("file:")
+    # Opt-in `NOMUTEX` (`ROUNDHOUSE_SQLITE_NOMUTEX=1`) avoids per-step/column/reset
+    # SQLite mutex locking (`pthread_mutex_lock`) when pooled connections are leased
+    # exclusively per thread (`Fiber[:db_owner] == Thread.current`). Default stays
+    # `FULLMUTEX` so helper threads sharing a handle inside a transaction remain safe.
+    if defined?(SQLite3::Constants::Open::NOMUTEX)
+      nomutex_env = ENV["ROUNDHOUSE_SQLITE_NOMUTEX"]
+      use_nomutex = if nomutex_env && !nomutex_env.empty?
+        v = nomutex_env.strip.downcase
+        v != "0" && v != "false" && v != "off"
+      else
+        false
+      end
+      flags |= SQLite3::Constants::Open::NOMUTEX if use_nomutex
+    end
     db = SQLite3::Database.new(path, flags: flags)
     db.results_as_hash = false
     # PINNED, not inherited. This lane reads `synchronous = NORMAL`
@@ -1993,11 +2007,11 @@ module Db
   # consumer wanting more rows promotes to a real re-executed
   # statement (rare). Enabled per-request by the dispatch; nil ⇒ off
   # (tests, scripts) with a single fiber-storage read of overhead.
-  QC_CAPTURE_ROWS = 1_024
-  QC_MAX_ENTRIES = 128
-  QC_MAX_CACHED_ROWS = 8_192
-  QC_MAX_ENTRY_BYTES = 262_144
-  QC_MAX_TOTAL_BYTES = 2 * 1024 * 1024
+  QC_CAPTURE_ROWS = 4_096
+  QC_MAX_ENTRIES = 1_024
+  QC_MAX_CACHED_ROWS = 32_768
+  QC_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+  QC_MAX_TOTAL_BYTES = 32 * 1024 * 1024
 
   def self.query_cache_begin
     # The partial replays stay registered: `uncached` and `exec_params`

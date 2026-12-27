@@ -115,11 +115,18 @@ class PerfMemoryStoreDirtyTzTest < ActiveSupport::TestCase
       orig_load.call(*a)
     end
     begin
-      # 1. Deeply-immutable Data -> ImmutableBox (zero Marshal, zero copy)
+      # 1. Deeply-immutable Data (including frozen stdlib Date) -> ImmutableBox (zero Marshal, zero copy)
       leaf = FrozenLeaf.new(id: 7, tag: "alpha".freeze, at: Time.utc(2026, 6, 1, 12, 0, 0).freeze)
       store.write("imm_data", leaf)
       hit = store.read("imm_data")
       assert hit.equal?(leaf), "expected zero-copy ImmutableBox hit for deeply-immutable Data"
+      date_bundle = MixedBundle.new(
+        leaves: [leaf].freeze,
+        dates: [Date.new(2026, 6, 1).freeze, Date.new(2026, 6, 2).freeze].freeze,
+        totals: { "ok".freeze => 42 }.freeze
+      )
+      store.write("imm_date_data", date_bundle)
+      assert store.read("imm_date_data").equal?(date_bundle), "expected frozen Date-bearing Data to be deeply immutable zero-copy"
       assert_equal 0, dumps
       assert_equal 0, loads
 

@@ -2599,6 +2599,16 @@ pub(crate) fn insert_framework_stubs(
         Symbol::from("render_yield"),
         fn_sig(vec![(Symbol::from("value"), Ty::Untyped)], Ty::Str),
     );
+    vh.class_methods.insert(
+        Symbol::from("render_yield_into"),
+        fn_sig(
+            vec![
+                (Symbol::from("io"), Ty::Str),
+                (Symbol::from("value"), Ty::Untyped),
+            ],
+            Ty::Nil,
+        ),
+    );
     // form_with macro-inline primitives (Wedge 1b-i). The inlined
     // form_with expansion calls these as small typed-scalar runtime
     // helpers rather than baking CSRF/_method bytes into every form
@@ -2723,6 +2733,10 @@ pub(crate) fn insert_framework_stubs(
     // Without this stub the zero-arg call stays `Ty::Var`, and the
     // lowered real-blog residual is no longer zero.
     let mut av_base = crate::analyze::ClassInfo::default();
+    av_base.class_methods.insert(
+        Symbol::from("_form_with_entry"),
+        fn_sig(vec![], Ty::Nil),
+    );
     av_base.instance_methods.insert(
         Symbol::from("form_with"),
         fn_sig(vec![], Ty::Nil),

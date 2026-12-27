@@ -160,13 +160,13 @@ class PerfBulkFetchTest < ActiveSupport::TestCase
     assert_equal({ g.id => 2 }, Item.select("SUM(points) AS count_all").group(:group_id).group_count)
 
     Db.with_connection do
-      # Default cache_size right-sized to -16384 (16 MiB) unless overridden via env
+      # Default cache_size is -16384 (16 MiB) unless overridden via env
       unless ENV["ROUNDHOUSE_SQLITE_CACHE_SIZE"]
         assert_equal(-16384, ActiveRecord::Base.connection.select_value("PRAGMA cache_size").to_i)
       end
 
       # Oversized single query (> QC_MAX_ENTRY_BYTES) does not pin huge rows in per-request QueryCache
-      huge_body = "Z" * 80_000
+      huge_body = "Z" * 1_100_000
       4.times { |k| Item.create!(group: g, title: "Huge#{k}", body: huge_body, points: k) }
       ActiveRecord::Base.cache do
         # Small query IS cached
@@ -174,11 +174,11 @@ class PerfBulkFetchTest < ActiveSupport::TestCase
         assert_equal [[i1.id]], Db._fetch_rows(small_sql)
         assert Fiber[:rh_qcache].key?(small_sql)
 
-        # Oversized query (> 256 KiB) executes cleanly and skips pinning in QueryCache
-        big_sql = "SELECT id, body FROM items WHERE length(body) > 50000"
+        # Oversized query (> 4 MiB) executes cleanly and skips pinning in QueryCache
+        big_sql = "SELECT id, body FROM items WHERE length(body) > 500000"
         big_rows = Db._fetch_rows(big_sql)
         assert_equal 4, big_rows.length
-        refute Fiber[:rh_qcache].key?(big_sql), "expected >256 KiB result to skip QueryCache retention"
+        refute Fiber[:rh_qcache].key?(big_sql), "expected >4 MiB result to skip QueryCache retention"
 
         # Numeric-only cached rows must return independent row Arrays on both capture and replay
         raw_num = [1]

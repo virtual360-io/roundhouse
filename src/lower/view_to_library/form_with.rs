@@ -136,8 +136,7 @@ fn form_with_entry(ctx: &ViewCtx) -> Option<Expr> {
             path: vec![Symbol::from("ActionView"), Symbol::from("Base")],
         },
     );
-    let instance = send(Some(base), "new", Vec::new(), None, false);
-    Some(send(Some(instance), "form_with", Vec::new(), None, false))
+    Some(send(Some(base), "_form_with_entry", Vec::new(), None, false))
 }
 
 /// `<%= form_with url: …, method: :delete, id: … %>` with NO block.
@@ -3014,7 +3013,7 @@ mod tests {
         let text = emitted_text(&out);
         // Rails slices `id` ahead of the `action` it adds (html_options_for_form_with).
         assert!(text.contains("<form\u{0} action="), "{text:?}");
-        assert!(text.contains("<form_with>"), "{text}");
+        assert!(text.contains("<_form_with_entry>"), "{text}");
         assert!(text.contains("method_override_input"), "{text}");
         assert!(text.contains("csrf_token_hidden_input"), "{text}");
     }

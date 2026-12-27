@@ -60,6 +60,17 @@ pub(super) fn apply(
         &builds_its_table,
         &custom_instantiate,
     );
+    let hydrate_all_models: HashSet<ClassId> = lcs
+        .iter()
+        .filter(|lc| {
+            lc.methods.iter().any(|m| {
+                m.receiver == MethodReceiver::Class
+                    && m.name.as_str() == "_hydrate_all"
+                    && m.name_span.is_synthetic()
+            })
+        })
+        .map(|lc| lc.name.clone())
+        .collect();
     for lc in lcs.iter_mut() {
         let keeps_the_row = builds_its_table.contains(&lc.name);
         let needs_runtime_guard = keeps_defaults.contains(&lc.name);
@@ -112,10 +123,17 @@ pub(super) fn apply(
         if let Some(ivars) = cow_ivars {
             instrument_cow_lazy_dirty_writers(lc, ivars);
         }
-        // Narrow unloaded-column guards and short-circuit nil temporal readers.
+        // Narrow unloaded-column guards, short-circuit nil temporal readers,
+        // and route folded multi-row `Db.prepare` + `while Db.step?` + `Model.from_stmt`
+        // loops through `Model._hydrate_all(sql)` (using bulk `Db._fetch_rows`).
         for method in &mut lc.methods {
             inline_unloaded_column_guard(&mut method.body);
             short_circuit_nil_temporal_reader(&mut method.body);
+            if !(method.receiver == MethodReceiver::Class
+                && matches!(method.name.as_str(), "_hydrate_all" | "_hydrate_all_fallback"))
+            {
+                rewrite_folded_multi_hydrate(&mut method.body, &hydrate_all_models);
+            }
         }
     }
 }
@@ -2382,4 +2400,179 @@ fn short_circuit_nil_temporal_reader(expr: &mut Expr) {
         return;
     }
     expr.node.for_each_child_mut(&mut short_circuit_nil_temporal_reader);
+}
+
+fn is_db_const(expr: &Expr) -> bool {
+    matches!(&*expr.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Db")
+}
+
+fn expr_mentions_var(expr: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*expr.node, ExprNode::Var { name: n, .. } if n == name);
+    if !found {
+        expr.node.for_each_child(&mut |child| {
+            if !found {
+                found = expr_mentions_var(child, name);
+            }
+        });
+    }
+    found
+}
+
+/// On CRuby, rewrite folded multi-row `Db.prepare(sql)` + `results = []` +
+/// `while Db.step?(stmt); results << Target.from_stmt(stmt); end` +
+/// `Db.finalize(stmt)` sequences (with no `Db.bind_*` calls) into
+/// `Target._hydrate_all(sql)` so unscoped `has_many` lazy readers and folded
+/// `where` queries hit bulk `Db._fetch_rows` + `_hydrate_from_row` (and Rubun's
+/// direct C SQLite hydrator).
+fn rewrite_folded_multi_hydrate(expr: &mut Expr, hydrate_all_models: &HashSet<ClassId>) {
+    expr.node
+        .for_each_child_mut(&mut |child| rewrite_folded_multi_hydrate(child, hydrate_all_models));
+    let ExprNode::Seq { exprs } = expr.node.as_mut() else { return };
+    let mut i = 0;
+    while i + 3 < exprs.len() {
+        let matched = (|| {
+            let ExprNode::Assign {
+                target: LValue::Var { name: stmt_var, .. },
+                value: prep_val,
+            } = &*exprs[i].node
+            else {
+                return None;
+            };
+            let ExprNode::Send {
+                recv: Some(prep_recv),
+                method: prep_method,
+                args: prep_args,
+                block: None,
+                ..
+            } = &*prep_val.node
+            else {
+                return None;
+            };
+            if !is_db_const(prep_recv) || prep_method.as_str() != "prepare" || prep_args.len() != 1 {
+                return None;
+            }
+            let ExprNode::Assign {
+                target: LValue::Var { id: res_id, name: res_var },
+                value: init_val,
+            } = &*exprs[i + 1].node
+            else {
+                return None;
+            };
+            if !matches!(&*init_val.node, ExprNode::Array { elements, .. } if elements.is_empty()) {
+                return None;
+            }
+            let ExprNode::While { cond, body, until_form: false } = &*exprs[i + 2].node else {
+                return None;
+            };
+            let ExprNode::Send {
+                recv: Some(step_recv),
+                method: step_method,
+                args: step_args,
+                block: None,
+                ..
+            } = &*cond.node
+            else {
+                return None;
+            };
+            if !is_db_const(step_recv)
+                || step_method.as_str() != "step?"
+                || step_args.len() != 1
+                || !matches!(&*step_args[0].node, ExprNode::Var { name, .. } if name == stmt_var)
+            {
+                return None;
+            }
+            let push_expr = match &*body.node {
+                ExprNode::Seq { exprs: body_exprs } if body_exprs.len() == 1 => &body_exprs[0],
+                _ => body,
+            };
+            let ExprNode::Send {
+                recv: Some(push_recv),
+                method: push_method,
+                args: push_args,
+                block: None,
+                ..
+            } = &*push_expr.node
+            else {
+                return None;
+            };
+            if push_method.as_str() != "<<"
+                || push_args.len() != 1
+                || !matches!(&*push_recv.node, ExprNode::Var { name, .. } if name == res_var)
+            {
+                return None;
+            }
+            let ExprNode::Send {
+                recv: Some(from_recv),
+                method: from_method,
+                args: from_args,
+                block: None,
+                ..
+            } = &*push_args[0].node
+            else {
+                return None;
+            };
+            if from_method.as_str() != "from_stmt"
+                || from_args.len() != 1
+                || !matches!(&*from_args[0].node, ExprNode::Var { name, .. } if name == stmt_var)
+            {
+                return None;
+            }
+            let ExprNode::Const { path: target_path } = &*from_recv.node else {
+                return None;
+            };
+            let target_id = ClassId(Symbol::from(
+                target_path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
+            ));
+            if !hydrate_all_models.contains(&target_id) {
+                return None;
+            }
+            let ExprNode::Send {
+                recv: Some(fin_recv),
+                method: fin_method,
+                args: fin_args,
+                block: None,
+                ..
+            } = &*exprs[i + 3].node
+            else {
+                return None;
+            };
+            if !is_db_const(fin_recv)
+                || fin_method.as_str() != "finalize"
+                || fin_args.len() != 1
+                || !matches!(&*fin_args[0].node, ExprNode::Var { name, .. } if name == stmt_var)
+            {
+                return None;
+            }
+            if exprs[i + 4..].iter().any(|e| expr_mentions_var(e, stmt_var)) {
+                return None;
+            }
+            Some((prep_args[0].clone(), target_path.clone(), *res_id, res_var.clone()))
+        })();
+        if let Some((sql_expr, target_path, res_id, res_var)) = matched {
+            let s = Span::synthetic();
+            let hydrate_call = Expr::new(
+                s,
+                ExprNode::Send {
+                    recv: Some(Expr::new(s, ExprNode::Const { path: target_path })),
+                    method: Symbol::from("_hydrate_all"),
+                    args: vec![sql_expr],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            let assign = Expr::new(
+                s,
+                ExprNode::Assign {
+                    target: LValue::Var { id: res_id, name: res_var },
+                    value: hydrate_call,
+                },
+            );
+            // Always keep any trailing `res_var` expression (`exprs[i + 4]`):
+            // assigning preserves `res_var` for enclosing scopes while the
+            // trailing read avoids Ruby `-wc` "assigned but unused variable"
+            // warnings when `res_var` is the tail return value.
+            exprs.splice(i..=i + 3, [assign]);
+        }
+        i += 1;
+    }
 }

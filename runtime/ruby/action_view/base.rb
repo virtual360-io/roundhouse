@@ -12,6 +12,10 @@
 # double them.
 module ActionView
   class Base
+    def self._form_with_entry
+      new.form_with
+    end
+
     def form_with
       nil
     end

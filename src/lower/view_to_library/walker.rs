@@ -1068,6 +1068,9 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     // parameter (the rendered inner-view string); `yield :slot` is
     // a slot lookup against the content_for store.
     if let ExprNode::Yield { args: ya } = &*inner.node {
+        if let Some(into_call) = super::partial::emit_yield_into(ya, ctx) {
+            return vec![into_call];
+        }
         return vec![accumulator_append_call(emit_yield(ya, ctx), ctx)];
     }
 

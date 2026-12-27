@@ -1306,6 +1306,32 @@ fn record_slot(ctx: &ViewCtx, module_camel: &str, stem: &str, record: Expr) -> E
 /// Bare yield uses the inferred view arg (`body` for layouts).
 /// Outside of layouts, bare yield is malformed Rails ERB anyway —
 /// we still emit a Var read against whatever the inferred arg was.
+/// Statement-position `<%= yield %>` streaming directly into `ctx.accumulator`
+/// on CRuby (`lazy_layout_body()`), avoiding intermediate String allocation
+/// when the layout body is a streaming lambda `->(io = nil) { ... }`.
+pub(super) fn emit_yield_into(args: &[Expr], ctx: &ViewCtx) -> Option<Expr> {
+    if !super::lazy_layout_body() {
+        return None;
+    }
+    if let Some(first) = args.first() {
+        if let ExprNode::Lit { value: Literal::Sym { .. } } = &*first.node {
+            return None;
+        }
+    }
+    let body_var = if !ctx.record_carries_yield && ctx.locals.iter().any(|l| l == super::YIELD_BODY) {
+        var_ref(Symbol::from(super::YIELD_BODY))
+    } else if !ctx.arg_name.is_empty() && !ctx.record_carries_yield {
+        return None;
+    } else {
+        let local_name = if ctx.arg_name.is_empty() { "body" } else { ctx.arg_name.as_str() };
+        var_ref(Symbol::from(local_name))
+    };
+    Some(view_helpers_call(
+        "render_yield_into",
+        vec![var_ref(Symbol::from(ctx.accumulator.as_str())), body_var],
+    ))
+}
+
 pub(super) fn emit_yield(args: &[Expr], ctx: &ViewCtx) -> Expr {
     if let Some(first) = args.first() {
         if let ExprNode::Lit { value: Literal::Sym { value } } = &*first.node {
@@ -1691,7 +1717,29 @@ pub(super) fn emit_layout_block(
             accumulator: cap_io.clone(),
             ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))
         };
-        let mut inner = vec![super::assign_accumulator_string_new(&cap_io)];
+        let mut inner = vec![Expr::new(
+            Span::synthetic(),
+            ExprNode::OpAssign {
+                target: crate::expr::LValue::Var {
+                    id: crate::ident::VarId(0),
+                    name: Symbol::from(cap_io.clone()),
+                },
+                op: crate::expr::OpAssignOp::OrOr,
+                value: Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Const { path: vec![Symbol::from("String")] },
+                        )),
+                        method: Symbol::from("new"),
+                        args: vec![],
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+            },
+        )];
         inner.extend(super::walker::walk_body(body, &cap_ctx));
         inner.push(var_ref(Symbol::from(cap_io.clone())));
         let lambda = Expr::new(
@@ -1699,9 +1747,12 @@ pub(super) fn emit_layout_block(
             ExprNode::Lambda {
                 params: Vec::new(),
                 rest_param: None,
-                extra_params: Vec::new(),
+                extra_params: vec![crate::dialect::Param::with_default(
+                    Symbol::from(cap_io),
+                    nil_lit(),
+                )],
                 block_param: None,
-                block_locals: vec![Symbol::from(cap_io)],
+                block_locals: Vec::new(),
                 body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: inner }),
                 block_style: crate::expr::BlockStyle::Brace,
             },

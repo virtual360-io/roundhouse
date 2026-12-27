@@ -716,8 +716,11 @@ module Rails
         return ImmutableBox.new(value, value.size)
       end
       if value.instance_of?(String)
-        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods.empty?
+        if value.instance_variables.empty? && value.singleton_methods.empty?
+          return value.frozen? ? value : value.dup.freeze
+        end
       elsif plain_safe_string?(value)
+        return value if value.frozen?
         copy = ::SafeString.new(::String.new(value))
         copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
         return copy.freeze
@@ -810,8 +813,9 @@ module Rails
       return false unless klass.instance_method(:initialize).owner == ::Data
       return false unless klass.respond_to?(:new)
       m = klass.method(:new)
+      raw_loc = m.respond_to?(:__rubun_orig_source_location) ? m.__rubun_orig_source_location : m.source_location
       m.original_name == :new &&
-        m.source_location.nil? &&
+        raw_loc.nil? &&
         m.owner == klass.singleton_class &&
         m.parameters == DATA_NEW_PARAMS
     rescue NameError

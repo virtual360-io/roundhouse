@@ -352,7 +352,7 @@ Db.with_connection do
   check("journal_mode=WAL", c.execute("PRAGMA journal_mode")[0][0].to_s.downcase == "wal")
   check("synchronous=NORMAL", c.execute("PRAGMA synchronous")[0][0] == 1)
   check("cache_size=-16384", c.execute("PRAGMA cache_size")[0][0] == -16384)
-  check("mmap_size=256MiB", c.execute("PRAGMA mmap_size")[0][0] == 268435456)
+  check("mmap_size=268435456", c.execute("PRAGMA mmap_size")[0][0] == 268435456)
 end
 "#,
     );
