@@ -17,6 +17,67 @@ module ActiveRecord
   class Base
     EMPTY_SCHEMA_SYMBOLS = [].freeze
     EMPTY_SCHEMA_HASH = {}.freeze
+    RH_BATCH_PEERS_MAX = 512
+    RH_SINGLE_ALIAS_IVARS = true
+    RH_PEER_MISS = Object.new.freeze
+
+    def _rh_set_batch_peers(peers)
+      @__rh_batch_peers = peers
+    end
+
+    def self._rh_peer_batch_lookup(rec, peers, assoc, key)
+      return RH_PEER_MISS unless defined?(::Db) && ::Db.respond_to?(:write_generation)
+      return RH_PEER_MISS unless ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
+      return RH_PEER_MISS if ::Db.respond_to?(:_current_scopes) && !::Db._current_scopes.nil?
+      wgen = ::Db.write_generation
+      in_snap = ::Db.respond_to?(:in_read_snapshot?) && ::Db.in_read_snapshot?
+      dv = in_snap ? nil : (::Db.respond_to?(:current_data_version) ? ::Db.current_data_version : nil)
+      batches = Fiber[:__rh_peer_batches]
+      if !batches.nil? && Fiber[:__rh_peer_batches_wgen] == wgen && (in_snap || Fiber[:__rh_peer_batches_dv] == dv)
+        pmap = batches[peers]
+        if !pmap.nil? && (amap = pmap[assoc])
+          return amap.key?(key) ? amap[key] : RH_PEER_MISS
+        end
+      end
+      return RH_PEER_MISS unless peers.is_a?(::Array)
+      n = peers.length
+      return RH_PEER_MISS if n < 2 || n > RH_BATCH_PEERS_MAX
+      return RH_PEER_MISS if rec.new_record?
+      batch_m = :"_preload_batch_#{assoc}"
+      return RH_PEER_MISS unless respond_to?(batch_m)
+      loaded_iv = :"@#{assoc}_loaded"
+      eligible = []
+      i = 0
+      while i < n
+        p = peers[i]
+        eligible << p if p.instance_of?(self) && !p.new_record? && !p.instance_variable_get(loaded_iv) && !p.instance_variable_get(:@__unloaded_columns)
+        i += 1
+      end
+      return RH_PEER_MISS if eligible.length < 2
+      amap = {}
+      public_send(batch_m, eligible, amap)
+      batches = Fiber[:__rh_peer_batches]
+      if batches.nil? || Fiber[:__rh_peer_batches_wgen] != wgen || (!in_snap && Fiber[:__rh_peer_batches_dv] != dv)
+        batches = {}.compare_by_identity
+        Fiber[:__rh_peer_batches] = batches
+        Fiber[:__rh_peer_batches_wgen] = wgen
+        Fiber[:__rh_peer_batches_dv] = dv
+      end
+      (batches[peers] ||= {})[assoc] = amap
+      amap.key?(key) ? amap[key] : RH_PEER_MISS
+    end
+
+    def self.clear_query_caches_for_current_thread
+      if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
+        if ::Db.respond_to?(:empty_query_cache)
+          ::Db.empty_query_cache
+        else
+          ::Db.query_cache_end
+          ::Db.query_cache_begin
+        end
+      end
+      nil
+    end
     DIRTY_UNSET = Object.new.freeze unless const_defined?(:DIRTY_UNSET, false)
 
     def will_save_change_to_attribute?(name, from: DIRTY_UNSET, to: DIRTY_UNSET)
@@ -1074,7 +1135,7 @@ module ActiveRecord
           if api_writers && (writer = api_writers[col_name])
             declared_ops << [idx, writer, col_type].freeze
           end
-          alias_ops << [idx, col_name.freeze, col_type].freeze
+          alias_ops << [idx, -col_name, col_type].freeze
         end
       end
       missing = nil
@@ -1192,7 +1253,11 @@ module ActiveRecord
             lines << "  #{target} = raw[#{idx}]\n"
           end
         end
-        unless alias_ops.empty?
+        if alias_ops.length == 1
+          aop = alias_ops[0]
+          lines << "  @__rh_alias0_key = alias_names[0]\n"
+          lines << "  @__rh_alias0_val = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[0])\n"
+        elsif !alias_ops.empty?
           lines << "  aliases = {}\n"
           alias_ops.each_with_index do |aop, j|
             lines << "  aliases[alias_names[#{j}]] = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[#{j}])\n"
@@ -1231,6 +1296,13 @@ module ActiveRecord
         lines << "  while i < n\n"
         lines << "    out[i] = allocate.#{inst_name}(rows[i], cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
         lines << "    i += 1\n"
+        lines << "  end\n"
+        lines << "  if n >= 2 && n <= ::ActiveRecord::Base::RH_BATCH_PEERS_MAX\n"
+        lines << "    i = 0\n"
+        lines << "    while i < n\n"
+        lines << "      out[i]._rh_set_batch_peers(out)\n"
+        lines << "      i += 1\n"
+        lines << "    end\n"
         lines << "  end\n"
         lines << "  out\n"
         lines << "end\n"
@@ -1311,15 +1383,21 @@ module ActiveRecord
         i += 1
       end
       if alias_ops
-        aliases = {}
-        j = 0
-        m = alias_ops.length
-        while j < m
-          aop = alias_ops[j]
-          aliases[aop[1]] = ::Db._row_value(raw[aop[0]], aop[2])
-          j += 1
+        if alias_ops.length == 1
+          aop = alias_ops[0]
+          rec.instance_variable_set(:@__rh_alias0_key, aop[1])
+          rec.instance_variable_set(:@__rh_alias0_val, ::Db._row_value(raw[aop[0]], aop[2]))
+        else
+          aliases = {}
+          j = 0
+          m = alias_ops.length
+          while j < m
+            aop = alias_ops[j]
+            aliases[aop[1]] = ::Db._row_value(raw[aop[0]], aop[2])
+            j += 1
+          end
+          rec.instance_variable_set(:@__selected_aliases, aliases)
         end
-        rec.instance_variable_set(:@__selected_aliases, aliases)
       end
       if declared_ops
         coerced = true
@@ -1380,6 +1458,13 @@ module ActiveRecord
               while i < n
                 records[i] = _rh_hydrate_selected_instance(plan, rows[i], cols, true)
                 i += 1
+              end
+              if n >= 2 && n <= RH_BATCH_PEERS_MAX
+                i = 0
+                while i < n
+                  records[i]._rh_set_batch_peers(records)
+                  i += 1
+                end
               end
             end
           end
@@ -2191,6 +2276,8 @@ module ActiveRecord
       @__unloaded_columns = missing
 
       @__selected_aliases = nil
+      @__rh_alias0_key = nil
+      @__rh_alias0_val = nil
       row.each_key do |k|
         unless col_set.key?(k)
           @__selected_aliases = row
@@ -2202,20 +2289,26 @@ module ActiveRecord
 
     def _note_reloaded
       @__selected_aliases = nil
+      @__rh_alias0_key = nil
+      @__rh_alias0_val = nil
+      @__rh_batch_peers = nil
       super
     end
 
     def has_attribute?(name)
       return true if super
+      key = name.is_a?(Symbol) ? name.name : name.to_s
+      return true if @__rh_alias0_key == key
       selected = @__selected_aliases
       return false if selected.nil?
-      selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)
+      selected.key?(key)
     end
 
     def respond_to?(name, include_all = false)
       if self.class.respond_to?(:_rh_selected_alias_reader?)
         key = name.is_a?(Symbol) ? name.name : name.to_s
         if self.class._rh_selected_alias_reader?(key)
+          return true if @__rh_alias0_key == key
           selected = @__selected_aliases
           return !selected.nil? && selected.key?(key)
         end
@@ -2225,9 +2318,10 @@ module ActiveRecord
 
     def method_missing(name, *args, &block)
       if args.empty? && block.nil?
+        key = name.is_a?(Symbol) ? name.name : name.to_s
+        return @__rh_alias0_val if @__rh_alias0_key == key
         selected = @__selected_aliases
         unless selected.nil?
-          key = name.is_a?(Symbol) ? name.name : name.to_s
           return selected[key] if selected.key?(key)
         end
       end
@@ -2235,8 +2329,10 @@ module ActiveRecord
     end
 
     def respond_to_missing?(name, include_private = false)
+      key = name.is_a?(Symbol) ? name.name : name.to_s
+      return true if @__rh_alias0_key == key
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)) || super
+      (!selected.nil? && selected.key?(key)) || super
     end
   end
   Base.prepend(DynamicSelectedAliases)
@@ -2688,9 +2784,23 @@ if defined?(ActiveSupport)
     RH_NO_CANON_UTC = Object.new.freeze
     RH_THREAD_TZ_MUTEX = Mutex.new
     @__rh_thread_tz_depth = 0
+    @__rh_utc_alias_tz_count = 0
     @__rh_canon_utc_zone = (
       (dz = DEFAULT_ZONE[0]) && dz.respond_to?(:name) && dz.name == "UTC"
     ) ? dz : RH_NO_CANON_UTC
+
+    def self._rh_canonical_utc_now?
+      @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone)
+    end
+
+    def self._rh_tag_time_zone(t, zname, is_utc = nil)
+      RH_TIME_ZONES[t] = zname
+      name_str = zname.is_a?(String) ? zname : zname.name
+      if name_str != "UTC" && (is_utc.nil? ? ActiveSupport::JSON.utc_zone_name?(name_str) : is_utc)
+        @__rh_utc_alias_tz_count += 1
+      end
+      zname
+    end
 
     def self.retain_time_zone_name(name)
       s = name.to_s
@@ -2794,21 +2904,22 @@ if defined?(ActiveSupport)
       if is_utc
         if zname == "UTC"
           return t.getutc if t.utc? && t.frozen?
-          existing = RH_TIME_ZONES[t]
+          return t if t.utc? && !t.frozen? && @__rh_utc_alias_tz_count == 0
+          existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
           return t if t.utc? && !t.frozen? && existing.nil?
           res = t.getutc
           RH_TIME_ZONES.delete(res) unless existing.nil?
           return res
         else
-          existing = RH_TIME_ZONES[t]
+          existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
           return t if t.utc? && !t.frozen? && time_zone_name_match?(existing, zname)
           res = t.getutc
-          RH_TIME_ZONES[res] = zname
+          _rh_tag_time_zone(res, zname, true)
           return res
         end
       end
       off = zone.respond_to?(:_rh_offset_at) ? zone._rh_offset_at(t.to_i) : zone.offset_at(t.to_i)
-      existing = RH_TIME_ZONES[t]
+      existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
       if time_zone_name_match?(existing, zname) && t.utc_offset == off
         return t unless t.frozen?
         res = t.dup
@@ -2824,13 +2935,13 @@ if defined?(ActiveSupport)
       return nil if t.nil?
       if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
@@ -2838,13 +2949,13 @@ if defined?(ActiveSupport)
     def self.present(t)
       if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+        return t if @__rh_utc_alias_tz_count == 0 || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
@@ -2869,7 +2980,8 @@ if defined?(ActiveSupport)
       end
       return t.getlocal if resolved.nil?
       if req_name == "UTC" && ActiveSupport::JSON.utc_zone_name?(resolved.name)
-        existing = RH_TIME_ZONES[t]
+        return t if t.utc? && !t.frozen? && @__rh_utc_alias_tz_count == 0
+        existing = (!t.utc? || @__rh_utc_alias_tz_count > 0) ? RH_TIME_ZONES[t] : nil
         return t if t.utc? && !t.frozen? && existing.nil?
         res = t.getutc
         RH_TIME_ZONES.delete(res) unless existing.nil?
@@ -2894,6 +3006,7 @@ if defined?(ActiveSupport)
     end
 
     def self.stored_zone_for_time(t)
+      return nil if t.utc? && @__rh_utc_alias_tz_count == 0
       z = RH_TIME_ZONES[t]
       return nil if z.nil?
       if t.utc?
@@ -3040,7 +3153,7 @@ if defined?(ActiveSupport)
         res = super
         zname = instance_variable_defined?(:@name) ? instance_variable_get(:@name) : nil
         if res.is_a?(Time) && zname && zname != "UTC"
-          ActiveSupport::RH_TIME_ZONES[res] = ActiveSupport.retain_time_zone_name(zname)
+          ActiveSupport._rh_tag_time_zone(res, ActiveSupport.retain_time_zone_name(zname))
         end
         res
       end
@@ -3614,8 +3727,12 @@ module ActiveRecord
   class Connection
     def clear_query_cache
       if defined?(::Db) && ::Db.respond_to?(:query_cache_enabled?) && ::Db.query_cache_enabled?
-        ::Db.query_cache_end
-        ::Db.query_cache_begin
+        if ::Db.respond_to?(:empty_query_cache)
+          ::Db.empty_query_cache
+        else
+          ::Db.query_cache_end
+          ::Db.query_cache_begin
+        end
       end
       nil
     end

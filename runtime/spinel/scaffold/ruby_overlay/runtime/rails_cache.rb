@@ -693,7 +693,7 @@ module Rails
       encoded
     end
 
-    FAST_PATH_MAX_NODES = 250_000
+    FAST_PATH_MAX_NODES = 2_000_000
 
     # Entry = [encoded_value, expires_at_or_nil, version_or_nil, estimated_bytes].
     # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
@@ -728,9 +728,12 @@ module Rails
         if plain_time?(value)
           return ImmutableBox.new(value, 64) if value.frozen?
           copy = value.dup
-          if defined?(ActiveSupport::RH_TIME_ZONES)
+          if defined?(ActiveSupport::RH_TIME_ZONES) &&
+             (!value.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
             rz = ActiveSupport::RH_TIME_ZONES[value]
-            ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+            if !rz.nil?
+              ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(copy, rz) : (ActiveSupport::RH_TIME_ZONES[copy] = rz)
+            end
           end
           return CopyBox.new(copy, nil, 64)
         end
@@ -1000,9 +1003,12 @@ module Rails
       return memo[val] if memo.key?(val)
       if val.instance_of?(Time)
         copy = val.frozen? ? val : val.dup
-        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES)
+        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES) &&
+           (!val.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
           rz = ActiveSupport::RH_TIME_ZONES[val]
-          ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+          if !rz.nil?
+            ActiveSupport.respond_to?(:_rh_tag_time_zone) ? ActiveSupport._rh_tag_time_zone(copy, rz) : (ActiveSupport::RH_TIME_ZONES[copy] = rz)
+          end
         end
         memo[val] = copy
         return copy

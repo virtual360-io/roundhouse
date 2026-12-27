@@ -2745,14 +2745,26 @@ module ActiveSupport
   # under `:__current_attrs_*`) after each request and around each test.
   def self.reset_current_attributes!
     thread = Thread.current
-    thread.keys.each do |key|
-      next unless key.to_s.start_with?("__current_attrs_")
-      instance = thread[key]
-      if instance.respond_to?(:reset)
-        instance.reset
-      else
-        thread[key] = nil
+    cache = (@__rh_ca_key_cache ||= {})
+    keys = thread.keys
+    i = 0
+    n = keys.length
+    while i < n
+      key = keys[i]
+      is_ca = cache[key]
+      if is_ca.nil?
+        is_ca = key.name.start_with?("__current_attrs_")
+        cache[key] = is_ca if cache.size < 256
       end
+      if is_ca
+        instance = thread[key]
+        if instance.respond_to?(:reset)
+          instance.reset
+        else
+          thread[key] = nil
+        end
+      end
+      i += 1
     end
     nil
   end

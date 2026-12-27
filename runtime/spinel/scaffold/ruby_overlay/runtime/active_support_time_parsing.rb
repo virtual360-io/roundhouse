@@ -168,10 +168,587 @@ module ActiveSupport
   #
   # `parse_db_time` above already lands the instant in the app's zone,
   # so `xmlschema(3)` is the whole formatting rule.
-  def self.json_time(str)
-    t = parse_db_time(str)
+  # Zero-Time ASCII byte formatter for canonical SQLite UTC timestamps
+  # (`YYYY-MM-DD[ T]HH:MM:SS[.f+]`). Returns `nil` when `raw` is non-canonical
+  # or `digits > 6` so callers fall back to `parse_db_time` + `iso8601`.
+  def self._rh_format_canonical_db_utc_iso8601(raw, digits)
+    return nil unless raw.is_a?(String) && raw.ascii_only?
+    n = raw.bytesize
+    return nil if n < 19 || (n != 19 && (n < 21 || raw.getbyte(19) != 46))
+    return nil unless raw.getbyte(4) == 45 && raw.getbyte(7) == 45 &&
+                      raw.getbyte(13) == 58 && raw.getbyte(16) == 58
+    sep = raw.getbyte(10)
+    return nil unless sep == 32 || sep == 84
+
+    y0 = raw.getbyte(0) - 48
+    y1 = raw.getbyte(1) - 48
+    y2 = raw.getbyte(2) - 48
+    y3 = raw.getbyte(3) - 48
+    mo0 = raw.getbyte(5) - 48
+    mo1 = raw.getbyte(6) - 48
+    d0 = raw.getbyte(8) - 48
+    d1 = raw.getbyte(9) - 48
+    h0 = raw.getbyte(11) - 48
+    h1 = raw.getbyte(12) - 48
+    mi0 = raw.getbyte(14) - 48
+    mi1 = raw.getbyte(15) - 48
+    s0 = raw.getbyte(17) - 48
+    s1 = raw.getbyte(18) - 48
+    return nil if y0 < 0 || y0 > 9 || y1 < 0 || y1 > 9 || y2 < 0 || y2 > 9 || y3 < 0 || y3 > 9 ||
+                  mo0 < 0 || mo0 > 9 || mo1 < 0 || mo1 > 9 || d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 ||
+                  h0 < 0 || h0 > 9 || h1 < 0 || h1 > 9 || mi0 < 0 || mi0 > 9 || mi1 < 0 || mi1 > 9 ||
+                  s0 < 0 || s0 > 9 || s1 < 0 || s1 > 9
+    mo = mo0 * 10 + mo1
+    day = d0 * 10 + d1
+    hr = h0 * 10 + h1
+    mn = mi0 * 10 + mi1
+    sc = s0 * 10 + s1
+    return nil if mo < 1 || mo > 12 || day < 1 || day > 31 || hr > 23 || mn > 59 || sc > 59
+    if day > 28
+      year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+      max_day = case mo
+                when 2 then ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28
+                when 4, 6, 9, 11 then 30
+                else 31
+                end
+      return nil if day > max_day
+    end
+    if n > 19
+      i = 20
+      while i < n
+        dig = raw.getbyte(i) - 48
+        return nil if dig < 0 || dig > 9
+        i += 1
+      end
+    end
+
+    if digits <= 0
+      out = raw.byteslice(0, 19)
+      out.setbyte(10, 84)
+      out << "Z"
+      return out
+    end
+    return nil if digits > 6
+    out = raw.byteslice(0, 19)
+    out.setbyte(10, 84)
+    out << "."
+    avail = n > 20 ? (n - 20) : 0
+    if avail >= digits
+      out << raw.byteslice(20, digits)
+    else
+      out << raw.byteslice(20, avail) if avail > 0
+      out << ("0" * (digits - avail))
+    end
+    out << "Z"
+    out
+  end
+
+  # Zero-Time UTC ISO-8601 formatter when the caller explicitly requests `.utc.iso8601(digits)`
+  # (independent of `Time.zone`).
+  def self._raw_db_time_utc_iso8601(raw, digits = 0)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    d = digits.to_i
+    if raw.is_a?(String) && d <= 6
+      fast = _rh_format_canonical_db_utc_iso8601(raw, d)
+      return fast unless fast.nil?
+    end
+    t = raw.is_a?(Time) ? raw.getutc : parse_db_time(raw.to_s)&.getutc
+    return nil if t.nil?
+    d > 0 ? t.iso8601(d) : t.iso8601
+  end
+
+  # Zero-Time ISO-8601 formatter for DB timestamps in the active zone (fast path
+  # when the active zone is canonical UTC and `@__rh_thread_tz_depth == 0`).
+  def self._raw_db_time_to_iso8601(raw, digits = 0)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    d = digits.to_i
+    if raw.is_a?(String) && d <= 6 && respond_to?(:_rh_canonical_utc_now?) && _rh_canonical_utc_now?
+      fast = _rh_format_canonical_db_utc_iso8601(raw, d)
+      return fast unless fast.nil?
+    end
+    t = raw.is_a?(Time) ? ActiveSupport.present_db(raw) : parse_db_time(raw.to_s)
+    return nil if t.nil?
+    d > 0 ? t.iso8601(d) : t.iso8601
+  end
+
+  # Zero-Time Rails JSON timestamp formatter (`xmlschema(3)`).
+  def self._raw_db_time_to_json(raw)
+    return nil if raw.nil? || (raw.is_a?(String) && raw.empty?)
+    if raw.is_a?(String) && respond_to?(:_rh_canonical_utc_now?) && _rh_canonical_utc_now?
+      fast = _rh_format_canonical_db_utc_iso8601(raw, 3)
+      return fast unless fast.nil?
+    end
+    t = raw.is_a?(Time) ? ActiveSupport.present_db(raw) : parse_db_time(raw.to_s)
     return nil if t.nil?
     t.xmlschema(3)
+  end
+
+  # Zero-Enumerator scan for the first non-blank line of `text`, matching
+  # `text.to_s.each_line.map(&:strip).find(&:present?)` (when `stripped == true`)
+  # or `text.to_s.each_line.find { |l| l.strip.present? }` (when `stripped == false`).
+  def self._rh_first_present_line(text, stripped = true)
+    s = text.is_a?(String) ? text : text.to_s
+    len = s.bytesize
+    return nil if len == 0
+    pos = 0
+    while pos < len
+      nl = s.byteindex("\n", pos)
+      end_pos = nl.nil? ? len : (nl + 1)
+      seg_len = end_pos - pos
+      # Fast ASCII check: scan for any non-ASCII-whitespace byte in [pos, end_pos).
+      i = pos
+      has_non_ws = false
+      non_ascii = false
+      while i < end_pos
+        b = s.getbyte(i)
+        if b > 32
+          if b < 128
+            has_non_ws = true
+            break
+          else
+            non_ascii = true
+            break
+          end
+        elsif b != 32 && b != 9 && b != 10 && b != 13 && b != 11 && b != 12 && b != 0
+          has_non_ws = true
+          break
+        end
+        i += 1
+      end
+      if has_non_ws
+        line = s.byteslice(pos, seg_len)
+        return stripped ? line.strip : line
+      elsif non_ascii
+        line = s.byteslice(pos, seg_len)
+        st = line.strip
+        if ActiveSupport.present?(st)
+          return stripped ? st : line
+        end
+      end
+      pos = end_pos
+    end
+    nil
+  end
+
+  # Single-pass tokenizer for `text.to_s.split(sep).map { |x| x.strip.downcase }.reject(&:blank?).uniq`,
+  # interning normalized ASCII tokens per thread to avoid per-row allocations.
+  RH_TOKEN_INTERN_CAP = 4096
+
+  def self._rh_split_normalized_uniq(text, sep = ",")
+    s = text.is_a?(String) ? text : text.to_s
+    return [] if s.empty?
+    return s.split(sep).map { |t| t.strip.downcase }.reject { |t| ActiveSupport.blank?(t) }.uniq unless sep.bytesize == 1 && sep != " " && s.ascii_only?
+    sep_byte = sep.getbyte(0)
+    intern = Thread.current.thread_variable_get(:rh_split_tokens)
+    if intern.nil?
+      intern = {}
+      Thread.current.thread_variable_set(:rh_split_tokens, intern)
+    end
+    out = []
+    seen = {}
+    len = s.bytesize
+    pos = 0
+    while pos <= len
+      nxt = s.byteindex(sep, pos)
+      seg_end = nxt.nil? ? len : nxt
+      a = pos
+      b = seg_end
+      while a < b
+        c = s.getbyte(a)
+        break unless c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 || c == 0
+        a += 1
+      end
+      while b > a
+        c = s.getbyte(b - 1)
+        break unless c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 || c == 0
+        b -= 1
+      end
+      if b > a
+        raw_tok = s.byteslice(a, b - a)
+        hit = intern[raw_tok]
+        if hit.nil?
+          norm = raw_tok.downcase
+          if !norm.empty?
+            intern.clear if intern.size >= RH_TOKEN_INTERN_CAP
+            hit = -norm
+            intern[-raw_tok] = hit
+          end
+        end
+        if !hit.nil? && !seen.key?(hit)
+          seen[hit] = true
+          out << hit.dup
+        end
+      end
+      break if nxt.nil?
+      pos = nxt + 1
+    end
+    out
+  end
+
+  # Prefiltered regex scan for constant regexps with statically required
+  # literal substrings. Avoids `Enumerator` allocation when `full_match` is
+  # true (`to_enum(:scan, re).map { Regexp.last_match[0] }`) and skips Onigmo
+  # altogether via C `String#include?` when the required substring is absent.
+  def self._rh_scan_prefiltered(text, re, exact_lit, ci_re, full_match)
+    s = text.is_a?(String) ? text : text.to_s
+    return [] if s.empty?
+    return [] if exact_lit && !s.include?(exact_lit)
+    return [] if ci_re && !ci_re.match?(s)
+    return s.scan(re) unless full_match
+    out = []
+    pos = 0
+    while (m = re.match(s, pos))
+      out << m[0]
+      nxt = m.end(0)
+      pos = nxt > pos ? nxt : (pos + 1)
+    end
+    out
+  end
+
+  RH_PURE_MEMO_MISS = ::Object.new.freeze
+  RH_PURE_MEMO_CAP = 512
+  RH_PURE_MEMO_MAX_ARGS = 4
+  RH_PURE_MEMO_MAX_ARG_BYTES = 1_024
+  RH_PURE_MEMO_MAX_TOTAL_BYTES = 1_024
+  RH_PURE_MEMO_EMPTY_MAX_BYTES = 128
+
+  # Look up a pure class-method call in `Fiber[:__rh_pure_memo]`.
+  # Returns `RH_PURE_MEMO_MISS` on miss, unmaterialized sentinel (`true`),
+  # missing tag sub-table, or args outside the cheap memo budget — doing
+  # zero Array allocations and zero SipHash work on the miss/skip paths.
+  # Deep-copy supported mutable values for pure-memo isolation so callers
+  # mutating returned Strings/Arrays/Hashes cannot corrupt cached entries.
+  # Returns `RH_PURE_MEMO_MISS` if `val` contains an uncopyable mutable object.
+  def self._rh_pure_memo_clone(val, seen = nil)
+    return val if val.nil? || val.equal?(true) || val.equal?(false) ||
+                  val.instance_of?(::Integer) || val.instance_of?(::Float) || val.instance_of?(::Symbol)
+    if val.instance_of?(::String)
+      return val if val.frozen?
+      return seen[val] if seen && seen.key?(val)
+      copy = val.dup
+      seen[val] = copy if seen
+      return copy
+    end
+    if val.instance_of?(::Array)
+      if seen && seen.key?(val)
+        return seen[val]
+      end
+      seen ||= {}.compare_by_identity
+      out = ::Array.new(val.length)
+      seen[val] = out
+      i = 0
+      n = val.length
+      while i < n
+        c = _rh_pure_memo_clone(val[i], seen)
+        return RH_PURE_MEMO_MISS if c.equal?(RH_PURE_MEMO_MISS)
+        out[i] = c
+        i += 1
+      end
+      return val.frozen? ? out.freeze : out
+    end
+    if val.instance_of?(::Hash)
+      return RH_PURE_MEMO_MISS unless val.default_proc.nil?
+      if seen && seen.key?(val)
+        return seen[val]
+      end
+      seen ||= {}.compare_by_identity
+      out = {}
+      seen[val] = out
+      unless val.default.nil?
+        cd = _rh_pure_memo_clone(val.default, seen)
+        return RH_PURE_MEMO_MISS if cd.equal?(RH_PURE_MEMO_MISS)
+        out.default = cd
+      end
+      val.each do |k, v|
+        ck = _rh_pure_memo_clone(k, seen)
+        cv = _rh_pure_memo_clone(v, seen)
+        return RH_PURE_MEMO_MISS if ck.equal?(RH_PURE_MEMO_MISS) || cv.equal?(RH_PURE_MEMO_MISS)
+        out[ck] = cv
+      end
+      return val.frozen? ? out.freeze : out
+    end
+    return val if defined?(::Data) && val.is_a?(::Data) && val.frozen?
+    RH_PURE_MEMO_MISS
+  end
+
+  def self._rh_pure_memo_get(memo, tag, args)
+    return RH_PURE_MEMO_MISS if memo.equal?(true)
+    sub = memo[tag]
+    return RH_PURE_MEMO_MISS if sub.nil?
+    if !args.instance_of?(::Array)
+      unless args.nil? || (args.instance_of?(::String) && args.bytesize <= RH_PURE_MEMO_MAX_TOTAL_BYTES)
+        return RH_PURE_MEMO_MISS
+      end
+      hit = sub.fetch(args, RH_PURE_MEMO_MISS)
+      return RH_PURE_MEMO_MISS if hit.equal?(RH_PURE_MEMO_MISS)
+      return _rh_pure_memo_clone(hit)
+    end
+    n = args.length
+    return RH_PURE_MEMO_MISS if n == 0 || n > RH_PURE_MEMO_MAX_ARGS
+    total = 0
+    i = 0
+    while i < n
+      a = args[i]
+      if a.instance_of?(::String)
+        total += a.bytesize
+        return RH_PURE_MEMO_MISS if total > RH_PURE_MEMO_MAX_TOTAL_BYTES
+      elsif !a.nil?
+        return RH_PURE_MEMO_MISS
+      end
+      i += 1
+    end
+    hit = sub.fetch(args, RH_PURE_MEMO_MISS)
+    return RH_PURE_MEMO_MISS if hit.equal?(RH_PURE_MEMO_MISS)
+    _rh_pure_memo_clone(hit)
+  end
+
+  # Store a pure class-method result in `Fiber[:__rh_pure_memo]`, lazily
+  # creating the Hash when `memo` is the sentinel `true`. Skips empty Array
+  # results for multi-arg or large inputs (where literal prefilters already
+  # reject in nanoseconds, avoiding SipHash + String dup overhead on 0%-hit
+  # scans like full-board API exports).
+  def self._rh_pure_memo_put(memo, tag, args, val)
+    if !args.instance_of?(::Array)
+      if args.instance_of?(::String)
+        sz = args.bytesize
+        return val if sz > RH_PURE_MEMO_MAX_TOTAL_BYTES
+        return val if val.is_a?(::Array) && val.empty? && sz > RH_PURE_MEMO_EMPTY_MAX_BYTES
+      elsif !args.nil?
+        return val
+      end
+      stored = _rh_pure_memo_clone(val)
+      return val if stored.equal?(RH_PURE_MEMO_MISS)
+      if memo.equal?(true)
+        cur = ::Fiber[:__rh_pure_memo]
+        memo = cur.is_a?(::Hash) ? cur : (::Fiber[:__rh_pure_memo] = {})
+      end
+      sub = (memo[tag] ||= {})
+      return val if sub.size >= RH_PURE_MEMO_CAP
+      key = (args.instance_of?(::String) && !args.frozen?) ? args.dup.freeze : args
+      sub[key] = stored
+      return val
+    end
+    n = args.length
+    return val if n == 0 || n > RH_PURE_MEMO_MAX_ARGS
+    return val if n > 1 && val.is_a?(::Array) && val.empty?
+    total = 0
+    i = 0
+    while i < n
+      a = args[i]
+      if a.instance_of?(::String)
+        total += a.bytesize
+        return val if total > RH_PURE_MEMO_MAX_TOTAL_BYTES
+        return val if n == 1 && val.is_a?(::Array) && val.empty? && total > RH_PURE_MEMO_EMPTY_MAX_BYTES
+      elsif !a.nil?
+        return val
+      end
+      i += 1
+    end
+    stored = _rh_pure_memo_clone(val)
+    return val if stored.equal?(RH_PURE_MEMO_MISS)
+    if memo.equal?(true)
+      cur = ::Fiber[:__rh_pure_memo]
+      memo = cur.is_a?(::Hash) ? cur : (::Fiber[:__rh_pure_memo] = {})
+    end
+    sub = (memo[tag] ||= {})
+    return val if sub.size >= RH_PURE_MEMO_CAP
+    key = ::Array.new(n)
+    i = 0
+    while i < n
+      a = args[i]
+      key[i] = (a.instance_of?(::String) && !a.frozen?) ? a.dup.freeze : a
+      i += 1
+    end
+    sub[key.freeze] = stored
+    val
+  end
+
+  # Legacy lookup/store helpers kept for compatibility.
+  def self._rh_pure_memo_lookup_key(tag, args)
+    n = args.length
+    return nil if n > 64
+    key = ::Array.new(n + 1)
+    key[0] = tag
+    i = 0
+    while i < n
+      a = args[i]
+      if a.nil?
+        key[i + 1] = nil
+      elsif a.instance_of?(::String)
+        return nil if a.bytesize > 65_536
+        key[i + 1] = a
+      else
+        return nil
+      end
+      i += 1
+    end
+    key
+  end
+
+  def self._rh_pure_memo_store(memo, key, val)
+    return val if memo.size >= 2048
+    n = key.length
+    i = 1
+    while i < n
+      s = key[i]
+      key[i] = s.dup.freeze if s.instance_of?(::String) && !s.frozen?
+      i += 1
+    end
+    memo[key.freeze] = val.is_a?(::Array) ? val.dup.freeze : val
+    val
+  end
+
+  # Precompile a fast first-byte / union rejection filter for a frozen
+  # `[Regexp, String | Proc]` rule table used in `.reduce(str) { |cur, (pat, rep)| cur.sub(...) }`.
+  # If no rule matches `s`, no `.sub` modifies `s`, so `s` is returned unchanged
+  # with zero allocations; if any rule matches, the exact full reduce loop runs.
+  def self._rh_sub_rules_compile(rules)
+    by_b1 = ::Array.new(256)
+    all_slash_anchored = true
+    patterns = []
+    i = 0
+    n = rules.length
+    while i < n
+      entry = rules[i]
+      return false unless entry.is_a?(::Array) && entry.length == 2 && entry[0].is_a?(::Regexp)
+      re = entry[0]
+      patterns << re
+      if all_slash_anchored
+        src = re.source
+        if re.options == 0
+          rest = if src.start_with?("\\A\\/")
+            src.byteslice(4, src.bytesize - 4)
+          elsif src.start_with?("\\A/")
+            src.byteslice(3, src.bytesize - 3)
+          elsif src.start_with?("\\A(\\/")
+            src.byteslice(5, src.bytesize - 5)
+          elsif src.start_with?("\\A(/")
+            src.byteslice(4, src.bytesize - 4)
+          end
+          # Reject any top-level `|` alternation outside `(?:...)` groups so
+          # `/\A\/foo|bar/` is never bucketed under `f`.
+          has_top_alt = false
+          if rest && !rest.empty?
+            depth = 0
+            in_cls = false
+            k = 0
+            rn = rest.bytesize
+            while k < rn
+              ch = rest.getbyte(k)
+              if ch == 92
+                k += 2
+                next
+              elsif in_cls
+                in_cls = false if ch == 93
+              elsif ch == 91
+                in_cls = true
+              elsif ch == 40
+                depth += 1
+              elsif ch == 41
+                depth -= 1 if depth > 0
+              elsif ch == 124 && depth == 0
+                has_top_alt = true
+                break
+              end
+              k += 1
+            end
+          end
+          if rest && !rest.empty? && !has_top_alt
+            b = rest.getbyte(0)
+            if b < 128 && !"\\.^$[](){}?*+|".include?(b.chr) &&
+               !(rest.bytesize >= 2 && (rest.getbyte(1) == 63 || rest.getbyte(1) == 42 || (rest.getbyte(1) == 123 && rest.getbyte(2) == 48)))
+              (by_b1[b] ||= []) << re
+            elsif rest.start_with?("(?:") && (close = rest.index(")")) && !rest[3...close].include?("(")
+              after = rest.getbyte(close + 1)
+              if after == 63 || after == 42 || (after == 123 && rest.getbyte(close + 2) == 48)
+                all_slash_anchored = false
+              else
+                alts = rest[3...close].split("|", -1)
+                ok = !alts.empty?
+                alts.each do |alt|
+                  if alt.empty? || alt.getbyte(0) >= 128 || "\\.^$[](){}?*+|".include?(alt[0]) ||
+                     (alt.bytesize >= 2 && (alt.getbyte(1) == 63 || alt.getbyte(1) == 42 || (alt.getbyte(1) == 123 && alt.getbyte(2) == 48)))
+                    ok = false
+                    break
+                  end
+                end
+                if ok
+                  alts.each { |alt| (by_b1[alt.getbyte(0)] ||= []) << re }
+                else
+                  all_slash_anchored = false
+                end
+              end
+            else
+              all_slash_anchored = false
+            end
+          else
+            all_slash_anchored = false
+          end
+        else
+          all_slash_anchored = false
+        end
+      end
+      i += 1
+    end
+    has_backref = patterns.any? { |p| /\\(?:[1-9]|[gk]<[^>]+>)/.match?(p.source) }
+    if all_slash_anchored
+      j = 0
+      while j < 256
+        bucket = by_b1[j]
+        if bucket
+          return nil if bucket.length > 1 && bucket.any? { |p| /\\(?:[1-9]|[gk]<[^>]+>)/.match?(p.source) }
+          by_b1[j] = (bucket.length == 1 ? bucket[0] : ::Regexp.union(*bucket))
+        end
+        j += 1
+      end
+      [:slash_b1, by_b1]
+    elsif has_backref
+      nil
+    else
+      [:union, ::Regexp.union(*patterns)]
+    end
+  end
+
+  def self._rh_sub_rules_reduce(input, rules)
+    s = input.to_s
+    if rules.is_a?(::Array) && rules.frozen? && !rules.empty?
+      cache = (@__rh_sub_rules_cache ||= {}.compare_by_identity)
+      compiled = cache[rules]
+      if compiled.nil?
+        if rules.all? { |entry| entry.is_a?(::Array) && entry.frozen? && entry[0].is_a?(::Regexp) }
+          compiled = _rh_sub_rules_compile(rules)
+          cache[rules] = compiled if cache.size < 64
+        end
+      end
+      if compiled
+        if compiled[0].equal?(:slash_b1)
+          return s.dup unless s.getbyte(0) == 47
+          b1 = s.getbyte(1)
+          return s.dup if b1.nil?
+          re = compiled[1][b1]
+          return s.dup if re.nil? || !re.match?(s)
+        else
+          return s.dup unless compiled[1].match?(s)
+        end
+      end
+    end
+    current = s
+    i = 0
+    n = rules.length
+    while i < n
+      pattern, replacement = rules[i]
+      current = if replacement.respond_to?(:call)
+        current.sub(pattern) { replacement.call(::Regexp.last_match) }
+      else
+        current.sub(pattern, replacement)
+      end
+      i += 1
+    end
+    current
+  end
+
+  def self.json_time(str)
+    _raw_db_time_to_json(str)
   end
 
   # ---- THE TEST CLOCK ------------------------------------------------
@@ -224,7 +801,8 @@ module ActiveSupport
   def self.clock
     frozen = FROZEN_AT[0]
     return Time.at(frozen) if frozen != 0
-    Time.now + TRAVEL_OFFSET[0]
+    off = TRAVEL_OFFSET[0]
+    off == 0 ? Time.now : Time.now + off
   end
 
   def self.now
@@ -581,7 +1159,10 @@ class Time
 
   unless method_defined?(:time_zone)
     def time_zone
-      z = ActiveSupport.const_defined?(:RH_TIME_ZONES) ? ActiveSupport::RH_TIME_ZONES[self] : nil
+      z = if ActiveSupport.const_defined?(:RH_TIME_ZONES) &&
+             (!utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0)
+        ActiveSupport::RH_TIME_ZONES[self]
+      end
       zname = z.nil? ? nil : (z.is_a?(String) ? z : z.name)
       zname = nil if !zname.nil? && utc? && !ActiveSupport::JSON.utc_zone_name?(zname)
       name = if !zname.nil?
@@ -610,8 +1191,14 @@ end
 module RoundhouseTimeZoneLifecycle
   def initialize_copy(orig)
     super
-    if ActiveSupport.const_defined?(:RH_TIME_ZONES) && !(zone = ActiveSupport::RH_TIME_ZONES[orig]).nil?
-      ActiveSupport::RH_TIME_ZONES[self] = zone
+    if ActiveSupport.const_defined?(:RH_TIME_ZONES) &&
+       (!orig.utc? || ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i > 0) &&
+       !(zone = ActiveSupport::RH_TIME_ZONES[orig]).nil?
+      if ActiveSupport.respond_to?(:_rh_tag_time_zone)
+        ActiveSupport._rh_tag_time_zone(self, zone)
+      else
+        ActiveSupport::RH_TIME_ZONES[self] = zone
+      end
     end
   end
 
@@ -620,6 +1207,7 @@ module RoundhouseTimeZoneLifecycle
   def _dump(limit = -1)
     dumped = super
     return dumped unless ActiveSupport.const_defined?(:RH_TIME_ZONES)
+    return dumped if utc? && ActiveSupport.instance_variable_get(:@__rh_utc_alias_tz_count).to_i == 0
     zone = ActiveSupport::RH_TIME_ZONES[self]
     return dumped if zone.nil?
     tagged = dumped.dup
@@ -636,7 +1224,12 @@ module RoundhouseTimeZoneLoad
       base.remove_instance_variable(:@__rh_z)
       t = super(base)
       if ActiveSupport.const_defined?(:RH_TIME_ZONES)
-        ActiveSupport::RH_TIME_ZONES[t] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
+        retained = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
+        if ActiveSupport.respond_to?(:_rh_tag_time_zone)
+          ActiveSupport._rh_tag_time_zone(t, retained)
+        else
+          ActiveSupport::RH_TIME_ZONES[t] = retained
+        end
       end
       t
     else

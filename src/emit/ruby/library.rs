@@ -274,6 +274,10 @@ fn rewrite_reload_body_not_found(body: &mut Expr, model_name: &str) -> bool {
 /// participate in lowering but emit inside their owner's constant declaration,
 /// never as standalone class files.
 pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
+    emit_library_class_decls_for_target(app, false)
+}
+
+pub(super) fn emit_library_class_decls_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
     let _indexes = install_lookup_indexes(app);
     let mut lcs: Vec<LibraryClass> = app.library_classes.clone();
     order_openings_by_load(&mut lcs, app);
@@ -344,6 +348,10 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
     // head is skipped), so running it in both pipelines is safe.
 
     apply_constant_rooting(&mut lcs, app, RootingScope::RuntimeOnly);
+    if cruby {
+        let model_dt_cols = super::cruby_peepholes::collect_model_datetime_columns(app);
+        super::cruby_peepholes::apply(&mut lcs, app, &model_dt_cols, false);
+    }
     // Lifted factories are lowered on `lcs`. Lookups that splice their methods
     // or read neighboring classes have to see that slice. Index it in place
     // instead of cloning the rest of the App (models, routes, views, assets).

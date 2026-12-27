@@ -23,6 +23,7 @@ const SPINEL_TEST_HELPER: &str =
     include_str!("../../runtime/spinel/test/test_helper.rb");
 
 pub(crate) mod class_paths;
+mod cruby_peepholes;
 pub(crate) mod expr;
 mod decimal_columns;
 mod frozen_literals;
@@ -166,6 +167,10 @@ pub use library::record_rendered;
 
 pub fn emit_library(app: &App) -> Vec<EmittedFile> {
     library::emit_library_class_decls(app)
+}
+
+pub fn emit_library_for_target(app: &App, cruby: bool) -> Vec<EmittedFile> {
+    library::emit_library_class_decls_for_target(app, cruby)
 }
 
 /// Swap façade-fated extras emits (Sponge) for their raising façades —
@@ -360,7 +365,7 @@ fn lowered_model_lcs_with_param_binds(
     if cruby {
         let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
         let keeps_defaults_hard = crate::lower::model_to_library::hydration_keeps_defaults_hard(app);
-        record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
+        record_reads::apply(&mut lcs, app, &app.library_classes, &keeps_defaults, &keeps_defaults_hard);
         widen_cruby_dirty_predicates(&mut lcs);
     }
     (lcs, params_specs)
@@ -873,6 +878,8 @@ fn lowered_controller_lcs_with_layout_and_param_binds(app: &App, param_binds: bo
     library::apply_layout_lowering(&mut lcs, app, true);
     // Same rooting as the spinel-shape controllers above.
     library::apply_constant_rooting(&mut lcs, app, library::RootingScope::AppAndRuntime);
+    let model_dt_cols = cruby_peepholes::collect_model_datetime_columns(app);
+    cruby_peepholes::apply(&mut lcs, app, &model_dt_cols, false);
     lcs
 }
 

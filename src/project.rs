@@ -14851,7 +14851,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     }
 
     let ((app_files, library_files), route_helpers_rbs) = emit::ruby::route_args::covering_calls(app, || {
-        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library(app))
+        (emit::ruby::emit_spinel_with_param_binds(app, param_binds, cruby), emit::ruby::emit_library_for_target(app, cruby))
     });
     let test_stems = app_test_stems(&app_files);
     files.extend(sort_files(app_files));
@@ -15266,12 +15266,24 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
             active_record.push_str("require_relative \"gems/paperclip/s3\"\n");
         }
     }
+    let has_page_caching = app.gem_lock.as_ref().is_some_and(|l| {
+        l.specs.iter().any(|(name, _)| name == "actionpack-page_caching")
+            || l.dependencies.iter().any(|name| name == "actionpack-page_caching")
+    }) || app.sources.iter().any(|sf| {
+        sf.text.contains("caches_page")
+            || sf.text.contains("cache_page")
+            || sf.text.contains("page_cache_directory")
+    });
     if app.paperclip_stores {
         let (_, public) = files
             .iter_mut()
             .find(|(p, _)| p == "runtime/public_files.rb")
             .ok_or("spinel tree has no runtime/public_files.rb to serve a stored file from")?;
         public.push_str("\nActionController::PublicFiles.watch!\n");
+    } else if !has_page_caching {
+        if let Some((_, public)) = files.iter_mut().find(|(p, _)| p == "runtime/public_files.rb") {
+            public.push_str("\nActionController::PublicFiles.disable_watch!\n");
+        }
     }
     if !bucket {
         files.retain(|(p, _)| !p.starts_with("runtime/gems/paperclip/s3."));

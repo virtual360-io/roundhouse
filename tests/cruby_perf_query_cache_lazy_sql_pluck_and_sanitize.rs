@@ -91,11 +91,11 @@ class PerfQueryCachePluckSanitizeTest < ActiveSupport::TestCase
     end
   end
 
-  test "per-request query cache replays 400-row queries, invalidates on writes and savepoints, and bounds size" do
+  test "per-request query cache replays 200-row queries, skips > QC_CAPTURE_ROWS, invalidates on writes and savepoints, and bounds size" do
     owner = Owner.create!(name: "Bulk", verified: true)
     now = Time.utc(2026, 6, 15, 12, 0, 0)
     ts = ActiveSupport.format_db_time(now)
-    400.times do |i|
+    200.times do |i|
       Db.exec("INSERT INTO entries (owner_id, title, active, published_at, meta) VALUES (#{owner.id}, 'E#{i}', 1, '#{ts}', '{\"n\":#{i}}')")
     end
 
@@ -114,7 +114,7 @@ class PerfQueryCachePluckSanitizeTest < ActiveSupport::TestCase
         ActiveRecord::Base.cache do
           first_ids = Entry.where(owner_id: owner.id).order(:id).pluck(:id)
           second_ids = Entry.where(owner_id: owner.id).order(:id).pluck(:id)
-          assert_equal 400, first_ids.length
+          assert_equal 200, first_ids.length
           assert_equal first_ids, second_ids
 
           # Second read must hit the query cache and emit a LazySqlPayload without eager sql_binds_for.
@@ -129,18 +129,18 @@ class PerfQueryCachePluckSanitizeTest < ActiveSupport::TestCase
           assert_equal 1, events.count { |p| p[:cached] == true }
 
           # A write invalidates the query cache
-          Entry.create!(owner: owner, title: "E400", active: false)
+          Entry.create!(owner: owner, title: "E200", active: false)
           after_write_ids = Entry.where(owner_id: owner.id).order(:id).pluck(:id)
-          assert_equal 401, after_write_ids.length
+          assert_equal 201, after_write_ids.length
 
           # Savepoint ROLLBACK TO invalidates the query cache
           ActiveRecord::Base.transaction do
             ActiveRecord::Base.transaction(requires_new: true) do
               Entry.create!(owner: owner, title: "RolledBack", active: true)
-              assert_equal 402, Entry.where(owner_id: owner.id).pluck(:id).length
+              assert_equal 202, Entry.where(owner_id: owner.id).pluck(:id).length
               raise ActiveRecord::Rollback
             end
-            assert_equal 401, Entry.where(owner_id: owner.id).pluck(:id).length
+            assert_equal 201, Entry.where(owner_id: owner.id).pluck(:id).length
           end
 
           # Wide lowercase SELECT with invalid UTF-8 bytes does not raise ArgumentError

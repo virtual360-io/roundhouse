@@ -16,6 +16,7 @@ require "json"
 module ActionController
   module JsonRender
     STRICT_GENERATE = { strict: true }.freeze
+    DEFAULT_TIME_AS_JSON = (::Time.instance_method(:as_json) rescue nil)
 
     if defined?(::JSON::Coder)
       # Single-pass C encoder for plain Hash/Array/String/Integer/Float/Symbol/
@@ -25,7 +26,12 @@ module ActionController
         next obj.to_s if is_key
         case obj
         when ::Time
-          obj.respond_to?(:as_json) ? obj.as_json : ActiveSupport::JSON.time_json(obj)
+          if obj.instance_of?(::Time) && obj.singleton_methods.empty? &&
+             DEFAULT_TIME_AS_JSON && (::Time.instance_method(:as_json) == DEFAULT_TIME_AS_JSON rescue false)
+            obj.utc? ? obj.xmlschema(3) : ActiveSupport::JSON.time_json(obj)
+          else
+            obj.respond_to?(:as_json) ? obj.as_json : ActiveSupport::JSON.time_json(obj)
+          end
         when ::Hash, ::Array
           jsonify_structural(obj)
         when ::String
