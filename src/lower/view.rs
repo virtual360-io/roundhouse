@@ -159,6 +159,8 @@ pub enum ViewHelperKind<'a> {
     /// `<%= csrf_meta_tags %>` (or Rails' alias `csrf_meta_tag`) — no
     /// args.
     CsrfMetaTags,
+    /// `<%= form_authenticity_token %>` — masked session CSRF token string.
+    FormAuthenticityToken,
     /// `<%= csp_meta_tag %>` — no args.
     CspMetaTag,
     /// `<%= turbo_refresh_method_tag :morph %>` /
@@ -956,6 +958,7 @@ pub fn classify_view_helper<'a>(
 ) -> Option<ViewHelperKind<'a>> {
     match (method, args.len()) {
         ("csrf_meta_tags" | "csrf_meta_tag", 0) => Some(ViewHelperKind::CsrfMetaTags),
+        ("form_authenticity_token", 0) => Some(ViewHelperKind::FormAuthenticityToken),
         ("csp_meta_tag", 0) => Some(ViewHelperKind::CspMetaTag),
         ("turbo_refresh_method_tag" | "turbo_refresh_scroll_tag", _) => turbo_refresh_tag_form(method, args)
             .ok()

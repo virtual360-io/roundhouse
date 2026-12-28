@@ -657,6 +657,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         }),
         // Layout-`<head>` helpers — bare zero-arg ViewHelpers calls.
         CsrfMetaTags => Some(view_helpers_call("csrf_meta_tags", Vec::new())),
+        FormAuthenticityToken => Some(view_helpers_call("form_authenticity_token", Vec::new())),
         CspMetaTag => Some(view_helpers_call("csp_meta_tag", Vec::new())),
         // `tag.meta(name:, content:)`: both values are fixed words, so
         // nothing needs escaping.

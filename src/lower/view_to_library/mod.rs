@@ -2525,6 +2525,7 @@ pub(crate) fn insert_framework_stubs(
         "javascript_include_tag",
         "javascript_importmap_tags",
         "csrf_meta_tags",
+        "form_authenticity_token",
         "csp_meta_tag",
         "yield_content",
         "fields_for",
@@ -2635,6 +2636,21 @@ pub(crate) fn insert_framework_stubs(
     vh.class_methods.insert(
         Symbol::from("csrf_token_hidden_input_for"),
         fn_sig(vec![(Symbol::from("action"), Ty::Str), (Symbol::from("method"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("csrf_token_hidden_input_with"),
+        fn_sig(vec![(Symbol::from("token"), Ty::Untyped)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("csrf_token_hidden_input_option"),
+        fn_sig(
+            vec![
+                (Symbol::from("token"), Ty::Untyped),
+                (Symbol::from("action"), Ty::Str),
+                (Symbol::from("method"), Ty::Str),
+            ],
+            Ty::Str,
+        ),
     );
     vh.class_methods.insert(
         Symbol::from("method_override_input"),
