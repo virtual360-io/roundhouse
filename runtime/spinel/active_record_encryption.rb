@@ -65,6 +65,50 @@ module ActiveRecord
       end
     end
 
+    class ProviderHeaders
+      def initialize(map)
+        @map = map
+      end
+
+      def [](key)
+        @map[key.to_s]
+      end
+
+      def i
+        @map["i"]
+      end
+
+      def iv
+        @map["iv"]
+      end
+
+      def at
+        @map["at"]
+      end
+
+      def c
+        @map["c"]
+      end
+
+      def e
+        @map["e"]
+      end
+
+      def to_h
+        @map
+      end
+    end
+
+    class ProviderMessage
+      attr_reader :payload
+      attr_reader :headers
+
+      def initialize(payload, headers)
+        @payload = payload
+        @headers = headers
+      end
+    end
+
     class Encryptor
       def encrypted?(text)
         return false unless text.is_a?(String)
@@ -72,13 +116,22 @@ module ActiveRecord
       end
 
       def encrypt(clear_text, key_provider: nil, cipher_options: nil, deterministic: false, compress: true)
-        det = deterministic == true || (cipher_options.is_a?(Hash) && cipher_options[:deterministic] == true)
-        Encryption.encrypt_column(clear_text, det, false, compress, -1)
+        iv_det = deterministic == true || (cipher_options.is_a?(Hash) && cipher_options[:deterministic] == true)
+        if key_provider.nil?
+          keys = Encryption.derived_keys(deterministic == true)
+          return Encryption.encrypt_with_key(clear_text, keys[keys.length - 1], iv_det, false, compress, -1, nil)
+        end
+        enc_key = key_provider.encryption_key
+        key_bytes = Encryption.normalize_provider_key(enc_key)
+        key_id = enc_key.respond_to?(:id) ? enc_key.id : nil
+        Encryption.encrypt_with_key(clear_text, key_bytes, iv_det, false, compress, -1, key_id)
       end
 
       def decrypt(encrypted_text, key_provider: nil, cipher_options: nil, deterministic: false)
-        det = deterministic == true || (cipher_options.is_a?(Hash) && cipher_options[:deterministic] == true)
-        Encryption.decrypt_column(encrypted_text, det, false)
+        if key_provider.nil?
+          return Encryption.decrypt_column(encrypted_text, deterministic == true, false)
+        end
+        Encryption.decrypt_with_provider(encrypted_text, key_provider, false)
       end
     end
 
@@ -127,7 +180,25 @@ module ActiveRecord
       nil
     end
 
+    def self.normalize_provider_key(key_obj)
+      if key_obj.nil?
+        raise Errors::Configuration, "ActiveRecord::Encryption key_provider returned nil key"
+      end
+      secret = key_obj.respond_to?(:secret) ? key_obj.secret : key_obj
+      bytes = secret.to_s.b
+      if bytes.empty?
+        raise Errors::Configuration, "ActiveRecord::Encryption key cannot be empty"
+      end
+      bytes.bytesize == KEY_LEN ? bytes : MessageDigest.hmac_sha256("ActiveRecord::Encryption", bytes)
+    end
+
     def self.encrypt_column(value, deterministic, downcase, compress, compression_threshold)
+      return nil if value.nil?
+      keys = derived_keys(deterministic)
+      encrypt_with_key(value, keys[keys.length - 1], deterministic, downcase, compress, compression_threshold, nil)
+    end
+
+    def self.encrypt_with_key(value, key, deterministic, downcase, compress, compression_threshold, key_id)
       return nil if value.nil?
       plain = value.to_s
       plain = plain.downcase if downcase
@@ -143,8 +214,6 @@ module ActiveRecord
         compressed = true
       end
 
-      keys = derived_keys(deterministic)
-      key = keys[keys.length - 1]
       iv = if deterministic
              MessageDigest.hmac_sha256(key, payload).byteslice(0, IV_LEN)
            else
@@ -170,6 +239,9 @@ module ActiveRecord
       if compressed
         headers = "#{headers},\"c\":true"
       end
+      unless key_id.nil?
+        headers = "#{headers},\"i\":#{JSON.generate(key_id)}"
+      end
       "{\"p\":\"#{p_b64}\",\"h\":{#{headers}}}"
     end
 
@@ -193,6 +265,14 @@ module ActiveRecord
 
     # `support_unencrypted` is `true`, `false`, or `nil` (inherit config).
     def self.decrypt_column(raw, deterministic, support_unencrypted)
+      decrypt_payload(raw, deterministic, nil, support_unencrypted)
+    end
+
+    def self.decrypt_with_provider(raw, key_provider, support_unencrypted)
+      decrypt_payload(raw, false, key_provider, support_unencrypted)
+    end
+
+    def self.decrypt_payload(raw, deterministic, key_provider, support_unencrypted)
       return nil if raw.nil?
       raw_str = raw.to_s
       allow_plain = support_unencrypted.nil? ? config.support_unencrypted_data : (support_unencrypted ? true : false)
@@ -253,10 +333,17 @@ module ActiveRecord
         raise Errors::Decryption, "invalid encryption header"
       end
 
-      keys = derived_keys(deterministic)
-      i = keys.length - 1
-      while i >= 0
-        key = keys[i]
+      keys = if key_provider.nil?
+               derived_keys(deterministic).reverse
+             else
+               msg = ProviderMessage.new(p_val, ProviderHeaders.new(h_val))
+               provided = key_provider.decryption_keys(msg)
+               list = provided.is_a?(Array) ? provided : (provided.nil? ? [] : [provided])
+               list.map { |k| normalize_provider_key(k) }
+             end
+      idx = 0
+      while idx < keys.length
+        key = keys[idx]
         begin
           cipher = OpenSSL::Cipher.new("aes-256-gcm")
           cipher.decrypt
@@ -270,7 +357,7 @@ module ActiveRecord
           end
           return plain.dup.force_encoding(encoding_name)
         rescue OpenSSL::OpenSSLError
-          # Try older key when key rotation is configured.
+          # Try next key when key rotation or multiple provider keys are configured.
         rescue Zlib::Error
           return raw_str if allow_plain
           raise Errors::Decryption, "invalid compressed payload"
@@ -278,7 +365,7 @@ module ActiveRecord
           return raw_str if allow_plain
           raise Errors::Decryption, "invalid encryption header"
         end
-        i -= 1
+        idx += 1
       end
 
       return raw_str if allow_plain

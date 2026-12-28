@@ -163,7 +163,7 @@ module ActiveRecord
         return select_rows(
           "SELECT a.attnum, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), " \
           "a.attnotnull, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), " \
-          "COALESCE(pg_catalog.array_position(pk.conkey, a.attnum), 0) " \
+          "COALESCE(pg_catalog.array_position(pk.conkey, a.attnum), 0), a.attidentity " \
           "FROM pg_catalog.pg_attribute a " \
           "JOIN pg_catalog.pg_class c ON a.attrelid = c.oid " \
           "JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid " \
@@ -172,7 +172,7 @@ module ActiveRecord
           "WHERE #{pg_table_filter(table_str)} AND a.attnum > 0 AND NOT a.attisdropped " \
           "ORDER BY a.attnum"
         ).map do |row|
-          [row[0].to_i, row[1].to_s, row[2].to_s, pg_truthy?(row[3]) ? 1 : 0, row[4], row[5].to_i]
+          [row[0].to_i, row[1].to_s, row[2].to_s, pg_truthy?(row[3]) ? 1 : 0, row[4], row[5].to_i, row[6].to_s]
         end
       end
       select_rows("PRAGMA table_info(#{quote(table_str)})")
@@ -1897,6 +1897,7 @@ module ActiveRecord
             sql_type: sql_type,
             null: nullable,
             type: col_type,
+            array: sql_type.downcase.end_with?("[]"),
             default_raw: row[4],
             pk: row[5].to_i > 0,
             pg: pg,
@@ -1960,7 +1961,7 @@ module ActiveRecord
       end
 
       def schema_boolean_columns
-        __dyn_columns_meta.select { |c| c[:type] == :boolean }.map { |c| c[:sym] }
+        __dyn_columns_meta.select { |c| c[:type] == :boolean && !c[:array] }.map { |c| c[:sym] }
       end
 
       def schema_time_columns
@@ -1983,6 +1984,14 @@ module ActiveRecord
 
       def __decode_dyn_value(meta, value)
         return nil if value.nil?
+        if meta[:pg] && meta[:array]
+          return value if value.is_a?(Array)
+          if value.is_a?(String)
+            parsed = ActiveRecord::SchemaDumper.parse_pg_array_default(value, meta[:type])
+            return parsed unless parsed.nil?
+          end
+          return value
+        end
         case meta[:type]
         when :boolean
           return true if value == true || value == 1 || value == "1" || value == "t" || value == "true"
@@ -2399,7 +2408,11 @@ module ActiveRecord
       create_table
       v = version.to_s
       conn = _conn
-      conn.execute("INSERT OR IGNORE INTO \"#{TABLE_NAME}\" (\"version\") VALUES (#{conn.quote(v)})")
+      if conn.respond_to?(:postgresql_adapter?) && conn.postgresql_adapter?
+        conn.execute("INSERT INTO \"#{TABLE_NAME}\" (\"version\") VALUES (#{conn.quote(v)}) ON CONFLICT (\"version\") DO NOTHING")
+      else
+        conn.execute("INSERT OR IGNORE INTO \"#{TABLE_NAME}\" (\"version\") VALUES (#{conn.quote(v)})")
+      end
       v
     end
 
@@ -2675,7 +2688,10 @@ module ActiveRecord
             conn.execute("CREATE TABLE \"schema_migrations\" (\"version\" varchar NOT NULL PRIMARY KEY)")
           end
           unless version.empty?
-            if respond_to?(:record_version)
+            pg_adapter = conn.respond_to?(:postgresql_adapter?) && conn.postgresql_adapter?
+            if pg_adapter
+              conn.execute("INSERT INTO \"schema_migrations\" (\"version\") VALUES (#{conn.quote(version)}) ON CONFLICT (\"version\") DO NOTHING")
+            elsif respond_to?(:record_version)
               record_version(version)
             else
               conn.execute("INSERT OR IGNORE INTO \"schema_migrations\" (\"version\") VALUES (#{conn.quote(version)})")
@@ -2690,7 +2706,11 @@ module ActiveRecord
                 next unless dir && Dir.exist?(dir.to_s)
                 Dir.glob(File.join(dir.to_s, "*.rb")).sort.each do |path|
                   if (m = File.basename(path).match(/\A(\d+)_/)) && m[1].to_i <= target_int
-                    conn.execute("INSERT OR IGNORE INTO \"schema_migrations\" (\"version\") VALUES (#{conn.quote(m[1])})")
+                    if pg_adapter
+                      conn.execute("INSERT INTO \"schema_migrations\" (\"version\") VALUES (#{conn.quote(m[1])}) ON CONFLICT (\"version\") DO NOTHING")
+                    else
+                      conn.execute("INSERT OR IGNORE INTO \"schema_migrations\" (\"version\") VALUES (#{conn.quote(m[1])})")
+                    end
                   end
                 end
               end
@@ -3045,17 +3065,20 @@ module ActiveRecord
           constraints = []
           pending_indexes = []
           pk_cols = nil
+          pg_adapter = defined?(ActiveRecord::Base) && ActiveRecord::Base.connection.respond_to?(:postgresql_adapter?) && ActiveRecord::Base.connection.postgresql_adapter?
           if opts.key?(:id)
             id_val = _cruby_unquote(opts[:id])
             if id_val == "false"
               pk_cols = _cruby_parse_string_array(opts[:primary_key]) if opts.key?(:primary_key)
-            elsif %w[integer bigint primary_key].include?(id_val)
-              cols << "id integer PRIMARY KEY"
+            elsif %w[bigint bigserial primary_key].include?(id_val)
+              cols << (pg_adapter ? "id bigserial PRIMARY KEY" : "id integer PRIMARY KEY")
+            elsif %w[integer serial].include?(id_val)
+              cols << (pg_adapter ? "id serial PRIMARY KEY" : "id integer PRIMARY KEY")
             else
               raise "unsupported schema statement: #{header}"
             end
           elsif !opts.key?(:primary_key)
-            cols << "id integer PRIMARY KEY"
+            cols << (pg_adapter ? "id bigserial PRIMARY KEY" : "id integer PRIMARY KEY")
           end
           # Not where `id:` has made that column the key already.
           if opts.key?(:primary_key) && cols.empty?
@@ -3238,18 +3261,33 @@ module ActiveRecord
       pg = conn.postgresql_adapter?
       rows = conn.table_info_rows(table)
       pk_rows = rows.select { |r| r[5].to_i > 0 }.sort_by { |r| r[5].to_i }
-      default_pk_types = pg ? %w[integer bigint bigserial serial] : %w[integer]
-      has_default_id = pk_rows.length == 1 && pk_rows[0][1].to_s == "id" &&
-        default_pk_types.include?(pk_rows[0][2].to_s.downcase)
+      has_default_id = false
       tbl_opts = +""
       if pk_rows.empty?
         tbl_opts << "id: false, "
-      elsif !has_default_id
-        if pk_rows.length == 1
-          tbl_opts << "id: false, primary_key: #{pk_rows[0][1].to_s.inspect}, "
+      elsif pk_rows.length == 1 && pk_rows[0][1].to_s == "id"
+        pk_type = pk_rows[0][2].to_s.downcase
+        if pg
+          pk_default = pk_rows[0][4].to_s.downcase
+          pk_identity = pk_rows[0][6].to_s
+          pk_generated = pk_default.include?("nextval(") || !pk_identity.empty?
+          if pk_generated && %w[bigint bigserial].include?(pk_type)
+            has_default_id = true
+          elsif pk_generated && %w[integer serial].include?(pk_type)
+            has_default_id = true
+            tbl_opts << "id: :serial, "
+          else
+            tbl_opts << "id: false, primary_key: \"id\", "
+          end
+        elsif pk_type == "integer"
+          has_default_id = true
         else
-          tbl_opts << "primary_key: #{pk_rows.map { |r| r[1].to_s }.inspect}, "
+          tbl_opts << "id: false, primary_key: \"id\", "
         end
+      elsif pk_rows.length == 1
+        tbl_opts << "id: false, primary_key: #{pk_rows[0][1].to_s.inspect}, "
+      else
+        tbl_opts << "primary_key: #{pk_rows.map { |r| r[1].to_s }.inspect}, "
       end
       tbl_opts << "force: :cascade"
       stream.write("  create_table #{table.inspect}, #{tbl_opts} do |t|\n")
@@ -3338,7 +3376,7 @@ module ActiveRecord
       [sym, opts]
     end
 
-    def parse_pg_array_default(val, type_sym)
+    def self.parse_pg_array_default(val, type_sym)
       s = val.to_s.strip
       return nil unless s.start_with?("{") && s.end_with?("}")
       inner = s[1..-2]
@@ -3375,7 +3413,7 @@ module ActiveRecord
             nil
           elsif type_sym == :integer || type_sym == :bigint
             raw_item.to_i
-          elsif type_sym == :float
+          elsif type_sym == :float || type_sym == :decimal
             raw_item.to_f
           elsif type_sym == :boolean
             %w[t true 1].include?(raw_item.downcase)
@@ -3385,6 +3423,10 @@ module ActiveRecord
         end
       end
       items
+    end
+
+    def parse_pg_array_default(val, type_sym)
+      self.class.parse_pg_array_default(val, type_sym)
     end
 
     def format_default(raw_default, type_sym, postgresql: false, array: false)
@@ -3824,12 +3866,9 @@ module ActiveRecord
                   rolled_back = true
                   exec("ROLLBACK")
                   self.txn_depth = 0
-                  begin
-                    ActiveRecord::Base._rollback_enlisted(0)
-                    ActiveRecord::Base._run_after_rollbacks_from(0)
-                  ensure
-                    ActiveRecord::Base._drop_after_commits_from(0)
-                  end
+                  detached = ActiveRecord::Base._detach_after_commits_from(0)
+                  ActiveRecord::Base._rollback_enlisted(0)
+                  ActiveRecord::Base._run_detached_after_rollbacks(detached)
                   return nil
                 rescue Exception
                   rolled_back = true
@@ -3839,12 +3878,9 @@ module ActiveRecord
                     nil
                   end
                   self.txn_depth = 0
-                  begin
-                    ActiveRecord::Base._rollback_enlisted(0)
-                    ActiveRecord::Base._run_after_rollbacks_from(0)
-                  ensure
-                    ActiveRecord::Base._drop_after_commits_from(0)
-                  end
+                  detached = ActiveRecord::Base._detach_after_commits_from(0)
+                  ActiveRecord::Base._rollback_enlisted(0)
+                  ActiveRecord::Base._run_detached_after_rollbacks(detached)
                   raise
                 ensure
                   unless rolled_back
@@ -3855,12 +3891,9 @@ module ActiveRecord
                         nil
                       end
                       self.txn_depth = 0
-                      begin
-                        ActiveRecord::Base._rollback_enlisted(0)
-                        ActiveRecord::Base._run_after_rollbacks_from(0)
-                      ensure
-                        ActiveRecord::Base._drop_after_commits_from(0)
-                      end
+                      detached = ActiveRecord::Base._detach_after_commits_from(0)
+                      ActiveRecord::Base._rollback_enlisted(0)
+                      ActiveRecord::Base._run_detached_after_rollbacks(detached)
                     else
                       begin
                         exec("COMMIT")
@@ -3873,12 +3906,9 @@ module ActiveRecord
                           nil
                         end
                         self.txn_depth = 0
-                        begin
-                          ActiveRecord::Base._rollback_enlisted(0)
-                          ActiveRecord::Base._run_after_rollbacks_from(0)
-                        ensure
-                          ActiveRecord::Base._drop_after_commits_from(0)
-                        end
+                        detached = ActiveRecord::Base._detach_after_commits_from(0)
+                        ActiveRecord::Base._rollback_enlisted(0)
+                        ActiveRecord::Base._run_detached_after_rollbacks(detached)
                         raise
                       end
                     end
@@ -3925,12 +3955,9 @@ module ActiveRecord
               if sp
                 exec("ROLLBACK TO SAVEPOINT #{sp}")
                 exec("RELEASE SAVEPOINT #{sp}")
-                begin
-                  ActiveRecord::Base._rollback_enlisted(mark)
-                  ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-                ensure
-                  ActiveRecord::Base._drop_after_commits_from(after_mark)
-                end
+                detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+                ActiveRecord::Base._rollback_enlisted(mark)
+                ActiveRecord::Base._run_detached_after_rollbacks(detached)
               end
               return nil
             rescue Exception
@@ -3943,12 +3970,9 @@ module ActiveRecord
                 rescue StandardError
                   nil
                 end
-                begin
-                  ActiveRecord::Base._rollback_enlisted(mark)
-                  ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-                ensure
-                  ActiveRecord::Base._drop_after_commits_from(after_mark)
-                end
+                detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+                ActiveRecord::Base._rollback_enlisted(mark)
+                ActiveRecord::Base._run_detached_after_rollbacks(detached)
               end
               raise
             ensure
@@ -3962,12 +3986,9 @@ module ActiveRecord
                     rescue StandardError
                       nil
                     end
-                    begin
-                      ActiveRecord::Base._rollback_enlisted(mark)
-                      ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-                    ensure
-                      ActiveRecord::Base._drop_after_commits_from(after_mark)
-                    end
+                    detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+                    ActiveRecord::Base._rollback_enlisted(mark)
+                    ActiveRecord::Base._run_detached_after_rollbacks(detached)
                   end
                 else
                   begin
@@ -3981,12 +4002,9 @@ module ActiveRecord
                       rescue StandardError
                         nil
                       end
-                      begin
-                        ActiveRecord::Base._rollback_enlisted(mark)
-                        ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-                      ensure
-                        ActiveRecord::Base._drop_after_commits_from(after_mark)
-                      end
+                      detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+                      ActiveRecord::Base._rollback_enlisted(mark)
+                      ActiveRecord::Base._run_detached_after_rollbacks(detached)
                     end
                     raise
                   end

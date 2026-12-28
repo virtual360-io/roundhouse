@@ -189,7 +189,8 @@ module ActiveRecord
     def self._after_commit: (^() -> nil work) -> nil
     def self._run_after_commits_from: (Integer from) -> nil
     def self._drop_after_commits_from: (Integer from) -> nil
-    def self._run_after_rollbacks_from: (Integer from) -> nil
+    def self._detach_after_commits_from: (Integer from) -> untyped
+    def self._run_detached_after_rollbacks: (untyped work) -> nil
     def self.uncached: () { () -> untyped } -> untyped
     def self.clear_query_caches_for_current_thread: () -> nil
     def self.transaction: (?isolation: untyped, ?requires_new: untyped, ?joinable: bool) { () -> untyped } -> untyped

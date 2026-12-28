@@ -3493,11 +3493,8 @@ module ActiveRecord
       nil
     end
 
-    def self._run_after_rollbacks_from(from)
-      held = Db._txn_callbacks
-      return nil if held.length <= from
-      work = held[from, held.length - from]
-      held.pop while held.length > from
+    def self._run_detached_after_rollbacks(work)
+      return nil if work.nil?
       work.each { |w| w.call if w.is_a?(RollbackCallback) }
       nil
     end

@@ -187,6 +187,24 @@ class CrubyWave1SqliteTest < ActiveSupport::TestCase
     end
     refute created.persisted?
     assert_equal 0, Item.where(name: "rolled-back").count
+
+    # Detaching the rollback callback scope before record callbacks ensures a nested
+    # transaction opened inside a record's after_rollback cannot run the rolled-back
+    # outer transaction's after_commit or swallow its after_rollback.
+    nested_events = []
+    rec = Item.new(name: "outer-rb")
+    rec.define_singleton_method(:after_rollback) do
+      ActiveRecord::Base.transaction do
+        nested_events << :nested_body
+      end
+    end
+    ActiveRecord::Base.transaction do
+      rec.save!
+      conn.current_transaction.after_commit { nested_events << :outer_commit_must_not_run }
+      conn.current_transaction.after_rollback { nested_events << :outer_rollback }
+      raise ActiveRecord::Rollback
+    end
+    assert_equal [:nested_body, :outer_rollback], nested_events
   end
 
   test "ActiveRecord::Encryption.encryptor encrypted? and roundtrip" do
@@ -194,12 +212,41 @@ class CrubyWave1SqliteTest < ActiveSupport::TestCase
     ct = enc.encrypt("hello-secret")
     ct_opts = enc.encrypt("hello-opts", cipher_options: {})
     det = enc.encrypt("det-secret", deterministic: true)
+    # cipher_options[:deterministic] must keep primary key selection so default decrypt succeeds.
+    ct_det_opt_1 = enc.encrypt("same-text", cipher_options: { deterministic: true })
+    ct_det_opt_2 = enc.encrypt("same-text", cipher_options: { deterministic: true })
+    assert_equal ct_det_opt_1, ct_det_opt_2
+    assert_equal "same-text", enc.decrypt(ct_det_opt_1)
     assert enc.encrypted?(ct)
     assert enc.encrypted?(ct_opts)
     assert enc.encrypted?(det)
     assert_equal "hello-secret", enc.decrypt(ct)
     assert_equal "hello-opts", enc.decrypt(ct_opts, cipher_options: {})
     assert_equal "det-secret", enc.decrypt(det, deterministic: true)
+
+    # Custom key_provider works even when global config is unset and preserves key id metadata.
+    key_struct = Struct.new(:secret, :id)
+    seen_header_id = nil
+    provider_key = key_struct.new("k" * 32, "kid-1")
+    provider = Object.new
+    provider.define_singleton_method(:encryption_key) { provider_key }
+    provider.define_singleton_method(:decryption_keys) do |msg|
+      seen_header_id = msg.headers.i
+      [provider_key]
+    end
+    saved_pk = ActiveRecord::Encryption.config.primary_key
+    saved_dk = ActiveRecord::Encryption.config.deterministic_key
+    saved_salt = ActiveRecord::Encryption.config.key_derivation_salt
+    begin
+      ActiveRecord::Encryption.reset_config!
+      pct = enc.encrypt("provider-secret", key_provider: provider)
+      assert enc.encrypted?(pct)
+      assert_equal "provider-secret", enc.decrypt(pct, key_provider: provider)
+      assert_equal "kid-1", seen_header_id
+    ensure
+      ActiveRecord::Encryption.configure(primary_key: saved_pk, deterministic_key: saved_dk, key_derivation_salt: saved_salt)
+    end
+
     refute enc.encrypted?("plain text")
     refute enc.encrypted?('{"p":"abc","h":{}}')
     refute enc.encrypted?("\xFF".dup.force_encoding("UTF-8"))
@@ -297,14 +344,44 @@ class CrubyWave1PgTest < ActiveSupport::TestCase
     assert_includes checks.map(&:name), "items_count_non_negative"
 
     conn.execute("ALTER TABLE items ADD COLUMN due_on date DEFAULT (CURRENT_DATE + 1)")
+    conn.execute("ALTER TABLE items ADD COLUMN flags boolean[] DEFAULT '{}' NOT NULL")
+    dyn.reset_column_information
+    flagged = dyn.new
+    flagged.flags = [true, false]
+    flagged.created_at = Time.now.utc
+    flagged.updated_at = Time.now.utc
+    flagged.save!
+    reloaded_flagged = dyn.find(flagged.id)
+    assert_equal [true, false], reloaded_flagged.flags
+
+    conn.execute("CREATE TABLE serial_pk_items (id serial PRIMARY KEY, label text)")
+    conn.execute("CREATE TABLE manual_pk_items (id bigint PRIMARY KEY, label text)")
     io = StringIO.new
     ActiveRecord::SchemaDumper.dump(ActiveRecord::Base.connection_pool, io)
     dumped = io.string
     assert_includes dumped, 'create_table "items", force: :cascade do |t|'
+    assert_includes dumped, 'create_table "serial_pk_items", id: :serial, force: :cascade do |t|'
+    assert_includes dumped, 'create_table "manual_pk_items", id: false, primary_key: "id", force: :cascade do |t|'
     assert_includes dumped, 't.string "name", limit: 60, default: "draft", null: false'
     assert_includes dumped, 't.text "tags", default: [], null: false, array: true'
     assert_includes dumped, 't.date "due_on", default: -> { "(CURRENT_DATE + 1)" }'
     assert_includes dumped, 't.check_constraint'
+
+    # Reloading a dumped PG table preserves generated bigserial/serial primary keys so inserts omitting id succeed.
+    ActiveRecord::Tasks::DatabaseTasks.load_ruby_schema(<<~RUBY)
+      ActiveRecord::Schema[8.1].define(version: 1) do
+        create_table "reloaded_items", force: :cascade do |t|
+          t.string "label"
+        end
+        create_table "reloaded_serial_items", id: :serial, force: :cascade do |t|
+          t.string "label"
+        end
+      end
+    RUBY
+    reloaded_id = conn.insert("INSERT INTO reloaded_items (label) VALUES ('auto-id')", nil, "id")
+    assert reloaded_id.to_i > 0
+    reloaded_serial_id = conn.insert("INSERT INTO reloaded_serial_items (label) VALUES ('auto-serial')", nil, "id")
+    assert reloaded_serial_id.to_i > 0
 
     inserted_id = conn.insert("INSERT INTO items (name, created_at, updated_at) VALUES ('ok', NOW(), NOW())", nil, "id")
     assert inserted_id.to_i > 0

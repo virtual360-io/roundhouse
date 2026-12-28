@@ -1264,8 +1264,16 @@ module ActiveRecord
       nil
     end
 
-    def self._run_after_rollbacks_from(from)
-      _drop_after_commits_from(from)
+    def self._detach_after_commits_from(from)
+      held = Db._txn_callbacks
+      return nil if held.length <= from
+      work = held[from, held.length - from]
+      held.pop while held.length > from
+      work
+    end
+
+    def self._run_detached_after_rollbacks(_work)
+      nil
     end
 
     # Rails' `uncached { }`: the block's reads go to the database, not
@@ -1426,12 +1434,9 @@ module ActiveRecord
           Db._txn_depth = depth
           unless savepoint.nil?
             RawConnection._rollback_savepoint(savepoint)
-            begin
-              ActiveRecord::Base._rollback_enlisted(mark)
-              ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-            ensure
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-            end
+            detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+            ActiveRecord::Base._rollback_enlisted(mark)
+            ActiveRecord::Base._run_detached_after_rollbacks(detached)
           end
           result = nil
           nil
@@ -1440,12 +1445,9 @@ module ActiveRecord
           Db._txn_depth = depth
           unless savepoint.nil?
             RawConnection._rollback_savepoint(savepoint)
-            begin
-              ActiveRecord::Base._rollback_enlisted(mark)
-              ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-            ensure
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-            end
+            detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+            ActiveRecord::Base._rollback_enlisted(mark)
+            ActiveRecord::Base._run_detached_after_rollbacks(detached)
           end
           raise e
         ensure
@@ -1455,12 +1457,9 @@ module ActiveRecord
             Db._txn_depth = depth
             unless savepoint.nil?
               RawConnection._rollback_savepoint(savepoint)
-              begin
-                ActiveRecord::Base._rollback_enlisted(mark)
-                ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-              ensure
-                ActiveRecord::Base._drop_after_commits_from(after_mark)
-              end
+              detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+              ActiveRecord::Base._rollback_enlisted(mark)
+              ActiveRecord::Base._run_detached_after_rollbacks(detached)
             end
           else
             # Normal exit or non-local return/break/throw (including a
@@ -1473,12 +1472,9 @@ module ActiveRecord
               Db._txn_depth = depth
               unless savepoint.nil?
                 RawConnection._rollback_savepoint(savepoint)
-                begin
-                  ActiveRecord::Base._rollback_enlisted(mark)
-                  ActiveRecord::Base._run_after_rollbacks_from(after_mark)
-                ensure
-                  ActiveRecord::Base._drop_after_commits_from(after_mark)
-                end
+                detached = ActiveRecord::Base._detach_after_commits_from(after_mark)
+                ActiveRecord::Base._rollback_enlisted(mark)
+                ActiveRecord::Base._run_detached_after_rollbacks(detached)
               end
               raise e
             end
@@ -1534,13 +1530,10 @@ module ActiveRecord
           rolled_back = true
           Db._txn_depth = 0
           Db.exec("ROLLBACK")
-          begin
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
-            ActiveRecord::Base._run_after_rollbacks_from(0)
-          ensure
-            ActiveRecord::Base._drop_after_commits_from(0)
-          end
+          detached = ActiveRecord::Base._detach_after_commits_from(0)
+          ActiveRecord::TransactionHooks.rolled_back
+          ActiveRecord::Base._rollback_enlisted(0)
+          ActiveRecord::Base._run_detached_after_rollbacks(detached)
           result = nil
           nil
         rescue Exception => e
@@ -1554,13 +1547,10 @@ module ActiveRecord
             # transaction, not just the statement, does this) — the
             # ROLLBACK's own failure must not hide the real error below.
           end
-          begin
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
-            ActiveRecord::Base._run_after_rollbacks_from(0)
-          ensure
-            ActiveRecord::Base._drop_after_commits_from(0)
-          end
+          detached = ActiveRecord::Base._detach_after_commits_from(0)
+          ActiveRecord::TransactionHooks.rolled_back
+          ActiveRecord::Base._rollback_enlisted(0)
+          ActiveRecord::Base._run_detached_after_rollbacks(detached)
           raise e
         ensure
           if rolled_back
@@ -1575,13 +1565,10 @@ module ActiveRecord
             rescue StandardError
               # Already ended by SQLite; nothing left to undo.
             end
-            begin
-              ActiveRecord::TransactionHooks.rolled_back
-              ActiveRecord::Base._rollback_enlisted(0)
-              ActiveRecord::Base._run_after_rollbacks_from(0)
-            ensure
-              ActiveRecord::Base._drop_after_commits_from(0)
-            end
+            detached = ActiveRecord::Base._detach_after_commits_from(0)
+            ActiveRecord::TransactionHooks.rolled_back
+            ActiveRecord::Base._rollback_enlisted(0)
+            ActiveRecord::Base._run_detached_after_rollbacks(detached)
           else
             begin
               Db._txn_depth = 0
@@ -1596,13 +1583,10 @@ module ActiveRecord
               rescue StandardError
                 # Already ended; the COMMIT's error is the one to raise.
               end
-              begin
-                ActiveRecord::TransactionHooks.rolled_back
-                ActiveRecord::Base._rollback_enlisted(0)
-                ActiveRecord::Base._run_after_rollbacks_from(0)
-              ensure
-                ActiveRecord::Base._drop_after_commits_from(0)
-              end
+              detached = ActiveRecord::Base._detach_after_commits_from(0)
+              ActiveRecord::TransactionHooks.rolled_back
+              ActiveRecord::Base._rollback_enlisted(0)
+              ActiveRecord::Base._run_detached_after_rollbacks(detached)
               raise e
             end
             # The records' commit callbacks first, then the held jobs,
