@@ -131,7 +131,7 @@ fn dynamic_authenticity_token_does_not_clobber_user_locals_or_re_evaluate_in_bui
         "authenticity_token must be evaluated once across hidden input and custom builder:\n{body}"
     );
     assert!(
-        body.contains("__rh_auth_token_"),
-        "token temporary must use collision-free __rh_auth_token_* prefix:\n{body}"
+        body.contains("rh_auth_token_"),
+        "token temporary must use collision-free rh_auth_token_* prefix:\n{body}"
     );
 }

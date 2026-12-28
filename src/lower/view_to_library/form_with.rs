@@ -563,7 +563,7 @@ fn emit_form_inline(
                 &rewrite_helpers_in_expr(&raw_tok, ctx),
                 ctx,
             );
-            let mut tok_name = format!("__rh_auth_token_{}", raw_tok.span.start);
+            let mut tok_name = format!("rh_auth_token_{}", raw_tok.span.start);
             while ctx.locals.iter().any(|l| l == &tok_name)
                 || ctx.assigned_locals.iter().any(|l| l == &tok_name)
                 || ctx.nested_assigned_locals.iter().any(|l| l == &tok_name)
