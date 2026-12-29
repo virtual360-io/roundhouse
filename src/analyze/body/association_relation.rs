@@ -46,16 +46,59 @@ impl<'a> BodyTyper<'a> {
     pub(super) fn mark_relation_argument(&self, arg: &mut Expr, ctx: &Ctx) -> Option<Result<Ty, ()>> {
         arg.decisions &= !crate::expr::RELATION_ARGUMENT;
         if let ExprNode::If { then_branch, else_branch, .. } = &mut *arg.node {
+            let is_nil = |b: &Expr| {
+                matches!(b.ty, Some(Ty::Nil))
+                    || matches!(&*b.node, ExprNode::Lit { value: crate::expr::Literal::Nil })
+            };
+            let nil_branch = [is_nil(then_branch), is_nil(else_branch)];
             let branches = [then_branch, else_branch].map(|branch| {
                 let answer = self.mark_relation_argument(branch, ctx);
                 if let Some(Ok(rel)) = &answer {
                     branch.ty = Some(rel.clone());
                 }
-                answer.or_else(|| matches!(&branch.ty, Some(Ty::Relation { .. })).then(|| Ok(branch.ty.clone().unwrap())))
+                answer.or_else(|| match &branch.ty {
+                    Some(Ty::Relation { .. }) => Some(Ok(branch.ty.clone().unwrap())),
+                    Some(Ty::Union { variants })
+                        if variants.iter().all(|v| matches!(v, Ty::Relation { .. } | Ty::Nil))
+                            && variants.iter().any(|v| matches!(v, Ty::Relation { .. })) =>
+                    {
+                        Some(Ok(branch.ty.clone().unwrap()))
+                    }
+                    _ => None,
+                })
             });
+            let nullable = |ty: Ty| match ty {
+                Ty::Union { variants } if variants.contains(&Ty::Nil) => Ty::Union { variants },
+                Ty::Union { variants } => {
+                    let mut out = (*variants).clone();
+                    out.push(Ty::Nil);
+                    Ty::Union { variants: out.into() }
+                }
+                other => Ty::Union { variants: vec![other, Ty::Nil].into() },
+            };
+            fn sole_relation(t: &Ty) -> Option<&Ty> {
+                match t {
+                    Ty::Relation { .. } => Some(t),
+                    Ty::Union { variants } => {
+                        let rels: Vec<&Ty> =
+                            variants.iter().filter(|v| !matches!(v, Ty::Nil)).collect();
+                        match rels.as_slice() {
+                            [r @ Ty::Relation { .. }] => Some(*r),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
             return match branches {
                 [None, None] => None,
                 [Some(Ok(one)), Some(Ok(other))] if one == other => Some(Ok(one)),
+                [Some(Ok(rel)), None] if nil_branch[1] => Some(Ok(nullable(rel))),
+                [None, Some(Ok(rel))] if nil_branch[0] => Some(Ok(nullable(rel))),
+                [Some(Ok(one)), Some(Ok(other))] => match (sole_relation(&one), sole_relation(&other)) {
+                    (Some(r1), Some(r2)) if r1 == r2 => Some(Ok(nullable(r1.clone()))),
+                    _ => Some(Err(())),
+                },
                 _ => Some(Err(())),
             };
         }
