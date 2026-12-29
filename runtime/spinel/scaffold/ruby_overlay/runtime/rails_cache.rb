@@ -1153,7 +1153,9 @@ module ActiveSupport
 
         def fetch(name, options = nil, &block)
           opts = options.is_a?(Hash) ? options : {}
-          unless opts[:force] || opts["force"]
+          force = opts[:force] || opts["force"]
+          raise ArgumentError, "Missing block: Calling `Cache#fetch` with `force: true` requires a block." if force && !block_given?
+          unless force
             entry = read_entry(entry_path(name, opts))
             return entry[:value] unless entry.nil?
           end
@@ -1180,14 +1182,18 @@ module ActiveSupport
 
         def fetch_multi(*names, **opts)
           raise ArgumentError, "Missing block: `Cache#fetch_multi` requires a block." unless block_given?
-          found = opts[:force] ? {} : read_multi(*names, opts)
+          pos_opts = names.last.instance_of?(Hash) ? names.pop : nil
+          merged = pos_opts ? pos_opts.merge(opts) : opts
+          force = merged[:force] || merged["force"]
+          skip_nil = merged[:skip_nil] || merged["skip_nil"]
+          found = force ? {} : read_multi(*names, merged)
           out = {}
           names.each do |name|
             if found.key?(name)
               out[name] = found[name]
             else
               value = yield(name)
-              write(name, value, opts) unless value.nil? && opts[:skip_nil]
+              write(name, value, merged) unless value.nil? && skip_nil
               out[name] = value
             end
           end
@@ -1294,12 +1300,17 @@ module ActiveSupport
           else
             name.to_s
           end
-          ns = (options.is_a?(Hash) && (options[:namespace] || options["namespace"])) ||
-               @options[:namespace] || @options["namespace"]
-          unless ns.nil?
-            ns = ns.call if ns.respond_to?(:call)
-            key = "#{ns}:#{key}"
+          ns = if options.is_a?(Hash) && options.key?(:namespace)
+            options[:namespace]
+          elsif options.is_a?(Hash) && options.key?("namespace")
+            options["namespace"]
+          elsif @options.key?(:namespace)
+            @options[:namespace]
+          else
+            @options["namespace"]
           end
+          ns = ns.call if ns.respond_to?(:call)
+          key = "#{ns}:#{key}" unless ns.nil?
           digest = ::Digest::SHA256.hexdigest(key.to_s)
           File.join(@cache_path, digest[0, 2], digest[2, 2], digest)
         end

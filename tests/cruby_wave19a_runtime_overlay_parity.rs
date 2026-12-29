@@ -228,16 +228,31 @@ begin
   raise "FileStore write_multi failed" unless Rails.cache.write_multi({ "m1" => 10, "m2" => false, "m3" => nil, ["arr", 1] => "v" }, expires_in: 60)
   got_multi = Rails.cache.read_multi("m1", "m2", "m3", ["arr", 1], "missing")
   raise "FileStore read_multi mismatch: #{got_multi.inspect}" unless got_multi == { "m1" => 10, "m2" => false, "m3" => nil, ["arr", 1] => "v" }
+  raise "FileStore Array key expansion failed" unless Rails.cache.read("arr/1") == "v"
   raise "FileStore exist? for false failed" unless Rails.cache.exist?("m2")
   raise "FileStore exist? for nil failed" unless Rails.cache.exist?("m3")
   raise "FileStore fetch cached false failed" unless Rails.cache.fetch("m2") { :wrong } == false
   raise "FileStore fetch cached nil failed" unless Rails.cache.fetch("m3") { :wrong }.nil?
   raise "FileStore fetch force: true failed" unless Rails.cache.fetch("m1", force: true) { 99 } == 99
+  begin
+    Rails.cache.fetch("m1", force: true)
+    raise "FileStore fetch force: true without block should raise ArgumentError"
+  rescue ArgumentError
+    # expected
+  end
   fetched_multi = Rails.cache.fetch_multi("m1", "m4", "m5", skip_nil: true, expires_in: 60) { |k| k == "m5" ? nil : "gen:#{k}" }
   raise "FileStore fetch_multi mismatch: #{fetched_multi.inspect}" unless fetched_multi == { "m1" => 99, "m4" => "gen:m4", "m5" => nil }
   raise "FileStore fetch_multi skip_nil failed" if Rails.cache.exist?("m5")
+  pos_opts = { expires_in: 60 }
+  fetched_pos = Rails.cache.fetch_multi("m1", "m6", pos_opts) { |k| "pos:#{k}" }
+  raise "FileStore fetch_multi positional Hash failed: #{fetched_pos.inspect}" unless fetched_pos == { "m1" => 99, "m6" => "pos:m6" }
   raise "FileStore delete_multi mismatch" unless Rails.cache.delete_multi(["m1", "m2", "missing"]) == 2
   raise "FileStore namespace isolation failed" unless Rails.cache.write("nk", 1, namespace: "a") && Rails.cache.read("nk", namespace: "b").nil? && Rails.cache.read("nk", namespace: "a") == 1
+  ns_store = ActiveSupport::Cache::FileStore.new(dir, namespace: "default")
+  raise "FileStore default namespace write failed" unless ns_store.write("nsk", "in-default")
+  raise "FileStore explicit nil namespace leaked default" unless ns_store.read("nsk", namespace: nil).nil?
+  raise "FileStore callable nil namespace failed" unless ns_store.write("nsk", "unprefixed", namespace: nil) && ns_store.read("nsk", namespace: -> { nil }) == "unprefixed"
+  raise "FileStore default namespace overwritten" unless ns_store.read("nsk") == "in-default"
   Rails.cache = prev_cache
 ensure
   FileUtils.remove_entry(dir)
