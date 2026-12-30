@@ -83,7 +83,14 @@ use ThrusterCache::Middleware
 # header names.
 STATIC_HEADERS = Rails.application.public_file_server_headers
   .to_h { |name, value| [name.downcase, value] }.freeze
-use Rack::Static, urls: ["/assets", "/icon.png", "/icon.svg"], root: "static",
+# Only intercept /icon.{png,svg} in Rack::Static when `rake assets` actually
+# placed copies under static/; otherwise let PUBLIC_FILES below serve them
+# straight from public/ instead of returning Rack::Files's 404.
+STATIC_URLS = ["/assets"]
+STATIC_URLS << "/icon.png" if File.file?(File.expand_path("static/icon.png", __dir__))
+STATIC_URLS << "/icon.svg" if File.file?(File.expand_path("static/icon.svg", __dir__))
+STATIC_URLS.freeze
+use Rack::Static, urls: STATIC_URLS, root: "static",
     header_rules: STATIC_HEADERS.empty? ? [] : [[:all, STATIC_HEADERS]]
 # Rails' ActionDispatch::Static: a GET/HEAD for a file under public/
 # (robots.txt, the error pages, a page `caches_page` wrote) is served ahead

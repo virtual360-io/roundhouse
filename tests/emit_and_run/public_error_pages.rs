@@ -30,3 +30,30 @@ end
         assert!(run.stdout.contains(&line), "{line}\n{}", run.stdout);
     }
 }
+
+#[test]
+fn config_ru_serves_public_icons_when_static_copies_are_absent() {
+    let run = super::emit_and_run::real_blog()
+        .write("public/icon.svg", "<svg>pub-svg</svg>")
+        .write("public/icon.png", "pub-png-bytes")
+        .run_ruby(
+            r#"
+require "rack"
+app, = Rack::Builder.parse_file("config.ru")
+get = ->(path) {
+  status, headers, body = app.call(Rack::MockRequest.env_for("http://localhost#{path}"))
+  buf = +""
+  body.each { |chunk| buf << chunk }
+  body.close if body.respond_to?(:close)
+  [status, headers, buf]
+}
+st_svg, h_svg, b_svg = get.("/icon.svg")
+raise "icon.svg: #{st_svg} #{h_svg.inspect} #{b_svg.inspect}" unless st_svg == 200 && b_svg == "<svg>pub-svg</svg>"
+st_png, h_png, b_png = get.("/icon.png")
+raise "icon.png: #{st_png} #{h_png.inspect} #{b_png.inspect}" unless st_png == 200 && b_png == "pub-png-bytes"
+puts "public icons served cleanly"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("public icons served cleanly"), "{}", run.stdout);
+}
