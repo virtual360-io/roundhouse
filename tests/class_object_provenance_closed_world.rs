@@ -362,4 +362,128 @@ puts "lambda_init_ok"
     );
     lambda_run.assert_passes();
     assert!(lambda_run.stdout.contains("lambda_init_ok"), "{}", lambda_run.stdout);
+
+    // Adversarial negative 8: loop-carried mutation, standalone lambda capture/shadow,
+    // cross-arm case leakage, parameter-default overwrite, inherited ivar reset, and
+    // reopened reader override must all refuse Module protocol.
+    for (label, src) in [
+        (
+            "while loop mutation",
+            r#"class LoopQuery
+  def self.query(k); k.const_defined?(:X, false); end
+  def self.run(cond)
+    k = Article
+    while cond
+      LoopQuery.query(k)
+      k = []
+    end
+  end
+end
+"#,
+        ),
+        (
+            "standalone lambda capture mutation",
+            r#"class LambdaQuery
+  def self.query(k); k.const_defined?(:X, false); end
+  def self.run
+    k = "Article".safe_constantize
+    return unless k
+    f = -> { LambdaQuery.query(k) }
+    k = []
+    f.call
+  end
+end
+"#,
+        ),
+        (
+            "standalone lambda param shadow",
+            r#"class LambdaShadowQuery
+  def self.query(k); k.const_defined?(:X, false); end
+  def self.run
+    k = "Article".safe_constantize
+    return unless k
+    f = ->(k) { LambdaShadowQuery.query(k) }
+    f.call([])
+  end
+end
+"#,
+        ),
+        (
+            "case arm leakage",
+            r#"class CaseQuery
+  def self.query(k); k.const_defined?(:X, false); end
+  def self.run(mode)
+    k = []
+    case mode
+    when :good
+      k = Article
+    else
+      CaseQuery.query(k)
+    end
+  end
+end
+"#,
+        ),
+        (
+            "initialize param default overwrite",
+            r#"class DefaultOverwriteHolder
+  def self.check
+    k = "Article".safe_constantize
+    return unless k
+    new(k).go
+  end
+  def initialize(klass, _ignored = (klass = []))
+    @klass = klass
+  end
+  def go; klass.const_defined?(:X, false); end
+  private
+  attr_reader :klass
+end
+"#,
+        ),
+        (
+            "inherited ivar reset",
+            r#"class ResetBase
+  def reset; @klass = []; end
+end
+class InheritedResetHolder < ResetBase
+  def self.check
+    k = "Article".safe_constantize
+    return unless k
+    new(k).go
+  end
+  def initialize(klass); @klass = klass; end
+  def go; klass.const_defined?(:X, false); end
+  private
+  attr_reader :klass
+end
+"#,
+        ),
+        (
+            "reopened reader override",
+            r#"class ReopenReaderHolder
+  def self.check
+    k = "Article".safe_constantize
+    return unless k
+    new(k).go
+  end
+  def initialize(klass); @klass = klass; end
+  def go; klass.const_defined?(:X, false); end
+  private
+  attr_reader :klass
+end
+class ReopenReaderHolder
+  def klass; []; end
+end
+"#,
+        ),
+    ] {
+        let (_, errs) = emit_and_run::real_blog()
+            .write("app/lib/adversarial_case.rb", src)
+            .emit(BuildTarget::Ruby);
+        assert!(
+            errs.iter().any(|e| e.contains("Module protocol")),
+            "expected {label} to refuse Module protocol, got: {errs:#?}"
+        );
+    }
 }

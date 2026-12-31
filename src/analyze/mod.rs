@@ -10046,10 +10046,39 @@ fn is_reflection_expr(e: &Expr, refl_locals: &crate::det::HashSet<Symbol>, flags
     }
 }
 
-/// Whether `ivar` is written anywhere in any opening of `class_name` on `receiver`,
-/// excluding the single memoizing `OpAssign` or `initialize` `Assign` at `except_span`.
+/// Resolve a mixin constant `path` lexically from `owner` against `lc_by_name`.
+fn resolve_lc_mixin_const<'a>(
+    lc_by_name: &crate::det::HashMap<&'a ClassId, Vec<&'a crate::dialect::LibraryClass>>,
+    owner: &ClassId,
+    path: &[Symbol],
+) -> Option<&'a ClassId> {
+    let rooted = path.first().is_some_and(|p| p.as_str().is_empty());
+    let written = const_path_string(path);
+    if written.is_empty() {
+        return None;
+    }
+    if !rooted {
+        let mut prefix = owner.0.as_str();
+        loop {
+            let cand = ClassId(Symbol::from(format!("{prefix}::{written}").as_str()));
+            if let Some((&k, _)) = lc_by_name.get_key_value(&cand) {
+                return Some(k);
+            }
+            let Some((parent, _)) = prefix.rsplit_once("::") else { break };
+            prefix = parent;
+        }
+    }
+    let top = ClassId(Symbol::from(written.as_str()));
+    lc_by_name.get_key_value(&top).map(|(&k, _)| k)
+}
+
+/// Whether `ivar` is written anywhere in any opening of `class_name`, its ancestors,
+/// or modules mixed into it (`include`/`prepend` on the instance side, `extend` on
+/// the class side), excluding the single memoizing `OpAssign` or `initialize` `Assign`
+/// at `except_span`.
 fn ivar_written_elsewhere(
-    openings: &[&crate::dialect::LibraryClass],
+    lc_by_name: &crate::det::HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>>,
+    class_name: &ClassId,
     receiver: MethodReceiver,
     ivar: &Symbol,
     except_span: crate::span::Span,
@@ -10082,20 +10111,63 @@ fn ivar_written_elsewhere(
         }
         e.node.for_each_child(&mut |c| walk(c, ivar, except_span, found));
     }
+    let mut visited: crate::det::HashSet<(ClassId, MethodReceiver)> = Default::default();
+    let mut queue: Vec<(ClassId, MethodReceiver)> = vec![(class_name.clone(), receiver)];
     let mut found = false;
-    for lc in openings {
-        for m in lc.methods().filter(|m| m.receiver == receiver) {
-            for p in &m.params {
-                if let Some(default) = &p.default {
-                    walk(default, ivar, except_span, &mut found);
-                    if found {
-                        return true;
+    while let Some((cur, side)) = queue.pop() {
+        if !visited.insert((cur.clone(), side)) {
+            continue;
+        }
+        let Some(openings) = lc_by_name.get(&cur) else { continue };
+        for lc in openings {
+            for m in lc.methods().filter(|m| m.receiver == side) {
+                for p in &m.params {
+                    if let Some(default) = &p.default {
+                        walk(default, ivar, except_span, &mut found);
+                        if found {
+                            return true;
+                        }
                     }
                 }
+                walk(&m.body, ivar, except_span, &mut found);
+                if found {
+                    return true;
+                }
             }
-            walk(&m.body, ivar, except_span, &mut found);
-            if found {
-                return true;
+            if let Some(parent) = &lc.parent {
+                queue.push((parent.clone(), side));
+            }
+            if side == MethodReceiver::Instance {
+                for inc in lc.includes() {
+                    queue.push((inc.clone(), MethodReceiver::Instance));
+                }
+                for call in lc.calls() {
+                    if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "prepend"
+                    {
+                        for arg in args {
+                            if let ExprNode::Const { path } = &*arg.node
+                                && let Some(mod_id) = resolve_lc_mixin_const(lc_by_name, &cur, path)
+                            {
+                                queue.push((mod_id.clone(), MethodReceiver::Instance));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for call in lc.calls() {
+                    if let ExprNode::Send { recv: None, method, args, .. } = &*call.node
+                        && method.as_str() == "extend"
+                    {
+                        for arg in args {
+                            if let ExprNode::Const { path } = &*arg.node
+                                && let Some(mod_id) = resolve_lc_mixin_const(lc_by_name, &cur, path)
+                            {
+                                queue.push((mod_id.clone(), MethodReceiver::Instance));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -10369,9 +10441,8 @@ fn class_object_hash_readers(
     let empty_hr = crate::det::HashSet::default();
     let mut out = crate::det::HashSet::default();
     for lc in &app.library_classes {
-        let openings = lc_by_name.get(&lc.name).map_or(&[][..], Vec::as_slice);
         for m in lc.methods().filter(|m| m.visibility != MethodVisibility::Public && m.params.is_empty()) {
-            let safe_memo = |ivar: &Symbol, span: crate::span::Span| !ivar_written_elsewhere(openings, m.receiver, ivar, span);
+            let safe_memo = |ivar: &Symbol, span: crate::span::Span| !ivar_written_elsewhere(lc_by_name, &lc.name, m.receiver, ivar, span);
             let mut explicit_ok = true;
             fn check_returns(
                 e: &Expr,
@@ -10871,18 +10942,16 @@ fn stmt_may_return(e: &Expr) -> bool {
     match &*e.node {
         ExprNode::Return { .. } => true,
         // Creating a lambda literal (`-> { return }`) does not execute its body, and
-        // `return` inside a lambda exits the lambda rather than the enclosing `initialize`.
+        // `return` inside a lambda literal exits the lambda rather than `initialize`.
         ExprNode::Lambda { .. } => false,
-        ExprNode::Send { recv, method, args, block, .. } => {
+        ExprNode::Send { recv, args, block, .. } => {
             if recv.as_ref().is_some_and(|r| stmt_may_return(r)) || args.iter().any(stmt_may_return) {
                 return true;
             }
-            // `lambda { return }` creates a lambda whose `return` never exits `initialize`;
-            // any other block may be yielded and execute a non-local `return`.
-            let is_lambda_ctor = recv.is_none() && method.as_str() == "lambda";
-            if !is_lambda_ctor
-                && let Some(blk) = block
-            {
+            // Any method call with a block (including receiverless `lambda`, which an
+            // app could shadow with a yielding `def lambda; yield; end`) may execute a
+            // non-local `return`.
+            if let Some(blk) = block {
                 return match &*blk.node {
                     ExprNode::Lambda { extra_params, body, .. } => {
                         extra_params
@@ -10908,8 +10977,17 @@ fn stmt_may_return(e: &Expr) -> bool {
 }
 
 /// Find `(ivar, assign_span)` if `initialize` unconditionally assigns `@ivar = param_name`
-/// before any write to `param_name` or any possible early `return`.
+/// before any write to `param_name` (including parameter defaults) or any possible early `return`.
 fn initialize_assigned_ivar(init: &crate::dialect::MethodDef, param_name: &Symbol) -> Option<(Symbol, crate::span::Span)> {
+    for p in &init.params {
+        if let Some(default) = &p.default {
+            let mut written = crate::det::HashSet::default();
+            collect_written_locals(default, &mut written);
+            if written.contains(param_name) || stmt_exits(default) || stmt_may_return(default) {
+                return None;
+            }
+        }
+    }
     let stmts: &[Expr] = match &*init.body.node {
         ExprNode::Seq { exprs } => exprs.as_slice(),
         _ => std::slice::from_ref(&init.body),
@@ -10994,9 +11072,8 @@ fn compute_class_object_provenance(
     let empty = crate::det::HashMap::default();
     let empty_refl = crate::det::HashSet::default();
     for lc in &app.library_classes {
-        let openings = lc_by_name.get(&lc.name).map_or(&[][..], Vec::as_slice);
         for m in lc.methods().filter(|m| m.visibility != MethodVisibility::Public && m.params.is_empty()) {
-            let safe_memo = |ivar: &Symbol, span: crate::span::Span| !ivar_written_elsewhere(openings, m.receiver, ivar, span);
+            let safe_memo = |ivar: &Symbol, span: crate::span::Span| !ivar_written_elsewhere(&lc_by_name, &lc.name, m.receiver, ivar, span);
             let owner = Some((&lc.name, m.receiver));
             if let Some(tail_non_nil) =
                 expr_class_provenance(&m.body, classes, flags, &empty, &empty_refl, &hash_readers, owner, Some(&safe_memo))
@@ -11293,10 +11370,26 @@ fn compute_class_object_provenance(
                         let mut blk_locals = locals.clone();
                         let mut blk_refl = refl_locals.clone();
                         let mut blk_guarded = guarded.clone();
+                        // A block can execute multiple times (e.g. `each { f(k); k = [] }`),
+                        // so invalidate any captured local written anywhere inside the block
+                        // before visiting its body.
+                        if !blk_locals.is_empty() || !blk_refl.is_empty() {
+                            let mut blk_written = crate::det::HashSet::default();
+                            collect_written_locals(blk, &mut blk_written);
+                            for w in &blk_written {
+                                blk_locals.remove(w);
+                                blk_refl.remove(w);
+                            }
+                        }
                         if let ExprNode::Lambda { params, extra_params, body, .. } = &*blk.node {
                             for p in params.iter().chain(extra_params.iter().map(|p| &p.name)) {
                                 blk_locals.remove(p);
                                 blk_refl.remove(p);
+                            }
+                            for p in extra_params {
+                                if let Some(d) = &p.default {
+                                    self.visit(d, &mut blk_locals, &mut blk_refl, &mut blk_guarded, written);
+                                }
                             }
                             let is_refl_iter = recv.as_ref().is_some_and(|r| {
                                 matches!(&*r.node, ExprNode::Send { method: m, .. } if m.as_str() == "reflect_on_all_associations")
@@ -11321,12 +11414,94 @@ fn compute_class_object_provenance(
                         }
                     }
                 }
-                ExprNode::Case { .. }
-                | ExprNode::CaseMatch { .. }
-                | ExprNode::While { .. }
-                | ExprNode::BeginRescue { .. }
+                ExprNode::While { cond, body, .. } => {
+                    let mark = written.len();
+                    let mut loop_locals = locals.clone();
+                    let mut loop_refl = refl_locals.clone();
+                    let mut loop_guarded = guarded.clone();
+                    // Invalidate loop-carried locals written in the condition or body BEFORE
+                    // visiting iteration 1 so a write like `while c; f(k); k = []; end` cannot
+                    // certify `k` on later iterations.
+                    if !loop_locals.is_empty() || !loop_refl.is_empty() {
+                        let mut loop_written = crate::det::HashSet::default();
+                        collect_written_locals(cond, &mut loop_written);
+                        collect_written_locals(body, &mut loop_written);
+                        for w in &loop_written {
+                            loop_locals.remove(w);
+                            loop_refl.remove(w);
+                        }
+                    }
+                    self.visit(cond, &mut loop_locals, &mut loop_refl, &mut loop_guarded, written);
+                    self.visit(body, &mut loop_locals, &mut loop_refl, &mut loop_guarded, written);
+                    for w in &written[mark..] {
+                        locals.remove(w);
+                        refl_locals.remove(w);
+                    }
+                }
+                ExprNode::Lambda { extra_params, body, .. } => {
+                    // A standalone lambda executes at an arbitrary later point (after captured
+                    // locals may have been reassigned) and its own parameters shadow outer
+                    // names, so analyze it with empty local/reflection state.
+                    let mark = written.len();
+                    let mut empty_locals = crate::det::HashMap::default();
+                    let mut empty_refl = crate::det::HashSet::default();
+                    let mut empty_guarded = crate::det::HashSet::default();
+                    for p in extra_params {
+                        if let Some(d) = &p.default {
+                            self.visit(d, &mut empty_locals, &mut empty_refl, &mut empty_guarded, written);
+                        }
+                    }
+                    self.visit(body, &mut empty_locals, &mut empty_refl, &mut empty_guarded, written);
+                    for w in &written[mark..] {
+                        locals.remove(w);
+                        refl_locals.remove(w);
+                    }
+                }
+                ExprNode::Case { scrutinee, arms } => {
+                    self.visit(scrutinee, locals, refl_locals, guarded, written);
+                    let mark = written.len();
+                    for arm in arms {
+                        let mut arm_locals = locals.clone();
+                        let mut arm_refl = refl_locals.clone();
+                        let mut arm_guarded = guarded.clone();
+                        if let crate::expr::Pattern::Expr { expr } = &arm.pattern {
+                            self.visit(expr, &mut arm_locals, &mut arm_refl, &mut arm_guarded, written);
+                        }
+                        if let Some(g) = &arm.guard {
+                            self.visit(g, &mut arm_locals, &mut arm_refl, &mut arm_guarded, written);
+                        }
+                        self.visit(&arm.body, &mut arm_locals, &mut arm_refl, &mut arm_guarded, written);
+                    }
+                    for w in &written[mark..] {
+                        locals.remove(w);
+                        refl_locals.remove(w);
+                    }
+                }
+                ExprNode::CaseMatch { scrutinee, arms, else_body } => {
+                    self.visit(scrutinee, locals, refl_locals, guarded, written);
+                    let mark = written.len();
+                    for arm in arms {
+                        let mut arm_locals = locals.clone();
+                        let mut arm_refl = refl_locals.clone();
+                        let mut arm_guarded = guarded.clone();
+                        if let Some((_, g)) = &arm.guard {
+                            self.visit(g, &mut arm_locals, &mut arm_refl, &mut arm_guarded, written);
+                        }
+                        self.visit(&arm.body, &mut arm_locals, &mut arm_refl, &mut arm_guarded, written);
+                    }
+                    if let Some(eb) = else_body {
+                        let mut else_locals = locals.clone();
+                        let mut else_refl = refl_locals.clone();
+                        let mut else_guarded = guarded.clone();
+                        self.visit(eb, &mut else_locals, &mut else_refl, &mut else_guarded, written);
+                    }
+                    for w in &written[mark..] {
+                        locals.remove(w);
+                        refl_locals.remove(w);
+                    }
+                }
+                ExprNode::BeginRescue { .. }
                 | ExprNode::RescueModifier { .. }
-                | ExprNode::Lambda { .. }
                 | ExprNode::BoolOp { .. }
                 | ExprNode::Let { .. } => {
                     let mark = written.len();
@@ -11553,16 +11728,26 @@ fn compute_class_object_provenance(
                         .all(|(arg_flags, has_splat)| !has_splat && arg_flags.get(i).copied() == Some(true))
                     {
                         out.insert((lc.name.clone(), MethodReceiver::Instance, init.name.clone(), i));
-                        // Propagate immutable `@ivar = param` into zero-arg ivar readers on `lc`.
+                        // Propagate immutable `@ivar = param` into zero-arg ivar readers on `lc`,
+                        // verifying every reopening of `lc` agrees on the reader definition.
                         if let Some((ivar, assign_span)) = initialize_assigned_ivar(init, &param.name)
-                            && !ivar_written_elsewhere(openings, MethodReceiver::Instance, &ivar, assign_span)
+                            && !ivar_written_elsewhere(&lc_by_name, &lc.name, MethodReceiver::Instance, &ivar, assign_span)
                         {
-                            for reader in lc.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
-                                if simple_ivar_reader_name(reader) == Some(&ivar) {
-                                    readers.insert(
-                                        (lc.name.clone(), MethodReceiver::Instance, reader.name.clone()),
-                                        ClassObjectReaderKind::NonNil,
-                                    );
+                            for opening in openings {
+                                for reader in opening.methods().filter(|m| m.receiver == MethodReceiver::Instance) {
+                                    if simple_ivar_reader_name(reader) == Some(&ivar) {
+                                        let all_openings_agree = openings.iter().all(|o| {
+                                            o.methods()
+                                                .filter(|m| m.receiver == MethodReceiver::Instance && m.name == reader.name)
+                                                .all(|m| simple_ivar_reader_name(m) == Some(&ivar))
+                                        });
+                                        if all_openings_agree {
+                                            readers.insert(
+                                                (lc.name.clone(), MethodReceiver::Instance, reader.name.clone()),
+                                                ClassObjectReaderKind::NonNil,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
