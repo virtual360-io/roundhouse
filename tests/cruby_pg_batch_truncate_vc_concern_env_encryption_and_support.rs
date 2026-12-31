@@ -422,6 +422,13 @@ fn cruby_postgresql_batched_truncate_and_transactional_fixture_reuse() {
                   blocked_multi_stmt = true
                 end
                 raise "expected multi-statement write after SELECT blocked" unless blocked_multi_stmt
+                blocked_quoted_cte = false
+                begin
+                  Db.exec("WITH \"x\" AS (SELECT 1) UPDATE widgets SET name = 'blocked'")
+                rescue ActiveRecord::ReadOnlyError
+                  blocked_quoted_cte = true
+                end
+                raise "expected quoted CTE name before write blocked" unless blocked_quoted_cte
               end
               raise "expected restored false" if ActiveRecord::Base.current_preventing_writes
               ActiveRecord::Base.connected_to(role: :reading) do

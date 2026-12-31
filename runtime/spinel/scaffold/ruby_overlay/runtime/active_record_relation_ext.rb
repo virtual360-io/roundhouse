@@ -3780,7 +3780,7 @@ module ActiveRecord
                 i += 1
               end
             end
-            out << " "
+            out << " _q "
             prev_ident = false
           elsif !prev_ident && b == 36 && (after = skip_pg_dollar_quote(bytes, i))
             i = after

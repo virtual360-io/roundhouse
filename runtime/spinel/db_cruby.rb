@@ -75,8 +75,8 @@ module Db
   def self._note_non_txn_write!(conn, sql)
     return if conn.transaction_active?
     s = sql.to_s.b
-    return if s.start_with?("ROLLBACK", "PRAGMA", "BEGIN", "SAVEPOINT", "RELEASE", "SELECT ") && !s.include?(";")
-    return if s.match?(/\A\s*(?:ROLLBACK|PRAGMA|BEGIN|SAVEPOINT|RELEASE|SELECT)\b/i) && !s.include?(";")
+    return if s.start_with?("ROLLBACK", "PRAGMA", "BEGIN", "SAVEPOINT", "SELECT ") && !s.include?(";")
+    return if s.match?(/\A\s*(?:ROLLBACK|PRAGMA|BEGIN|SAVEPOINT|SELECT)\b/i) && !s.include?(";")
     @epoch_lock.synchronize { @non_txn_write_epoch += 1 }
   end
   WRITE_PERMIT_TIMEOUT = 5.0
