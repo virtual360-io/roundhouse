@@ -56,6 +56,7 @@ pub(super) enum Recipe {
     /// `Owner.method` with no arguments: an enum's class method.
     EnumOf { path: String, owners: Vec<String>, method: String },
     Keys(Box<Recipe>),
+    Values(Box<Recipe>),
     Merge(Box<Recipe>, Box<Recipe>),
     /// One literal label: the argument of `<<`.
     Label(String),
@@ -171,6 +172,7 @@ impl Recipe {
             // Both return the receiver's contents unchanged.
             ("freeze" | "dup", []) => Recipe::of(&receiver, owners, table, file),
             ("keys", []) => Some(Recipe::Keys(Box::new(Recipe::of(&receiver, owners, table, file)?))),
+            ("values", []) => Some(Recipe::Values(Box::new(Recipe::of(&receiver, owners, table, file)?))),
             ("merge", [other]) => Some(Recipe::Merge(
                 Box::new(Recipe::of(&receiver, owners, table, file)?),
                 Box::new(Recipe::of(other, owners, table, file)?),
@@ -247,7 +249,7 @@ impl Recipe {
     fn reads_enum_method(&self) -> bool {
         match self {
             Recipe::EnumOf { .. } => true,
-            Recipe::Keys(inner) => inner.reads_enum_method(),
+            Recipe::Keys(inner) | Recipe::Values(inner) => inner.reads_enum_method(),
             Recipe::Merge(left, right) => left.reads_enum_method() || right.reads_enum_method(),
             Recipe::Fixed(_)
             | Recipe::Const { .. }
@@ -387,6 +389,20 @@ impl EnumConstants {
             Recipe::Keys(inner) => match self.evaluate(inner, loading)? {
                 Value::Map { pairs, .. } => Some(Value::List(pairs.into_iter().map(|(label, _)| label).collect())),
                 Value::List(_) => None, // Array#keys: NoMethodError.
+            },
+            Recipe::Values(inner) => match self.evaluate(inner, loading)? {
+                Value::Map { pairs, .. } => {
+                    let labels: Option<Vec<String>> = pairs
+                        .into_iter()
+                        .map(|(_, val)| match val {
+                            Literal::Str { value } => Some(value),
+                            Literal::Sym { value } => Some(value.as_str().to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    Some(Value::List(labels?))
+                }
+                Value::List(_) => None, // Array#values: NoMethodError.
             },
             Recipe::Merge(left, right) => {
                 // Only the indifferent hash: a plain Hash keeps `:a` and

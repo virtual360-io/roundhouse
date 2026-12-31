@@ -1,0 +1,16 @@
+module ActionView
+  module ViewHelpers
+    def self.haml_attrs: (untyped attrs) -> String
+    def self.haml_merge: (untyped first, untyped rest) -> Hash[String, untyped]
+    HAML_MERGED: String
+    def self.haml_nested_merge: (untyped first, untyped rest) -> Hash[String, untyped]
+    def self.haml_object: (untyped object, ?untyped prefix) -> Hash[String, untyped]
+    def self.haml_underscore: (String name) -> String
+    def self.haml_merged: (untyped attrs) -> Hash[String, untyped]
+    def self.haml_class: (String static_classes, untyped value) -> String
+    def self.haml_id: (String static_id, untyped value) -> String
+    def self.haml_class_text: (untyped value) -> String
+    def self.haml_list: (untyped value) -> Array[String]
+    def self.haml_nested: (String name, untyped attrs) -> Hash[String, untyped]
+  end
+end

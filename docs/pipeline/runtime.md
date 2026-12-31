@@ -1341,16 +1341,27 @@ _vips.rb`, swapped in for the comment-only `runtime/active_storage
 _processor.rb` by `project.rs` when the app declares any variant, with
 `ruby-vips` added to `spin.toml` (the spinel-ruby-vips spin package, a
 subset of the gem over the system libvips) or the Gemfile (the gem).
-`resize_to_limit` / `resize_to_fit` lower (libvips `thumbnail`, fit
-within, never enlarge); `resize_to_fill`, `rotate` and saver options do
-not, and a variant carrying one is left undeclared so the runtime's
-`ArgumentError` names it. A variation with no `format:` keeps a web
+`resize_to_limit` and `resize_to_fit` lower to libvips `thumbnail_buffer`
+with `size: :down` (fit within, never enlarge; `NamedVariant#transformations`
+reports `:resize_to_fit` while the digest stays `"limit-..."` for backwards
+compatibility). `resize_to_fill` lowers to `thumbnail_buffer(..., crop: :centre)`
+on CRuby/JRuby (appended via `active_storage_processor_fill_cruby.rb`) and is
+explicitly refused on Spinel (`project::report_spinel_resize_to_fill`).
+Allowlisted `format:` (`png`, `jpg`, `jpeg`, `gif`, `webp`, `avif`),
+`saver: { strip:, quality: }` (libvips suffix options such as `.webp[Q=80,strip]`,
+omitting `Q=` for `png`/`gif`), `preprocessed: true/false` (enqueuing
+`ActiveStorage::TransformJob` on commit), and 2-integer constant dimension
+arrays inlined at ingest/splice time all lower; unsupported options (`rotate`,
+unknown saver keys, Proc `preprocessed:`) leave the declaration unclaimed. A
+variation with no `format:` keeps a web
 image's own format and transcodes anything else to PNG, Rails'
-`default_variant_format`. The representation route carries
-`Variation#encode` where Rails carries a signed transformation key,
-decodes it and processes on request, as Rails' controller does; the
-digest is that same encoding, so a database shared with a Rails
-process keeps one record per digest scheme. Purging a blob purges its
+`default_variant_format`. The representation route carries an HMAC-signed
+`Variation#encode` (`MessageVerifier.data_envelope(..., "variation", ...)`)
+over `Variation#digest` where Rails carries a signed transformation key,
+verifying and processing on request; unsigned 3-part legacy keys perform a
+read-only DB lookup without running libvips or ffmpeg, and unverifiable or
+forged keys fall back to the identity poster (previewable) or original blob
+(non-previewable). Purging a blob purges its
 variant records, their image blobs and their files first. The app's
 libvips loader policy (`Vips.block_untrusted(true)`, `Vips.block(op,
 true)` in an initializer) is lifted at ingest onto the `Rails

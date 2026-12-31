@@ -449,6 +449,33 @@ pub fn emit_expr(e: &Expr) -> String {
     if is_locked_external_gem_constant(e) {
         return emit_node(&e.node);
     }
+    if e.decisions & crate::expr::TRY_FALLBACK_GUARD != 0
+        && carries_body_statements()
+        && let ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, left, right, .. } = &*e.node
+        && let ExprNode::Send { recv: Some(call_recv), method, .. } = &*right.node
+    {
+        let lhs = emit_expr(left);
+        if lhs == emit_expr(call_recv) {
+            let sym = emit_literal(&crate::expr::Literal::Sym { value: method.clone() });
+            let is_cheap = matches!(&*left.node, ExprNode::Var { .. } | ExprNode::SelfRef);
+            if is_cheap {
+                let call_s = emit_expr(right);
+                return format!("(::NilClass === {lhs} ? nil : ({lhs}.respond_to?({sym}) ? {call_s} : nil))");
+            }
+            let tmp = format!("__rh_try_{}_{}", e.span.start, e.span.end);
+            let mut rebound = right.clone();
+            if let ExprNode::Send { recv: Some(r), .. } = &mut *rebound.node {
+                let mut held = Expr::new(
+                    left.span,
+                    ExprNode::Var { id: crate::ident::VarId(0), name: crate::ident::Symbol::from(tmp.as_str()) },
+                );
+                held.ty = r.ty.clone();
+                *r = held;
+            }
+            let call_s = emit_expr(&rebound);
+            return format!("(::NilClass === ({tmp} = {lhs}) ? nil : ({tmp}.respond_to?({sym}) ? {call_s} : nil))");
+        }
+    }
     // A constant of `X`'s `class << self` lives on its singleton class.
     if e.decisions & crate::expr::SINGLETON_CONSTANT_REF != 0
         && carries_body_statements()
@@ -794,7 +821,12 @@ fn emit_node(n: &ExprNode) -> String {
             // Multi-stmt Seq as RHS (mattr/cattr block defaults) must
             // group so the assign value is the last expression — bare
             // newlines end the statement after the first line.
-            let rhs = emit_expr(value);
+            // An unbraced kwargs Hash (`a: 1, b: 2`) is only valid as a
+            // call argument, never as an assignment RHS.
+            let rhs = match &*value.node {
+                ExprNode::Hash { entries, kwargs: true } => emit_hash(entries, false),
+                _ => emit_expr(value),
+            };
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
             let rhs = if is_multi_seq(value)
@@ -814,7 +846,10 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::OpAssign { target, op, value } => {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
-            let rhs = emit_expr(value);
+            let rhs = match &*value.node {
+                ExprNode::Hash { entries, kwargs: true } => emit_hash(entries, false),
+                _ => emit_expr(value),
+            };
             let rhs = if is_multi_seq(value)
                 || assigns_as_modifier_if(value)
                 || is_word_bool_op(value)
@@ -939,7 +974,10 @@ fn emit_node(n: &ExprNode) -> String {
         ExprNode::KeywordSplat { value } => format!("**{}", paren_multiline(emit_arg(value))),
         ExprNode::MultiAssign { targets, value } => {
             let lhs: Vec<String> = targets.iter().map(emit_lvalue).collect();
-            let rhs = emit_expr(value);
+            let rhs = match &*value.node {
+                ExprNode::Hash { entries, kwargs: true } => emit_hash(entries, false),
+                _ => emit_expr(value),
+            };
             // Group multi-statement Seq / Let / modifier-if / word-bool RHS
             // identically to Assign: bare newlines otherwise assign the first
             // statement to the targets and discard the rest (e.g. `a, b = Current.set(...) { ... }`).
@@ -1538,11 +1576,32 @@ pub(super) fn emit_arg(e: &Expr) -> String {
     // Not only a `raise`: any command (`puts "x"`, `raise "x"` read as a send) does not parse as a hash value, an
     // array element or one of several arguments (`{ title: raise "boom" }`).
     let open_ended = renders_open_ended(e);
-    if renders_as_trailing_modifier(e) || renders_as_command_with_block(e) || is_multi_seq(e) || multi_assign || binding || open_ended {
+    if renders_as_trailing_modifier(e)
+        || renders_as_command_with_block(e)
+        || renders_with_do_block(e)
+        || is_multi_seq(e)
+        || is_word_bool_op(e)
+        || multi_assign
+        || binding
+        || open_ended
+    {
         format!("({})", emit_expr(e))
     } else {
         emit_expr(e)
     }
+}
+
+/// Does `e` emit as a `Send` carrying a `do ... end` block?
+/// `do ... end` binds looser than `,` and `:` inside keyword arguments
+/// (`f a: x.reject do |y| y end, b: 1` is a Ruby syntax error), so in
+/// argument / hash-value position it must be parenthesized.
+fn renders_with_do_block(e: &Expr) -> bool {
+    matches!(
+        &*e.node,
+        ExprNode::Send { block: Some(blk), .. }
+            if blk.hint() != &Some(crate::expr::IrHint::StrictLambdaBlock)
+                && matches!(&*blk.node, ExprNode::Lambda { block_style: crate::expr::BlockStyle::Do, .. })
+    )
 }
 
 /// Does `e` emit as a paren-less call with arguments AND a `do` block
@@ -1912,12 +1971,49 @@ pub(super) fn emit_send_base(
         .iter()
         .enumerate()
         .map(|(idx, arg)| {
-            if allow_bare_trailing_kwargs && idx + 1 == args.len() {
+            let is_last = idx + 1 == args.len();
+            if allow_bare_trailing_kwargs && is_last {
                 if let ExprNode::Hash { entries, kwargs: false } = &*arg.node
                     && !entries.is_empty()
                     && arg.decisions & crate::expr::NORMALIZED_TRAILING_KWARGS != 0
                 {
                     return emit_hash(entries, true);
+                }
+            }
+            let has_following_positional = args[idx + 1..].iter().any(|next| {
+                next.decisions & crate::expr::ERASED_KEYWORD_SPLAT == 0
+                    && !matches!(
+                        &*next.node,
+                        ExprNode::Hash { kwargs: true, .. }
+                            | ExprNode::KeywordSplat { .. }
+                            | ExprNode::ForwardKeywords
+                            | ExprNode::ForwardKeywordsWithPairs { .. }
+                    )
+            });
+            if has_following_positional {
+                // Bare `k: v`, `**`, `k: v, **`, and `**expr` are syntax errors
+                // when followed by a positional argument (e.g. `I18n.translate_any(key,
+                // { scope: S, ** }, "", ...)`), so wrap them in an explicit Hash literal.
+                match &*arg.node {
+                    ExprNode::ForwardKeywords => return "{ ** }".to_string(),
+                    ExprNode::ForwardKeywordsWithPairs { entries } => {
+                        let pairs = emit_hash(entries, true);
+                        return if pairs.is_empty() {
+                            "{ ** }".to_string()
+                        } else {
+                            format!("{{ {pairs}, ** }}")
+                        };
+                    }
+                    ExprNode::KeywordSplat { value } => {
+                        return format!("{{ **{} }}", paren_multiline(emit_arg(value)));
+                    }
+                    ExprNode::Hash { entries, kwargs: true } => {
+                        return emit_hash(entries, false);
+                    }
+                    _ if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                        return format!("{{ **{} }}", paren_multiline(emit_arg(arg)));
+                    }
+                    _ => {}
                 }
             }
             emit_keyword_forward_arg(arg)

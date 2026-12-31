@@ -38,10 +38,10 @@
 //! marked [`crate::expr::CONSTANT_STATEMENT`] instead, and written back
 //! among the constants, in source order.
 //!
-//! A plain Ruby class on the model path (`include ActiveModel::Model`) is
-//! marked by the same rules, for its statements that reach outside it
-//! ([`crate::lower::model_to_library::reaches_outside`]): the model's
-//! own macros are its path's to lower.
+//! A model (`app.models`) is marked by the same rules, for its statements
+//! that reach outside it
+//! ([`crate::lower::model_to_library::reaches_outside`]): the model's own
+//! macros are the model path's to lower.
 
 use crate::det::HashSet;
 
@@ -167,10 +167,8 @@ pub(super) fn mark(app: &mut App) {
             Check { owner: &name, index: &index, constants: &constants, alias_copies: &alias_copies, singleton }.mark(expr);
         }
     }
-    let plain: HashSet<crate::ident::ClassId> =
-        app.models.iter().filter(|m| app.is_plain_ruby_model(m)).map(|m| m.name.clone()).collect();
     let alias_copies = HashSet::default();
-    for model in app.models.iter_mut().filter(|m| plain.contains(&m.name)) {
+    for model in &mut app.models {
         let name = model.name.0.as_str().to_string();
         // Its own file's only: a Concern block's constant is the Concern's to Ruby, and the splice writes it here.
         let constants: HashSet<String> = crate::lower::model_to_library::collect_model_constants(model)
@@ -179,10 +177,15 @@ pub(super) fn mark(app: &mut App) {
             .map(|(n, _)| n.as_str().to_string())
             .collect();
         let check = Check { owner: &name, index: &index, constants: &constants, alias_copies: &alias_copies, singleton: false };
-        for item in &mut model.body {
+        let outward: Vec<bool> = model
+            .body
+            .iter()
+            .map(|item| matches!(item, ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::reaches_outside(expr, model)))
+            .collect();
+        for (item, outward) in model.body.iter_mut().zip(outward) {
             let ModelBodyItem::Unknown { expr, .. } = item else { continue };
             // Not one naming a local of the class body, which a model does not carry.
-            if crate::lower::model_to_library::reaches_outside(expr) && binds_its_locals(expr, &mut Vec::new()) {
+            if outward && binds_its_locals(expr, &mut Vec::new()) {
                 check.mark(expr);
             }
         }

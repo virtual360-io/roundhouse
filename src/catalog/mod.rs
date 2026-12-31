@@ -1200,6 +1200,15 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
             "ActiveRecord::Reflection::AssociationReflection",
         )),
     },
+    CatalogedMethod {
+        name: "reflect_on_attachment",
+        receiver: ReceiverContext::Class,
+        effect: EffectClass::Pure,
+        chain: ChainKind::NotApplicable,
+        return_kind: Some(ReturnKind::ClassRef(
+            "ActiveStorage::Reflection::HasAttachedReflection",
+        )),
+    },
     // Class-level default for `has_rich_text` / `has_markdown`
     // `strict_loading:` kwargs — a Bool reader on every AR model.
     CatalogedMethod {

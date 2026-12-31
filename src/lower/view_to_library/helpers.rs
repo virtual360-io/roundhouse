@@ -415,7 +415,7 @@ pub(super) fn is_markup_helper_call(e: &Expr, ctx: &ViewCtx) -> bool {
         ExprNode::Send { recv: None, method, args, block: None, parenthesized }
             if matches!(
                 super::walker::classify_template_helper(method.as_str(), args, *parenthesized, ctx),
-                Some(LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
+                Some(SelectDate { .. } | LinkTo { .. } | LinkToIf { .. } | ButtonTo { .. } | ContentTag { .. }
                     | CsrfMetaTags | CspMetaTag | TurboRefreshTag { .. } | StylesheetLinkTag { .. }
                     | JavascriptImportmapTags { .. } | EngineImportmapTags { .. } | SettledImportmap { .. }
                     | TurboStreamFrom { .. } | ContentForGetter { .. })
@@ -446,6 +446,11 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         RenderAttrs { attrs } => {
             Some(view_helpers_call("render_attrs", vec![rewrite_helpers_in_expr(attrs, ctx)]))
         }
+        HamlAttrs { attrs } => Some(view_helpers_call("haml_attrs", vec![rewrite_helpers_in_expr(attrs, ctx)])),
+        HamlObject { args } => Some(view_helpers_call("haml_object", args.iter().map(|a| rewrite_helpers_in_expr(a, ctx)).collect())),
+        HamlMerge { first, rest } => {
+            Some(view_helpers_call("haml_merge", vec![rewrite_helpers_in_expr(first, ctx), rewrite_helpers_in_expr(rest, ctx)]))
+        }
         HamlClass { static_classes, value } => Some(view_helpers_call(
             "haml_class",
             vec![rewrite_helpers_in_expr(static_classes, ctx), rewrite_helpers_in_expr(value, ctx)],
@@ -464,6 +469,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
         // Rails' `pluralize` returns a String that isn't html-safe (the
         // word is the caller's), so the template escapes it, as it does
         // `truncate`'s.
+        SelectDate { args } => super::form_builder::select_date(args, ctx),
         Pluralize { count, word, plural } => {
             let count = rewrite_helpers_in_expr(*count, ctx);
             let word = rewrite_helpers_in_expr(*word, ctx);
@@ -474,6 +480,13 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             Some(view_helpers_call("html_escape", vec![pluralized]))
         }
         // Rails' `escape_javascript` answers an html-safe String only for an html-safe text; `<%= %>` escapes the rest.
+        // Each branch is html-safe or not by itself.
+        EscapeJavascript { text } if matches!(&*text.node, ExprNode::If { .. }) => {
+            let ExprNode::If { cond, then_branch, else_branch } = &*text.node else { unreachable!() };
+            let js = |text: &Expr| emit_view_helper_call(&EscapeJavascript { text }, ctx);
+            let node = ExprNode::If { cond: super::predicates::rewrite_predicates_in(&rewrite_helpers_in_expr(cond, ctx), ctx), then_branch: js(then_branch)?, else_branch: js(else_branch)? };
+            Some(Expr { ty: Some(crate::ty::Ty::Str), ..Expr::new(text.span, node) })
+        }
         EscapeJavascript { text } => {
             // A receiverless helper (`content_tag`, `link_to`, `raw`) answers markup Rails marks html-safe.
             // Not every helper: one answering plain text (`dom_id`, `pluralize`) is unsafe in Rails and escaped by `<%= %>`.
@@ -1728,7 +1741,7 @@ fn emit_url_arg(url: &Expr, ctx: &ViewCtx, string_ok: bool) -> Option<Expr> {
     // local as `blob_path(blob.id)`. A nilable one (`Attached#blob` is
     // `Blob?`) too: the runtime answers "" for nil rather than raising.
     if let Some(crate::ty::Ty::Class { id, .. }) = url.ty.as_ref().map(crate::ty::Ty::peel_nilable)
-        && matches!(id.0.as_str(), "ActiveStorage::Blob" | "ActiveStorage::Attachment" | "ActiveStorage::Attached")
+        && matches!(id.0.as_str(), "ActiveStorage::Blob" | "ActiveStorage::Attachment" | "ActiveStorage::Attached" | "ActiveStorage::OneAttachment")
     {
         return Some(route_helpers_call("rails_blob_path", vec![rewrite_helpers_in_expr(url, ctx)]));
     }

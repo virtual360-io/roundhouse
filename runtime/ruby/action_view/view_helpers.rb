@@ -1932,6 +1932,11 @@ module ActionView
       sanitize_id_byte(b)
     end
 
+    # An id under a form's `namespace:` known only at render, "" for none.
+    def self.namespaced_id(namespace, id)
+      namespace == "" ? id : "#{namespace}_#{id}"
+    end
+
     def self.object_name_id(name)
       id = object_name_part(name)
       id.end_with?("_") ? id[0, id.length - 1].to_s : id
@@ -2184,6 +2189,105 @@ module ActionView
         i += 1
       end
       out + "</select>\n"
+    end
+
+    # `date_select` and `select_date` (`lower::date_select`): the parts of `layout` in order, `1` a select of the year, `2`
+    # of the month and `3` of the day, and `a`, `b` and `c` the same as hidden fields. `missing` is shown for no value.
+    def self.date_select_html(name, id, positional, layout, value, missing, today, first_year, last_year, months, two_digits, blank, prompts, separator, attrs, hidden_attrs)
+      src = value == "" ? missing : value
+      empty = src == ""
+      read = src.split("-")
+      # Not cut at the fourth digit: a year may have more.
+      year = read.length < 3 ? 0 : read[0].to_s.to_i
+      raise("a date select's value #{src} is no date") if !empty && year < 1
+      year = 1 if empty
+      month = empty ? 0 : read[1].to_s.to_i
+      day = empty ? 0 : read[2].to_s.to_i
+      # As in Rails: a day nobody picks is the first, which every month has.
+      day = 1 if layout.include?("c")
+      middle = empty ? today[0, 4].to_s.to_i : year
+      shown = html_escape(name)
+      # Not 0 for one that is not given: Rails takes it for a year.
+      first = first_year == -1_000_000 ? middle - 5 : first_year
+      last = last_year == -1_000_000 ? middle + 5 : last_year
+      # One loop to a method: Elixir's emit takes no more.
+      years = layout.include?("1") ? year_options(first, last, empty ? -1_000_000 : year) : ""
+      month_rows = month_options(months.split("|"), month)
+      days = day_options(two_digits, day)
+      shown_parts = ""
+      out = ""
+      i = 0
+      while i < layout.length
+        part = layout[i, 1].to_s
+        out = out + separator if shown_parts != "" && "123".include?(part)
+        shown_parts = shown_parts + part if "123".include?(part)
+        n = "1a".include?(part) ? 1 : ("2b".include?(part) ? 2 : 3)
+        held = n == 1 ? year : (n == 2 ? month : day)
+        rows = date_part_rows(n, years, month_rows, days)
+        field = n == 1 ? "year" : (n == 2 ? "month" : "day")
+        input_name = positional ? "#{shown}(#{n}i)]" : "#{shown}[#{field}]"
+        input_id = positional ? "#{id}_#{n}i" : "#{id}_#{field}"
+        if "123".include?(part)
+          out = out + %(<select id="#{input_id}" name="#{input_name}"#{attrs}>\n) + date_select_first(blank, prompts, n) + rows + "</select>\n"
+        else
+          out = out + %(<input type="hidden" id="#{input_id}" name="#{input_name}" value="#{held == 0 ? 1 : held}" autocomplete="off"#{hidden_attrs} />\n)
+        end
+        i += 1
+      end
+      out
+    end
+
+    def self.date_part_rows(part, years, months, days)
+      return years if part == 1
+      part == 2 ? months : days
+    end
+
+    def self.date_select_first(blank, prompts, part)
+      out = blank ? %(<option value="" label=" "></option>\n) : ""
+      return out if prompts == ""
+      asked = prompts.split("|")
+      # Not `asked[part - 1]` alone: empty prompts split into none.
+      text = asked.length < part ? "" : asked[part - 1].to_s
+      out + %(<option value="">#{html_escape(text)}</option>\n)
+    end
+
+    def self.month_options(labels, selected)
+      out = ""
+      i = 0
+      while i < 12
+        out = out + select_option(i + 1, selected, labels[i].to_s)
+        i += 1
+      end
+      out
+    end
+
+    def self.day_options(two_digits, selected)
+      out = ""
+      i = 1
+      while i <= 31
+        text = two_digits && i < 10 ? "0#{i}" : i.to_s
+        out = out + select_option(i, selected, text)
+        i += 1
+      end
+      out
+    end
+
+    def self.year_options(first, last, selected)
+      step = first < last ? 1 : -1
+      count = first < last ? last - first : first - last
+      raise("There are too many years options to be built. Are you sure you haven't mistyped something? You can provide the :max_years_allowed parameter.") if count > 1000
+      out = ""
+      i = 0
+      while i <= count
+        y = first + i * step
+        out = out + select_option(y, selected, y.to_s)
+        i += 1
+      end
+      out
+    end
+
+    def self.select_option(value, selected, text)
+      value == selected ? %(<option value="#{value}" selected="selected">#{text}</option>\n) : %(<option value="#{value}">#{text}</option>\n)
     end
 
     # One attribute of a date or time field, `kind` its input's type, in Rails 8.1.4's format of a date's or a time's
@@ -2681,9 +2785,64 @@ module ActionView
       tokens.join(" ")
     end
 
+    # One HAML tag's attributes, as haml 7.5.2 writes them. The names come sorted; a list, a nested Hash and names only the
+    # page knows are for `runtime/gems/haml`, which the strict targets don't load.
+    def self.haml_attrs(attrs)
+      out = ""
+      attrs.each do |k, v|
+        name = k.to_s
+        if v.is_a?(Hash)
+          v.each do |inner_k, inner_v|
+            out = out + haml_attr(k.to_s + "-" + inner_k.to_s.tr("_", "-"), inner_v)
+          end
+        else
+          out = out + haml_attr(name, v)
+        end
+      end
+      out
+    end
+
+    # Not a class or an id in both, which only `runtime/gems/haml` puts together.
+    def self.haml_merge(first, rest)
+      first.merge(rest)
+    end
+
+    def self.haml_attr(given, v)
+      name = haml_attr_name(given)
+      return "" if name == ""
+      return haml_boolean_attr?(name) ? "" : " #{name}=\"\"" if v.nil?
+      if haml_boolean_attr?(name)
+        return "" if v.is_a?(FalseClass)
+        return " #{name}" if v.is_a?(TrueClass)
+      end
+      return " #{name}=\"\"" if v.is_a?(FalseClass) && (name == "class" || name == "id")
+      " #{name}=\"#{attr_escape(v.to_s)}\""
+    end
+
+    # Not as haml writes it where the name would end early: a key is data too, and could open another attribute.
+    def self.haml_attr_name(name)
+      return name unless name.include?(" ") || name.include?(">") || name.include?("\"") || name.include?("'") ||
+                         name.include?("<") || name.include?("/") || name.include?("=") || name.include?("\n") ||
+                         name.include?("\t") || name.include?("\r") || name.include?("\f")
+      xml_name_escape(name)
+    end
+
+    # Haml's own list, which isn't Rails': `download` is there, `nomodule` isn't.
+    def self.haml_boolean_attr?(name)
+      name == "disabled" || name == "readonly" || name == "multiple" || name == "checked" || name == "autobuffer" ||
+        name == "autoplay" || name == "controls" || name == "loop" || name == "selected" || name == "hidden" ||
+        name == "scoped" || name == "async" || name == "defer" || name == "reversed" || name == "ismap" ||
+        name == "seamless" || name == "muted" || name == "required" || name == "autofocus" || name == "novalidate" ||
+        name == "formnovalidate" || name == "open" || name == "pubdate" || name == "itemscope" ||
+        name == "allowfullscreen" || name == "default" || name == "inert" || name == "sortable" ||
+        name == "truespeed" || name == "typemustmatch" || name == "download" ||
+        name == "data" || name == "aria" || name.start_with?("data-") || name.start_with?("aria-")
+    end
+
     # Not without the "_" for an empty value: Haml 7.5.1 leaves out nil and false alone.
     def self.haml_id(static_id, value)
       return static_id if value.nil? || value.is_a?(FalseClass)
+      return value.to_s if static_id == ""
       static_id + "_" + value.to_s
     end
 

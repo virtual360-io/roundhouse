@@ -80,7 +80,7 @@ use crate::ident::Symbol;
 
 pub fn apply_html_safe_lowering(app: &mut App) {
     apply_filter_chain_h_exemption(app);
-    let components_of = components(app);
+    let components_of = crate::lower::renderable::renderable_classes(app);
     let read = |app: &App, lc: &crate::dialect::LibraryClass, m: &crate::dialect::MethodDef| {
         !components_of.contains(lc.name.0.as_str())
             && !app.helper_modules.contains(&lc.name)
@@ -142,7 +142,9 @@ pub fn apply_html_safe_lowering(app: &mut App) {
     if !app.native_object_extend {
         super::markup_text::apply(app);
     }
-    let components = components(app);
+    // `markup_text::apply` only rewrites method bodies and never changes
+    // `render_in` definitions, superclasses, or includes, so `components_of`
+    // stays valid.
     // CRuby and JRuby (`app.native_object_extend`) ship `SafeString`
     // (`String#html_safe` / `html_safe?` + SafeString-aware `html_escape`),
     // so view helpers (`app/helpers/*.rb`) keep their runtime `.html_safe`
@@ -152,7 +154,7 @@ pub fn apply_html_safe_lowering(app: &mut App) {
     // Model methods and strict targets still erase the mark statically.
     let preserve_helpers = app.native_object_extend;
     for lc in &mut app.library_classes {
-        if components.contains(lc.name.0.as_str()) {
+        if components_of.contains(lc.name.0.as_str()) {
             continue;
         }
         for m in lc.methods_mut().filter(|m| {
@@ -179,16 +181,6 @@ pub fn apply_html_safe_lowering(app: &mut App) {
             }
         }
     }
-}
-
-// Nor a component's (a class whose instances answer `render_in`, a ViewComponent): it renders on the view context too,
-// and its marks reach the page through the gem's code (a slot's `to_s`), past any lowering that reads the mark.
-fn components(app: &App) -> crate::det::HashSet<String> {
-    app.library_classes
-        .iter()
-        .filter(|lc| crate::lower::renderable::renders_itself(app, &lc.name))
-        .map(|lc| lc.name.0.as_str().to_string())
-        .collect()
 }
 
 // A source gem's method runs on the view context at request time (simple_form's `content = "".html_safe`, then
@@ -278,7 +270,7 @@ pub fn spinel_keeps_marks(app: &App) -> bool {
 /// The methods whose marks `lower_for_target` would erase, as `(class, class method?, name)`: where Spinel keeps the
 /// marks, what they return can be a `SafeString` the analyzer types as String.
 pub fn spinel_marked_methods(app: &App) -> crate::det::HashSet<(String, bool, String)> {
-    let components = components(app);
+    let components = crate::lower::renderable::renderable_classes(app);
     let render_kw = app_has_forwarded_render(app);
     app.library_classes
         .iter()
@@ -311,7 +303,7 @@ pub fn lower_for_target(app: &App, target: crate::build_target::BuildTarget) -> 
         e.node.for_each_child(&mut |c| found |= marks(c));
         found
     }
-    let components = components(app);
+    let components = crate::lower::renderable::renderable_classes(app);
     let kept = |lc: &crate::dialect::LibraryClass, m: &crate::dialect::MethodDef, sources: &[crate::span::SourceFile]| {
         from_source_gem(sources, m) || components.contains(lc.name.0.as_str())
     };

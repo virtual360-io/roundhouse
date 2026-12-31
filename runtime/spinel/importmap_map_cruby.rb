@@ -26,8 +26,8 @@ module Importmap
     end
 
     def resolve(path, resolver)
-      answer = resolver.path_to_asset(path)
-      view_helpers?(resolver) ? served(path, answer) : answer
+      return nil if view_helpers?(resolver) && missing?(path)
+      resolver.path_to_asset(path)
     end
 
     alias_method :integrity_of_asset, :integrity_of

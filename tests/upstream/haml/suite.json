@@ -1,0 +1,38 @@
+{
+  "upstream": "https://github.com/haml/haml",
+  "tag": "v7.5.2",
+  "commit": "4a89a4639a5bb4e6e28e1763227cabfb106e5d8b",
+  "license": "MIT",
+  "compiles": true,
+  "requires": [
+    "test_helper"
+  ],
+  "replaces": [
+    "haml",
+    "tilt",
+    "temple"
+  ],
+  "survey": "test/haml/{engine,filters}/*_test.rb",
+  "extra_files": [
+    "MIT-LICENSE"
+  ],
+  "files": [
+    "test/haml/engine/attributes_test.rb",
+    "test/haml/engine/comment_test.rb",
+    "test/haml/engine/doctype_test.rb",
+    "test/haml/engine/indent_test.rb",
+    "test/haml/engine/multiline_test.rb",
+    "test/haml/engine/new_attribute_test.rb",
+    "test/haml/engine/old_attribute_test.rb",
+    "test/haml/engine/script_test.rb",
+    "test/haml/engine/silent_script_test.rb",
+    "test/haml/engine/tag_test.rb",
+    "test/haml/engine/text_test.rb",
+    "test/haml/engine/whitespace_test.rb",
+    "test/haml/filters/cdata_test.rb",
+    "test/haml/filters/css_test.rb",
+    "test/haml/filters/javascript_test.rb",
+    "test/haml/filters/plain_test.rb",
+    "test/haml/filters/ruby_test.rb"
+  ]
+}

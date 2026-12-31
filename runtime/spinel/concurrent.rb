@@ -19,19 +19,20 @@
 #
 # ONLY THE SURFACE THE APP AND ITS SUITE REACH IS PORTED — `post`,
 # `shutdown`, `kill`, `wait_for_termination`, `completed_task_count`
-# and the size readers — plus `CyclicBarrier#wait` for the
-# race-condition test, and `Map`'s `[]` / `[]=` / `compute_if_absent` /
-# `clear` / `keys` / `each_pair` and its default block (Mutex+Hash; not the gem's lock-free table). The gem's tuning
-# knobs (`idletime`, the fallback policies other than `:abort`,
-# `min_threads` pre-spawn) are accepted where a caller passes them and
+# and the size readers — plus `SingleThreadExecutor`, `ScheduledTask`
+# without its rescheduling, `CyclicBarrier#wait` for the
+# race-condition test, and `Map`'s readers, `compute`,
+# the `_if_absent` pair and `delete`, with its default block. The gem's tuning
+# knobs (`idletime`, `min_threads` pre-spawn) are accepted where a caller passes them and
 # do nothing: a worker here is a green thread parked on a Queue, which
 # costs nothing to keep.
 #
 # Semantics kept from the gem, because the suite observes them:
 # * A task posted when no worker is idle and the pool is under
 #   `max_threads` spawns a worker; otherwise it queues; a queue at
-#   `max_queue` (when > 0) raises `RejectedExecutionError`, as does a
-#   post after `shutdown`. The `:abort` policy, the gem's default.
+#   `max_queue` (when > 0) refuses it, as does a pool after `shutdown`:
+#   `RejectedExecutionError` under the `:abort` policy, the gem's
+#   default, false under `:discard`, the single thread executor's.
 # * `completed_task_count` counts tasks that RAN, raised or not. The
 #   pool never lets a task's exception escape the worker.
 # * `shutdown` lets queued tasks drain; `kill` drops them and stops the
@@ -49,10 +50,15 @@ module Concurrent
   class RejectedExecutionError < StandardError
   end
 
+  class CancelledOperationError < StandardError
+  end
+
   class ThreadPoolExecutor
     def initialize(min_threads: 0, max_threads: 8, max_queue: 0, idletime: 60, fallback_policy: :abort)
       @max_threads = max_threads
       @max_queue = max_queue
+      raise ArgumentError, "#{fallback_policy} is not a valid fallback policy" unless [:abort, :discard, :caller_runs].include?(fallback_policy)
+      @fallback_policy = fallback_policy
       @queue = Queue.new
       @lock = Mutex.new
       @workers = []
@@ -89,7 +95,9 @@ module Concurrent
     end
 
     def shutdown?
-      !running?
+      done = false
+      @lock.synchronize { done = !@running && @live == 0 }
+      done
     end
 
     # The gem spawns when no worker is READY — parked on the queue
@@ -97,22 +105,21 @@ module Concurrent
     # own `pop`, so a burst of posts ahead of the first pick-up grows
     # the pool toward `max_threads` rather than queueing on one thread.
     def post(&task)
-      spawn = false
+      raise ArgumentError, "no block given" if task.nil?
+      refusal = ""
       @lock.synchronize do
-        raise RejectedExecutionError, "pool is shut down" unless @running
-        if @idle == 0 && @live < @max_threads
-          spawn = true
+        if !@running
+          refusal = "pool is shut down"
+        elsif @idle == 0 && @live < @max_threads
+          # A worker takes this lock before its first task, so `kill` cannot miss it.
+          @workers.push(spawn_worker)
           @live += 1
         elsif @max_queue > 0 && @queue.size >= @max_queue
-          raise RejectedExecutionError, "queue is full"
+          refusal = "queue is full"
         end
-        # Value position: the `if` above has no `else`, and with a
-        # raising arm spinel types the join by the first arm alone
-        # (matz/spinel#4464). The block's value is not read.
-        nil
+        @queue.push(task) if refusal.empty?
       end
-      spawn_worker if spawn
-      @queue.push(task)
+      return fall_back(refusal, &task) unless refusal.empty?
       true
     end
 
@@ -156,8 +163,19 @@ module Concurrent
 
     private
 
+    def fall_back(refusal, &task)
+      raise RejectedExecutionError, refusal if @fallback_policy == :abort
+      return false if @fallback_policy == :discard
+      begin
+        task.call
+      rescue StandardError
+        nil
+      end
+      true
+    end
+
     def spawn_worker
-      t = Thread.new do
+      Thread.new do
         loop do
           @lock.synchronize { @idle += 1 }
           task = @queue.pop
@@ -171,58 +189,106 @@ module Concurrent
           @lock.synchronize { @completed += 1 }
         end
         @lock.synchronize do
-          @live -= 1
+          # Not below the 0 that `kill` sets.
+          @live -= 1 if @live > 0
           @workers.delete(Thread.current)
         end
       end
-      @lock.synchronize { @workers.push(t) }
-      nil
     end
   end
 
   class FixedThreadPool < ThreadPoolExecutor
-    def initialize(num_threads, max_queue: 0)
-      super(min_threads: num_threads, max_threads: num_threads, max_queue: max_queue)
+    def initialize(num_threads, max_queue: 0, fallback_policy: :abort)
+      super(min_threads: num_threads, max_threads: num_threads, max_queue: max_queue, fallback_policy: fallback_policy)
     end
   end
 
-  # Not the gem's lock-free table: one Mutex around a Hash makes each
-  # call atomic, and `compute_if_absent` runs its block under that lock,
-  # as the gem's MRI backend does.
+  class SingleThreadExecutor < ThreadPoolExecutor
+    def initialize(options = {})
+      options.each_key { |name| raise ArgumentError, "unknown keyword: #{name.inspect}" unless name == :fallback_policy }
+      super(min_threads: 1, max_threads: 1, fallback_policy: options.fetch(:fallback_policy, :discard))
+    end
+  end
+
+  # Not the gem's table: a Mutex around each touch of one Hash. The block
+  # of `compute` or `compute_if_absent` runs under the write lock alone,
+  # as in the gem's MRI backend: readers go on beside it, and it may read
+  # the map but not write it (ThreadError).
   class Map
+    MISSING = Object.new
+
     def initialize(&default)
       @hash = {}
       @lock = Mutex.new
+      @write_lock = Mutex.new
       @default = default
     end
 
     # Not inside the lock: the default block writes back through `[]=` (tzinfo's StringDeduper), and the Mutex is not reentrant.
     def [](key)
-      value = nil
-      found = false
-      @lock.synchronize do
-        found = @hash.key?(key)
-        value = @hash[key] if found
-      end
-      return value if found || @default.nil?
+      value = stored(key)
+      return value unless MISSING.equal?(value)
+      return nil if @default.nil?
       @default.call(self, key)
     end
 
     def []=(key, value)
-      @lock.synchronize { @hash[key] = value }
+      @write_lock.synchronize { store(key, value) }
       value
     end
 
+    def key?(key)
+      !MISSING.equal?(stored(key))
+    end
+
+    def fetch(key, default = MISSING)
+      value = stored(key)
+      return value unless MISSING.equal?(value)
+      return yield(key) if block_given?
+      raise KeyError, "key not found" if MISSING.equal?(default)
+      default
+    end
+
     def compute_if_absent(key)
-      value = nil
-      @lock.synchronize do
-        value = @hash.key?(key) ? @hash[key] : (@hash[key] = yield)
+      value = stored(key)
+      return value unless MISSING.equal?(value)
+      @write_lock.synchronize do
+        value = stored(key)
+        if MISSING.equal?(value)
+          value = yield
+          store(key, value)
+        end
       end
       value
     end
 
+    def put_if_absent(key, value)
+      added = false
+      present = compute_if_absent(key) do
+        added = true
+        value
+      end
+      added ? nil : present
+    end
+
+    def compute(key)
+      value = nil
+      @write_lock.synchronize do
+        previous = stored(key)
+        value = yield(MISSING.equal?(previous) ? nil : previous)
+        value.nil? ? remove(key) : store(key, value)
+      end
+      value
+    end
+
+    def delete(key)
+      value = nil
+      @write_lock.synchronize { value = remove(key) }
+      value
+    end
+
     def clear
-      @lock.synchronize { @hash.clear }
+      @write_lock.synchronize { @lock.synchronize { @hash.clear } }
       self
     end
 
@@ -232,12 +298,41 @@ module Concurrent
       keys
     end
 
+    def values
+      values = []
+      @lock.synchronize { values = @hash.values }
+      values
+    end
+
+    def each_value
+      values.each { |value| yield value }
+      self
+    end
+
     # Over a copy, not under the lock: the block may write the map (the gem's backend walks a copy too), and the Mutex is not reentrant.
     def each_pair
       pairs = []
       @lock.synchronize { pairs = @hash.to_a }
       pairs.each { |pair| yield pair[0], pair[1] }
       self
+    end
+
+    private
+
+    def stored(key)
+      value = MISSING
+      @lock.synchronize { value = @hash[key] if @hash.key?(key) }
+      value
+    end
+
+    def store(key, value)
+      @lock.synchronize { @hash[key] = value }
+    end
+
+    def remove(key)
+      value = nil
+      @lock.synchronize { value = @hash.delete(key) }
+      value
     end
   end
 
@@ -348,7 +443,7 @@ module Concurrent
 
     def complete?
       done = false
-      @lock.synchronize { done = @state != :pending }
+      @lock.synchronize { done = settled? }
       done
     end
 
@@ -387,7 +482,7 @@ module Concurrent
     def wait(timeout = nil)
       deadline = timeout.nil? ? nil : Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout.to_f
       @lock.synchronize do
-        while @state == :pending
+        until settled?
           if deadline.nil?
             @cv.wait(@lock)
           else
@@ -417,6 +512,137 @@ module Concurrent
       end
       raise err if state == :rejected && !err.nil?
       val
+    end
+
+    def reason
+      err = nil
+      @lock.synchronize { err = @reason }
+      err
+    end
+
+    private
+
+    def settled?
+      @state == :fulfilled || @state == :rejected
+    end
+  end
+
+  # A thread waits for each task, where the gem keeps one timer thread and a queue: a green thread costs little.
+  class ScheduledTask < IVar
+    # Not `new(delay, &task)`: spinel refuses a caller's block that reads a local once `new` passes it on.
+    def self.execute(delay, options = {}, &task)
+      new(delay, options, task).execute
+    end
+
+    def initialize(delay, options = {}, held = nil, &block)
+      task = block || held
+      raise ArgumentError, "no block given" if task.nil?
+      raise ArgumentError, "seconds must be greater than zero" if delay.to_f < 0.0
+      options.each_key { |name| raise ArgumentError, "unknown keyword: #{name.inspect}" unless name == :executor }
+      executor = options[:executor]
+      raise ArgumentError, "executor not recognized by '#{executor}'" unless executor.nil? || executor.is_a?(ThreadPoolExecutor)
+      super()
+      @state = :unscheduled
+      @delay = delay.to_f
+      @executor = executor
+      @task = task
+    end
+
+    def initial_delay
+      @delay
+    end
+
+    def unscheduled?
+      in_state?(:unscheduled)
+    end
+
+    def pending?
+      in_state?(:pending)
+    end
+
+    def processing?
+      in_state?(:processing)
+    end
+
+    def execute
+      return self unless move(:unscheduled, :pending)
+      # The gem's timer hands a task this near to the executor in the caller's thread.
+      if @delay <= 0.01
+        hand_over
+      else
+        Thread.new do
+          wait(@delay)
+          begin
+            hand_over if pending?
+          rescue RejectedExecutionError
+            nil
+          end
+        end
+      end
+      self
+    end
+
+    def cancel
+      cancelled = false
+      @lock.synchronize do
+        if @state == :pending || @state == :unscheduled
+          @state = :rejected
+          @reason = CancelledOperationError.new
+          @cv.broadcast
+          cancelled = true
+        end
+        nil
+      end
+      cancelled
+    end
+
+    private :set, :fail
+
+    private
+
+    def in_state?(state)
+      here = false
+      @lock.synchronize { here = @state == state }
+      here
+    end
+
+    def move(from, to)
+      moved = false
+      @lock.synchronize do
+        if @state == from
+          @state = to
+          moved = true
+        end
+        nil
+      end
+      moved
+    end
+
+    def hand_over
+      if @executor.nil?
+        Thread.new { run }
+      else
+        @executor.post { run }
+      end
+      nil
+    end
+
+    def run
+      return unless move(:pending, :processing)
+      value = nil
+      reason = nil
+      begin
+        value = @task.call
+      rescue Exception => e
+        reason = e
+      end
+      @lock.synchronize do
+        @value = value
+        @reason = reason
+        @state = reason.nil? ? :fulfilled : :rejected
+        @cv.broadcast
+      end
+      nil
     end
   end
 end

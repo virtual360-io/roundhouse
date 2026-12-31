@@ -296,6 +296,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             class_attributes: _, noted: _,
             conditional_definitions,
             is_sorbet_generic: _,
+            includes_view_helpers,
         } = match walk_decl_body(block.body(), &owner, file, DeclBodyMode::Instance) {
             Ok(body) => body,
             Err(_) => continue,
@@ -305,6 +306,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let opening = LibraryClass {
              ran,
             conditional_definitions,
+            includes_view_helpers,
             ..LibraryClass::new(owner)
         }.with_methods(methods);
         out.push(ClassEvalOpening { start: node.location().start_offset() as u32, phase, opening, bare_constants, rooted_constants });
@@ -1279,13 +1281,14 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _ } =
+        let DeclBody { includes, mut ran, methods, constants, unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _, includes_view_helpers } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         ran.take_walked(constants, includes, unknown_calls);
         out.push(LibraryClass {
              ran,
             conditional_definitions,
+            includes_view_helpers,
             ..LibraryClass::new(name)
         }.with_methods(methods));
     }
@@ -1397,7 +1400,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _ } =
+    let DeclBody { includes, mut ran, methods, constants, mut unknown_calls, class_body_calls: _, class_attributes: _, noted: _, conditional_definitions, is_sorbet_generic: _, includes_view_helpers } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     for call in &mut unknown_calls {
@@ -1416,6 +1419,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
             superclass_of: None,
         }),
         conditional_definitions,
+        includes_view_helpers,
         ..LibraryClass::new(owner)
     }.with_methods(methods)))
 }
@@ -1914,6 +1918,7 @@ pub(super) fn library_class_and_struct_base(
         class_body_calls: _,
         class_attributes: _, noted: _, conditional_definitions,
         is_sorbet_generic,
+        includes_view_helpers,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
     if class.superclass().is_some()
@@ -2026,6 +2031,7 @@ pub(super) fn library_class_and_struct_base(
              ran,
             conditional_definitions,
             is_sorbet_generic,
+            includes_view_helpers,
             ..LibraryClass::new(owner)
         }.with_methods(methods),
         base,
@@ -3286,10 +3292,13 @@ fn struct_constant_spec<'pr>(value: &ruby_prism::Node<'pr>, enclosing: &[ruby_pr
                 }
                 // Not over a member: Ruby's block `attr_accessor :a` replaces the member's reader with one of `@a`, which this class cannot tell from the member.
                 if statements.body().iter().any(|stmt| {
-                    stmt.as_call_node().is_some_and(|call| {
-                        matches!(constant_id_str(&call.name()).as_ref(), "attr_reader" | "attr_writer" | "attr_accessor" | "delegate")
-                            && call.arguments().is_some_and(|a| a.arguments().iter().any(|arg| symbol_value(&arg).is_some_and(|n| members.iter().any(|m| m.as_str() == n))))
-                    })
+                    visibility::inline_accessor(&stmt)
+                        .map(|(_, call)| call)
+                        .or_else(|| stmt.as_call_node())
+                        .is_some_and(|call| {
+                            matches!(constant_id_str(&call.name()).as_ref(), "attr_reader" | "attr_writer" | "attr_accessor" | "delegate")
+                                && call.arguments().is_some_and(|a| a.arguments().iter().any(|arg| symbol_value(&arg).is_some_and(|n| members.iter().any(|m| m.as_str() == n))))
+                        })
                 }) {
                     return None;
                 }
@@ -3532,6 +3541,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         class_body_calls: _,
         class_attributes: _, noted: _, conditional_definitions,
         is_sorbet_generic: _,
+        includes_view_helpers,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     take_class_ivar_initializers(&mut unknown_calls).into_iter().for_each(|write| ran.take(write));
     let mut methods = methods;
@@ -3541,6 +3551,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         is_module: true,
          ran,
         conditional_definitions,
+        includes_view_helpers,
         ..LibraryClass::new(owner)
     }.with_methods(methods))
 }
@@ -3891,6 +3902,8 @@ pub(super) struct DeclBody {
     pub(super) conditional_definitions: Vec<crate::dialect::ConditionalDefinitions>,
     /// The body itself says `extend T::Generic` (`LibraryClass::is_sorbet_generic`).
     pub(super) is_sorbet_generic: bool,
+    /// The body included an `ActionView::Helpers::*` marker module (`LibraryClass::includes_view_helpers`).
+    pub(super) includes_view_helpers: bool,
 }
 
 impl DeclBody {
@@ -4267,7 +4280,7 @@ fn conditional_definitions(
                 arm.nested.push(conditional_definitions(&stmt, owner, file, class_side, visibility, methods, walked)?);
                 continue;
             }
-            if let Some(call) = visibility::conditional_accessor(&stmt) {
+            if let Some((_, call)) = visibility::conditional_accessor(&stmt) {
                 let kw = constant_id_str(&call.name());
                 let name_span = super::util::node_span(&stmt, file);
                 for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
@@ -4676,21 +4689,24 @@ fn reject_conditional_accessor(node: &ruby_prism::Node<'_>, file: &str) -> Inges
     fn body_declares(body: Option<ruby_prism::Node<'_>>) -> bool {
         body.is_some_and(|body| {
             flatten_statements(body).iter().any(|stmt| {
-                stmt.as_call_node().is_some_and(|call| {
-                    call.receiver().is_none()
-                        && matches!(
-                            constant_id_str(&call.name()),
-                            "attr_reader"
-                                | "attr_writer"
-                                | "attr_accessor"
-                                | "cattr_reader"
-                                | "cattr_writer"
-                                | "cattr_accessor"
-                                | "mattr_reader"
-                                | "mattr_writer"
-                                | "mattr_accessor"
-                        )
-                })
+                visibility::inline_accessor(stmt)
+                    .map(|(_, call)| call)
+                    .or_else(|| stmt.as_call_node())
+                    .is_some_and(|call| {
+                        call.receiver().is_none()
+                            && matches!(
+                                constant_id_str(&call.name()),
+                                "attr_reader"
+                                    | "attr_writer"
+                                    | "attr_accessor"
+                                    | "cattr_reader"
+                                    | "cattr_writer"
+                                    | "cattr_accessor"
+                                    | "mattr_reader"
+                                    | "mattr_writer"
+                                    | "mattr_accessor"
+                            )
+                    })
             })
         })
     }
@@ -4760,8 +4776,8 @@ fn only_defs(body: Option<ruby_prism::Node<'_>>) -> bool {
 fn concern_carrier_def_names(body: Option<ruby_prism::Node<'_>>, names: &mut HashSet<String>) {
     let Some(body) = body else { return };
     for stmt in flatten_statements(body) {
-        let definition = visibility::definition(&stmt).map(|d| d.as_node());
-        let target = definition.as_ref().unwrap_or(&stmt);
+        let unwrapped = visibility::unwrap_inline(&stmt);
+        let target = unwrapped.as_ref().unwrap_or(&stmt);
         if let Some(def) = target.as_def_node() {
             if def.receiver().is_none() {
                 names.insert(constant_id_str(&def.name()).to_string());
@@ -4860,8 +4876,8 @@ fn walk_decl_body_hosted<'pr>(
     let defined_instance_methods: HashSet<String> = statements
         .iter()
         .flat_map(|stmt| {
-            let definition = visibility::definition(stmt).map(|d| d.as_node());
-            let node = definition.as_ref().unwrap_or(stmt);
+            let unwrapped = visibility::unwrap_inline(stmt);
+            let node = unwrapped.as_ref().unwrap_or(stmt);
             let mut names = Vec::new();
             if let Some(def) = node.as_def_node()
                 && def.receiver().is_none()
@@ -5083,8 +5099,10 @@ fn walk_decl_body_hosted<'pr>(
             continue;
         }
         let definition = visibility::definition(&statement).map(|d| d.as_node());
-        let stmt = definition.as_ref().unwrap_or(&statement);
-        if stmt.as_def_node().is_none() && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
+        let inline_acc = visibility::inline_accessor(&statement).map(|(_, c)| c.as_node());
+        let is_inline = definition.is_some() || inline_acc.is_some();
+        let stmt = definition.as_ref().or(inline_acc.as_ref()).unwrap_or(&statement);
+        if !is_inline && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
             // Only bare instance-visibility markers end Ruby's module_function
             // mode. Named and inline forms don't change that lexical mode.
             let call = statement.as_call_node().unwrap();
@@ -5711,12 +5729,14 @@ fn walk_decl_body_hosted<'pr>(
                     for inner in inner_stmts {
                         // `attr_reader :name` here defines the reader on the includer: the module's reader, so its ivar is typed.
                         if hoisted_alias_target(&inner, &alias_targets)
-                            && let Some(call) = inner.as_call_node()
+                            && let Some(call) = visibility::inline_accessor(&inner)
+                                .map(|(_, c)| c)
+                                .or_else(|| inner.as_call_node())
                         {
                             let span = Span {
                                 file: super::sources::file_id(file),
-                                start: call.location().start_offset() as u32,
-                                end: call.location().end_offset() as u32,
+                                start: inner.location().start_offset() as u32,
+                                end: inner.location().end_offset() as u32,
                             };
                             for name in call.arguments().into_iter().flat_map(|a| a.arguments().iter()).filter_map(|a| a.as_symbol_node()) {
                                 let name = String::from_utf8_lossy(name.unescaped()).into_owned();
@@ -5753,12 +5773,28 @@ fn walk_decl_body_hosted<'pr>(
                             && concern_class_defs.as_ref().is_none_or(|carrier| {
                                 let Some(body) = sc.body() else { return true };
                                 !flatten_statements(body).iter().any(|stmt| {
-                                    let definition = visibility::definition(stmt).map(|d| d.as_node());
-                                    let Some(def) = definition.as_ref().unwrap_or(stmt).as_def_node() else {
-                                        return false;
-                                    };
-                                    def.receiver().is_none()
-                                        && carrier.contains(constant_id_str(&def.name()))
+                                    let unwrapped = visibility::unwrap_inline(stmt);
+                                    let target = unwrapped.as_ref().unwrap_or(stmt);
+                                    if let Some(def) = target.as_def_node() {
+                                        return def.receiver().is_none()
+                                            && carrier.contains(constant_id_str(&def.name()));
+                                    }
+                                    if let Some(call) = target.as_call_node()
+                                        && call.receiver().is_none()
+                                        && matches!(
+                                            constant_id_str(&call.name()),
+                                            "attr_reader" | "attr_writer" | "attr_accessor"
+                                        )
+                                    {
+                                        let kw = constant_id_str(&call.name());
+                                        return call.arguments().into_iter().flat_map(|a| a.arguments().iter()).any(|arg| {
+                                            symbol_value(&arg).is_some_and(|attr| {
+                                                (kw != "attr_writer" && carrier.contains(&attr))
+                                                    || (kw != "attr_reader" && carrier.contains(&format!("{attr}=")))
+                                            })
+                                        });
+                                    }
+                                    false
                                 })
                             })
                         {
@@ -5923,8 +5959,11 @@ fn walk_decl_body_hosted<'pr>(
                                     // sibling.
                                     let segs: Vec<&str> =
                                         path.iter().map(|p| p.as_str()).collect();
-                                    if crate::ingest::util::is_view_helper_marker_include(&segs)
-                                        || crate::ingest::util::is_serialization_marker_include(&segs)
+                                    if crate::ingest::util::is_view_helper_marker_include(&segs) {
+                                        out.includes_view_helpers = true;
+                                        continue;
+                                    }
+                                    if crate::ingest::util::is_serialization_marker_include(&segs)
                                         || crate::ingest::util::is_concern_marker_include(&segs)
                                     {
                                         continue;
@@ -6054,10 +6093,13 @@ fn walk_decl_body_hosted<'pr>(
                         };
                         // Keep generated accessors at their source declaration when
                         // initializers and methods are emitted in body order.
+                        // Use outer `statement.location()` so inline wrappers
+                        // (`private attr_reader :x`) cover the full statement span,
+                        // matching `conditional_definitions` and `included_blocks`.
                         let name_span = Span {
                             file: super::sources::file_id(file),
-                            start: call.location().start_offset() as u32,
-                            end: call.location().end_offset() as u32,
+                            start: statement.location().start_offset() as u32,
+                            end: statement.location().end_offset() as u32,
                         };
                         for name in &names {
                             let want_reader = is_identified_by || kw.ends_with("_reader") || kw.ends_with("_accessor");
@@ -7260,7 +7302,12 @@ pub(crate) const COMPARABLE_METHODS: &[(&str, &str, &str)] = &[
 fn block_attr_readers(stmts: &[ruby_prism::Node<'_>]) -> crate::det::HashSet<String> {
     let mut out = crate::det::HashSet::default();
     for stmt in stmts {
-        let Some(call) = stmt.as_call_node() else { continue };
+        let Some(call) = visibility::inline_accessor(stmt)
+            .map(|(_, c)| c)
+            .or_else(|| stmt.as_call_node())
+        else {
+            continue;
+        };
         if call.receiver().is_some() || !matches!(constant_id_str(&call.name()), "attr_reader" | "attr_accessor") {
             continue;
         }
@@ -7286,7 +7333,9 @@ fn block_alias_targets(stmts: &[ruby_prism::Node<'_>], readers: &crate::det::Has
             let name = constant_id_str(&def.name()).to_string();
             bound.insert(name.clone(), false);
             redefined.insert(name);
-        } else if let Some(call) = stmt.as_call_node()
+        } else if let Some(call) = visibility::inline_accessor(stmt)
+            .map(|(_, c)| c)
+            .or_else(|| stmt.as_call_node())
             && call.receiver().is_none()
             && matches!(constant_id_str(&call.name()), "attr_reader" | "attr_accessor")
         {
@@ -7308,7 +7357,12 @@ fn block_alias_targets(stmts: &[ruby_prism::Node<'_>], readers: &crate::det::Has
 
 /// An `attr_reader` (not `attr_accessor`, whose writer stays the includer's) every name of which an alias targets.
 fn hoisted_alias_target(stmt: &ruby_prism::Node<'_>, targets: &crate::det::HashSet<String>) -> bool {
-    let Some(call) = stmt.as_call_node() else { return false };
+    let Some(call) = visibility::inline_accessor(stmt)
+        .map(|(_, c)| c)
+        .or_else(|| stmt.as_call_node())
+    else {
+        return false;
+    };
     if call.receiver().is_some() || constant_id_str(&call.name()) != "attr_reader" {
         return false;
     }
@@ -10126,13 +10180,15 @@ pub(in crate::ingest) fn ingest_concern_included_redefs(source: &[u8], file: &st
             let mut stmts = Vec::new();
             walk_dsl_stmts(block_body, &mut stmts);
             for inner in stmts {
-                if let Some(def) = inner.as_def_node() {
+                let unwrapped = visibility::unwrap_inline(&inner);
+                let target = unwrapped.as_ref().unwrap_or(&inner);
+                if let Some(def) = target.as_def_node() {
                     if def.receiver().is_none() {
                         out.push((id.clone(), Symbol::from(constant_id_str(&def.name()))));
                     }
                     continue;
                 }
-                let Some(c) = inner.as_call_node() else { continue };
+                let Some(c) = target.as_call_node() else { continue };
                 if c.receiver().is_some() {
                     continue;
                 }
@@ -10272,7 +10328,9 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     hook_definers.extend(hook_statement_definers(&direct, file).into_iter().map(|(name, span)| (name, at(span))));
                     for inner in &direct {
                         let Some(call) = inner.as_call_node().filter(|c| c.receiver().is_none()) else { continue };
-                        if matches!(&*constant_id_str(&call.name()), "include" | "extend") || super::visibility::marker(&call) {
+                        if matches!(&*constant_id_str(&call.name()), "include" | "extend")
+                            || (super::visibility::marker(&call) && super::visibility::inline_accessor(inner).is_none())
+                        {
                             continue;
                         }
                         dropped.push(at(super::util::node_span(inner, file)));
@@ -10708,6 +10766,21 @@ pub(super) fn hook_statement_definers(stmts: &[ruby_prism::Node<'_>], file: &str
         if let Some(def) = visibility::definition(stmt) {
             if def.receiver().is_none() {
                 push(Some(constant_id_str(&def.name()).to_string()));
+            }
+        } else if let Some((_, call)) = visibility::inline_accessor(stmt) {
+            let name = constant_id_str(&call.name());
+            for attr in call
+                .arguments()
+                .into_iter()
+                .flat_map(|a| a.arguments().iter())
+                .filter_map(|a| super::util::symbol_value(&a))
+            {
+                if name != "attr_writer" {
+                    push(Some(attr.clone()));
+                }
+                if name != "attr_reader" {
+                    push(Some(format!("{attr}=")));
+                }
             }
         } else if let Some(alias) = stmt.as_alias_method_node() {
             push(alias_keyword_name(&alias.new_name()));

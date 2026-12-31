@@ -2944,6 +2944,18 @@ fn synth_attr_reader(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
     }
 }
 
+/// `cond`, but not for a date sent in its parts: Rails keeps those apart, by names (`due(1i)`) that `due` is none of.
+fn without_parts(field: &Symbol, cond: Expr) -> Expr {
+    let span = Span::synthetic();
+    let fields = with_ty(Expr::new(span, ExprNode::Ivar { name: multiparameter_fields_field() }), Ty::Array { elem: Ty::Str.into() });
+    let send = |recv: Expr, method: &str, args: Vec<Expr>| {
+        with_ty(Expr::new(span, ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: false }), Ty::Bool)
+    };
+    let name = with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Str { value: field.as_str().into() } }), Ty::Str);
+    let right = send(send(fields, "include?", vec![name]), "!", vec![]);
+    with_ty(Expr::new(span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: Default::default(), left: cond, right }), Ty::Bool)
+}
+
 /// Copy the params record and clear only the copy's requested presence flags.
 /// A local alias can retain the receiver, so mutating it would change
 /// subsequent builds from the original permitted parameters.
@@ -3000,6 +3012,7 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
             left: includes(Literal::Sym { value: field.clone() }),
             right: includes(Literal::Str { value: field.as_str().into() }),
         });
+        let cond = without_parts(field, cond);
         let clear = setter(&provided,
                 Expr::new(
                     Span::synthetic(),
@@ -3022,62 +3035,7 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
         let mp_fields = multiparameter_fields_field();
         let mp_unsup = multiparameter_unsupported_field();
         let fields_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
-        let copy_mp = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: Some(with_ty(Expr::new(span, ExprNode::Ivar { name: mp_fields.clone() }), fields_ty.clone())),
-                method: Symbol::from("reject"),
-                args: Vec::new(),
-                block: Some(Expr::new(
-                    span,
-                    ExprNode::Lambda {
-                        params: vec![Symbol::from("__k")],
-                        rest_param: None,
-                        extra_params: Vec::new(),
-                        block_param: None,
-                        block_locals: Vec::new(),
-                        body: Expr::new(
-                            span,
-                            ExprNode::BoolOp {
-                                op: crate::expr::BoolOpKind::Or,
-                                surface: Default::default(),
-                                left: Expr::new(
-                                    span,
-                                    ExprNode::Send {
-                                        recv: Some(keys_read()),
-                                        method: Symbol::from("include?"),
-                                        args: vec![Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from("__k") })],
-                                        block: None,
-                                        parenthesized: true,
-                                    },
-                                ),
-                                right: Expr::new(
-                                    span,
-                                    ExprNode::Send {
-                                        recv: Some(keys_read()),
-                                        method: Symbol::from("include?"),
-                                        args: vec![Expr::new(
-                                            span,
-                                            ExprNode::Send {
-                                                recv: Some(Expr::new(span, ExprNode::Var { id: VarId(0), name: Symbol::from("__k") })),
-                                                method: Symbol::from("to_sym"),
-                                                args: Vec::new(),
-                                                block: None,
-                                                parenthesized: false,
-                                            },
-                                        )],
-                                        block: None,
-                                        parenthesized: true,
-                                    },
-                                ),
-                            },
-                        ),
-                        block_style: crate::expr::BlockStyle::Brace,
-                    },
-                )),
-                parenthesized: false,
-            },
-        );
+        let copy_mp = with_ty(Expr::new(span, ExprNode::Ivar { name: mp_fields.clone() }), fields_ty);
         stmts.push(setter(&mp_fields, copy_mp));
         stmts.push(setter(
             &mp_unsup,
@@ -4507,12 +4465,7 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
     let keys_read = || with_ty(Expr::new(span,
         ExprNode::Var { id: VarId(0), name: keys.clone() },
     ), keys_ty.clone());
-    let mp = Symbol::from("mp");
     let mp_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
-    let mp_read = || with_ty(
-        Expr::new(span, ExprNode::Var { id: VarId(2), name: mp.clone() }),
-        mp_ty.clone(),
-    );
     let mut stmts = vec![
         Expr::new(span, ExprNode::Assign {
             target: LValue::Var { id: VarId(1), name: result.clone() },
@@ -4523,18 +4476,7 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
                 method: Symbol::from("new"), args: vec![], block: None, parenthesized: false,
             }), owner_ty.clone()),
         }),
-        Expr::new(span, ExprNode::Assign {
-            target: LValue::Var { id: VarId(2), name: mp.clone() },
-            value: with_ty(Expr::new(span, ExprNode::Send {
-                recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] })),
-                method: Symbol::from("no_fields"), args: vec![], block: None, parenthesized: false,
-            }), mp_ty.clone()),
-        }),
     ];
-    let mp_ivar = || with_ty(
-        Expr::new(span, ExprNode::Ivar { name: multiparameter_fields_field() }),
-        mp_ty.clone(),
-    );
     for field in &spec.fields {
         let provided = provided_field(field);
         stmts.push(setter(field, with_ty(
@@ -4559,35 +4501,10 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
             left: includes(Literal::Sym { value: field.clone() }),
             right: includes(Literal::Str { value: field.as_str().into() }),
         });
-        let field_str = with_ty(
-            Expr::new(span, ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } }),
-            Ty::Str,
-        );
-        let push_mp = Expr::new(span, ExprNode::If {
-            cond: with_ty(Expr::new(span, ExprNode::Send {
-                recv: Some(mp_ivar()),
-                method: Symbol::from("include?"),
-                args: vec![field_str.clone()],
-                block: None,
-                parenthesized: false,
-            }), Ty::Bool),
-            then_branch: Expr::new(span, ExprNode::Send {
-                recv: Some(mp_read()),
-                method: Symbol::from("<<"),
-                args: vec![field_str],
-                block: None,
-                parenthesized: false,
-            }),
-            else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
-        });
-        let keep = Expr::new(span, ExprNode::Seq {
-            exprs: vec![
-                setter(&provided, with_ty(
-                    Expr::new(span, ExprNode::Ivar { name: provided.clone() }), Ty::Bool,
-                )),
-                push_mp,
-            ],
-        });
+        let cond = without_parts(field, cond);
+        let keep = setter(&provided, with_ty(
+            Expr::new(span, ExprNode::Ivar { name: provided.clone() }), Ty::Bool,
+        ));
         let clear = setter(&provided,
             Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: false } }),
         );
@@ -4600,26 +4517,14 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
             },
         ));
     }
-    stmts.push(setter(&multiparameter_fields_field(), mp_read()));
-    let has_mp = with_ty(Expr::new(span, ExprNode::Send {
-        recv: Some(with_ty(Expr::new(span, ExprNode::Send {
-            recv: Some(mp_read()),
-            method: Symbol::from("length"),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        }), Ty::Int)),
-        method: Symbol::from(">"),
-        args: vec![with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } }), Ty::Int)],
-        block: None,
-        parenthesized: false,
-    }), Ty::Bool);
-    stmts.push(setter(&multiparameter_unsupported_field(), with_ty(Expr::new(span, ExprNode::BoolOp {
-        op: crate::expr::BoolOpKind::And,
-        surface: Default::default(),
-        left: has_mp,
-        right: with_ty(Expr::new(span, ExprNode::Ivar { name: multiparameter_unsupported_field() }), Ty::Bool),
-    }), Ty::Bool)));
+    stmts.push(setter(&multiparameter_fields_field(), with_ty(Expr::new(span, ExprNode::Send {
+        recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] })),
+        method: Symbol::from("no_fields"), args: vec![], block: None, parenthesized: false,
+    }), mp_ty)));
+    stmts.push(setter(
+        &multiparameter_unsupported_field(),
+        with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }), Ty::Bool),
+    ));
     stmts.push(result_read());
     let body = with_ty(Expr::new(span, ExprNode::Seq { exprs: stmts }), owner_ty.clone());
     MethodDef {

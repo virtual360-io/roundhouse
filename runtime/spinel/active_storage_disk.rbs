@@ -16,6 +16,10 @@ module ActiveStorage
     def download: () ?{ (String chunk) -> untyped } -> String?
   end
 
+  class OneAttachment
+    def download: () ?{ (String chunk) -> untyped } -> String?
+  end
+
   class Blob
     def download: () ?{ (String chunk) -> untyped } -> String?
     def self.compute_checksum: (String data) -> String

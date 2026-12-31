@@ -35,10 +35,12 @@ pub(super) fn emit_flagged_collection_render(
     }
     let render = emit_render_partial(rp, ctx)?;
     // After the locals `bind_locals_once` binds, the `each` is last.
-    let mut stmts = match &*render.node {
-        ExprNode::Seq { exprs } => exprs.clone(),
-        _ => vec![render],
-    };
+    let mut stmts = vec![render];
+    while let Some(ExprNode::Seq { exprs }) = stmts.last().map(|last| &*last.node) {
+        let exprs = exprs.clone();
+        stmts.pop();
+        stmts.extend(exprs);
+    }
     let mut each = stmts.pop()?;
     let ExprNode::Send { method, block: Some(block), .. } = &mut *each.node else {
         return None;
@@ -242,6 +244,11 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
         // each receiver, and the element class's partial renders each
         // record, exactly as `render partial: "posts/post", collection:
         // <chain>` does.
+        // Not a component or another object that answers `render_in`, whose class names no partial.
+        RenderPartial::TypedRecord { record, class, partial, locals } => {
+            ctx.model_lineage.contains_key(class.as_str()).then_some(())?;
+            emit_render_partial(&RenderPartial::Named { partial, arg: None, locals: Some(locals.unwrap_or_default()), object: Some(record) }, ctx)
+        }
         RenderPartial::TypedCollection { collection, partial, locals } => {
             bind_locals_once((*collection).clone(), *locals, collection.span, ctx, |recv, locals| {
                 emit_named_collection_each(recv, partial, None, locals, ctx)
@@ -659,6 +666,29 @@ fn caller_record_ivar(ctx: &ViewCtx, module: &str, method: &str) -> Expr {
     }
 }
 
+fn place_lit(value: i64) -> Expr {
+    Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value } })
+}
+
+/// `locals` with `<name>_counter` read from `place`, where they or the partial (`reads`) have it: Rails sets the element's
+/// place over a local of the name.
+fn numbered_locals(
+    name: &str,
+    locals: Option<&[(Expr, Expr)]>,
+    place: &Symbol,
+    reads: impl Fn(&str) -> bool,
+) -> Option<Vec<(Expr, Expr)>> {
+    let counter = format!("{name}_counter");
+    let entries = locals.unwrap_or_default();
+    let is_counter = |k: &Expr| local_key_name(k).as_deref() == Some(counter.as_str());
+    if !reads(&counter) && !entries.iter().any(|(k, _)| is_counter(k)) {
+        return None;
+    }
+    let mut out: Vec<_> = entries.iter().filter(|(k, _)| !is_counter(k)).cloned().collect();
+    out.push((lit_sym(Symbol::from(counter.as_str())), var_ref(place.clone())));
+    Some(out)
+}
+
 /// `render partial: "…", collection: xs, as: :x` — iterate `xs`, calling
 /// the named partial per element.
 fn emit_named_collection_each(
@@ -668,8 +698,19 @@ fn emit_named_collection_each(
     locals: Option<&[(Expr, Expr)]>,
     ctx: &ViewCtx,
 ) -> Option<Expr> {
-    let (var_name, render_call) = named_collection_item_render(partial, as_name, locals, ctx)?;
-    let inner = accumulator_append_call(render_call, ctx);
+    let base = partial.rsplit('/').next().unwrap_or(partial);
+    let place = Symbol::from(format!("__at_{}", collection.span.start));
+    let folder = partial.rsplit_once('/').map(|(folder, _)| camelize_path(&snake_case(folder)));
+    let extras = folder.and_then(|folder| {
+        let stem = ctx.partial_stems.stem(&folder, base);
+        ctx.partial_extras.get(&(folder, stem.to_string()))
+    });
+    let numbered = numbered_locals(as_name.unwrap_or(base), locals, &place, |counter| extras.is_some_and(|names| names.iter().any(|n| n == counter)));
+    let (var_name, render_call) = named_collection_item_render(partial, as_name, numbered.as_deref().or(locals), ctx)?;
+    let mut inner = accumulator_append_call(render_call, ctx);
+    if numbered.is_some() {
+        inner = seq(vec![inner, bind_temp(&place, send(Some(var_ref(place.clone())), "+", vec![place_lit(1)], None, false)), nil_lit()]);
+    }
     let block_lambda = Expr::new(
         Span::synthetic(),
         ExprNode::Lambda { extra_params: Vec::new(),
@@ -681,13 +722,14 @@ fn emit_named_collection_each(
             block_style: BlockStyle::Brace,
         },
     );
-    Some(send(
+    let each = send(
         Some(collection.clone()),
         "each",
         Vec::new(),
         Some(block_lambda),
         false,
-    ))
+    );
+    Some(if numbered.is_some() { seq(vec![bind_temp(&place, place_lit(0)), each]) } else { each })
 }
 
 /// The name for a collection render's block param: `name`, or `name`
@@ -1248,7 +1290,10 @@ fn emit_partial_each(
     let plural_camel = camelize_path(&snake_case(plural_name));
     let stem = ctx.partial_stems.stem(&plural_camel, &singular);
     let mut extra = partial_extra_args(ctx, &plural_camel, &stem);
-    extra.extend(locals_extra_args(locals, &plural_camel, &stem, ctx));
+    let place = Symbol::from(format!("__at_{}", recv.span.start));
+    let extras = ctx.partial_extras.get(&(plural_camel.clone(), stem.to_string()));
+    let numbered = numbered_locals(&singular, locals, &place, |counter| extras.is_some_and(|names| names.iter().any(|n| n == counter)));
+    extra.extend(locals_extra_args(numbered.as_deref().or(locals), &plural_camel, &stem, ctx));
     let var_name = unshadowed(singular.chars().next().unwrap_or('x').to_string(), &extra);
 
     let mut call_args = vec![record_slot(ctx, &plural_camel, &stem, var_ref(var_name.clone()))];
@@ -1266,7 +1311,10 @@ fn emit_partial_each(
         None,
         true,
     );
-    let inner = accumulator_append_call(render_call, ctx);
+    let mut inner = accumulator_append_call(render_call, ctx);
+    if numbered.is_some() {
+        inner = seq(vec![inner, bind_temp(&place, send(Some(var_ref(place.clone())), "+", vec![place_lit(1)], None, false)), nil_lit()]);
+    }
     let block_lambda = Expr::new(
         Span::synthetic(),
         ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
@@ -1277,13 +1325,14 @@ fn emit_partial_each(
             block_style: BlockStyle::Brace,
         },
     );
-    send(
+    let each = send(
         Some(recv.clone()),
         "each",
         Vec::new(),
         Some(block_lambda),
         false,
-    )
+    );
+    if numbered.is_some() { seq(vec![bind_temp(&place, place_lit(0)), each]) } else { each }
 }
 
 /// What a block-less render passes in a partial's record slot: the

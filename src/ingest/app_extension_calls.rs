@@ -161,9 +161,16 @@ pub(super) fn mark(app: &mut App) {
         lock.has("paper_trail")
             && lock.gemfile_requires.get("paper_trail").is_none_or(|features| !features.is_empty())
     });
-    let plain: HashSet<crate::ident::ClassId> =
-        app.models.iter().filter(|m| app.is_plain_ruby_model(m)).map(|m| m.name.clone()).collect();
     let mut setter_calls = Vec::new();
+    // A model also calls other models' class methods. Its own by name stays reported: the replay would skip the
+    // definition-order checks a `self` call gets.
+    let mut with_models = singletons.clone();
+    for model in &app.models {
+        with_models
+            .entry(model.name.0.as_str().to_string())
+            .or_default()
+            .extend(model.methods().filter(|m| m.receiver == MethodReceiver::Class).map(|m| m.name.as_str().to_string()));
+    }
     for model in &mut app.models {
         let owner = model.name.0.as_str().to_string();
         let mut extended: Vec<usize> = Vec::new();
@@ -257,11 +264,16 @@ pub(super) fn mark(app: &mut App) {
             if let Some(recv) = recv
                 && !(method.as_str() == "extend" && block.is_none() && matches!(&*recv.node, ExprNode::SelfRef))
             {
-                // A plain Ruby class calls another of the app's classes, or what its own reader answers, as a
-                // library class does. Not with a local of the class body, which a model does not carry.
-                let on_app_class = app_class_called(&owner, Some(recv), method, &singletons);
-                if plain.contains(&model.name)
-                    && (on_app_class.is_some() || reads_through_own(recv, &direct))
+                // A model calls another of the app's classes, or what its own reader answers, as a library class
+                // does. Not with a local of the class body, which a model does not carry.
+                let on_app_class = app_class_called(&owner, Some(recv), method, &with_models)
+                    .filter(|name| *name != owner);
+                // A Concern's block names a constant from the Concern, so one the includer would answer
+                // differently (its own `Admin::Registry`) is not what Ruby calls.
+                let shadowed = expr.span.file != model.span.file
+                    && on_app_class.as_ref().is_some_and(|name| !crate::lower::model_to_library::written_as(recv, name));
+                if (on_app_class.is_some() || reads_through_own(recv, &direct))
+                    && !shadowed
                     && block.is_none()
                     && reads_no_local(recv)
                     && args.iter().all(reads_no_local)

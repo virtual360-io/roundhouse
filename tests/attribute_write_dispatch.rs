@@ -123,7 +123,6 @@ fn a_class_whose_writers_the_program_does_not_show_whole_is_left_alone() {
         ("  class_eval \"attr_accessor :total\"\n", ""),
         ("  has_money :total\n", ""),
         ("  attr_accessor(*FIELDS)\n", ""),
-        ("  private attr_accessor :total\n", ""),
         ("  attr_accessor :total if RUBY_VERSION > \"1\"\n", ""),
         ("  delegate :total=, to: :inner\n  def inner = nil\n", ""),
         ("  def method_missing(name, *args) = args.first\n  def respond_to_missing?(*) = true\n", ""),
@@ -138,6 +137,12 @@ fn a_class_whose_writers_the_program_does_not_show_whole_is_left_alone() {
         let found = missing(&[("app/services/counter.rb", &class), ("config/initializers/totals.rb", outside), ("app/services/sub_counter.rb", outside)]);
         assert_eq!(found, Vec::<String>::new(), "{body}{outside}");
     }
+    // Inline `private attr_accessor :total` is modeled: `self.total = 1`
+    // succeeds while external `Counter.new.total = 2` fails as a private call.
+    assert_eq!(
+        missing_in(&format!("class Counter\n  private attr_accessor :total\n{run}end\n")),
+        ["5:total="]
+    );
     for parent in ["Struct.new(:total)", "Vendor::Base", "OpenStruct"] {
         assert_eq!(missing_in(&format!("class Counter < {parent}\n{run}end\n")), Vec::<String>::new(), "{parent}");
     }

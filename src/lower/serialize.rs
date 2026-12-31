@@ -119,6 +119,93 @@ pub fn coded_serialize_decls(model: &Model) -> Vec<CodedSerializeDecl> {
         }
         out.push(CodedSerializeDecl { span: expr.span, column, coder, default, object_class });
     }
+    // `attribute :col, :json, default: ...` over a table column: encoded and
+    // decoded through `RoundhouseJsonColumn` with the declared default applied
+    // on new records (and composed with `encrypts :col` when present). Explicit
+    // `serialize` declarations keep precedence; among repeated `attribute`
+    // declarations for the same column, the last declaration wins.
+    let explicit_serialize_cols: HashSet<Symbol> = out.iter().map(|d| d.column.clone()).collect();
+    for (span, column, default) in json_attribute_decls(model) {
+        if explicit_serialize_cols.contains(&column) {
+            continue;
+        }
+        out.retain(|d| d.column != column);
+        let Some(default) = default else { continue };
+        out.push(CodedSerializeDecl {
+            span,
+            column,
+            coder: vec![Symbol::from("RoundhouseJsonColumn")],
+            default: Some(default),
+            object_class: None,
+        });
+    }
+    out
+}
+
+/// `attribute :col, :json` or `attribute :col, :json, default: <literal or 0-arg proc>`
+/// declared over one of `model`'s schema columns (not a virtual attribute and
+/// not alongside a source-defined writer `def col=`).
+pub fn json_attribute_decls(model: &Model) -> Vec<(Span, Symbol, Option<crate::expr::Expr>)> {
+    let mut out = Vec::new();
+    for item in &model.body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
+        if method.as_str() != "attribute" {
+            continue;
+        }
+        let (name_expr, ty_expr, opts_expr) = match args.as_slice() {
+            [name, ty] => (name, ty, None),
+            [name, ty, opts] => (name, ty, Some(opts)),
+            _ => continue,
+        };
+        let ExprNode::Lit { value: Literal::Sym { value: column } } = &*name_expr.node else { continue };
+        let ExprNode::Lit { value: Literal::Sym { value: ty } } = &*ty_expr.node else { continue };
+        if ty.as_str() != "json" {
+            continue;
+        }
+        if !model.attributes.fields.contains_key(column) {
+            continue;
+        }
+        if super::model_to_library::markers::default_beside_source_writer(&model.body, args) {
+            continue;
+        }
+        let mut default = None;
+        let mut ok = true;
+        if let Some(opts) = opts_expr {
+            let ExprNode::Hash { entries, .. } = &*opts.node else { continue };
+            for (k, v) in entries {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else {
+                    ok = false;
+                    break;
+                };
+                match key.as_str() {
+                    super::model_to_library::markers::PARENT_ACCESSORS => {}
+                    "default" => {
+                        let is_zero_arg_proc = proc_lambda(v).is_some_and(|lam| {
+                            matches!(
+                                &*lam.node,
+                                ExprNode::Lambda { params, extra_params, rest_param: None, block_param: None, .. }
+                                    if params.is_empty() && extra_params.is_empty()
+                            )
+                        });
+                        if proc_reads_self(v) || (!is_zero_arg_proc && !is_literal_value(v)) {
+                            ok = false;
+                            break;
+                        }
+                        default = Some(v.clone());
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        out.push((expr.span, column.clone(), default));
+    }
     out
 }
 
@@ -128,7 +215,8 @@ pub fn coded_serialize_decls(model: &Model) -> Vec<CodedSerializeDecl> {
 pub fn uses_runtime_coder(app: &crate::App) -> bool {
     app.models.iter().any(|m| {
         coded_serialize_decls(m).iter().any(|d| {
-            d.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn") || d.object_class.is_some()
+            (d.coder.len() > 1 && d.coder.first().is_some_and(|s| s.as_str() == "RoundhouseJsonColumn"))
+                || d.object_class.is_some()
         })
     })
 }

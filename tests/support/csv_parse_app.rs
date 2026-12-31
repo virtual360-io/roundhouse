@@ -6,6 +6,8 @@ pub fn app() -> Overlay {
     empty_app()
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
+        // Two more of the name, neither of them the `CSV` of `Intake`.
+        .write("app/models/racks.rb", "module Racks\n  class CSV\n    def initialize(text)\n      @text = text\n    end\n\n    def lines = @text.lines.size\n  end\n\n  module Old\n    class CSV < Racks::CSV\n    end\n  end\nend\n")
         .write("app/models/intake.rb", include_str!("csv_parse/intake.rb"))
 }
 

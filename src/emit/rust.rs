@@ -27,12 +27,48 @@ pub use runtime_method::emit_method;
 /// Render a library unit with the same cross-class constructor signatures
 /// used in project emission.
 pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
+    emit_library_classes_with_imports(classes, "")
+}
+
+/// Include generic types provided by the embedding Rust program in the
+/// library's type registry. Their method bodies live outside this unit.
+/// External classes require invariant parameters with at most a simple nominal upper bound.
+pub fn emit_library_classes_with_imports(
+    classes: &[crate::dialect::LibraryClass],
+    imports: &str,
+) -> Result<String, String> {
     let mut classes = classes.to_vec();
     let registry = decide::str_color::build_registry(&classes, &[]);
     decide::str_color::color_classes(&mut classes, &registry);
     crate::analyze::mutates_self::propagate(&mut classes);
     decide::decide_classes(&mut classes);
-    let ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
+    let mut ctx = collect_global_class_methods(&[], None, None, &[], &[], &[], &classes);
+    if !imports.is_empty() {
+        // Rust's generic registry uses short names. Reserve plain imports too,
+        // otherwise they can silently acquire another class's type arguments.
+        let mut occupied: crate::det::HashSet<_> = classes.iter()
+            .map(|c| c.name.0.as_str().rsplit("::").next().unwrap().to_owned()).collect();
+        for (owner, import) in crate::rbs::import_arities(imports)? {
+            let arity = import.arity;
+            if let Some(local) = classes.iter().find(|c| c.name == owner) {
+                if arity > 0 && local.class_params().map_or(0, |p| p.names.len()) != arity {
+                    return Err(format!("conflicting generic arities for {}", owner.0.as_str()));
+                }
+                continue;
+            }
+            if import.unsupported_params {
+                return Err(format!("unsupported type parameters for generic import {}", owner.0.as_str()));
+            }
+            let name = owner.0.as_str().rsplit("::").next().unwrap();
+            let fresh = occupied.insert(name.to_owned());
+            if ctx.generic_classes.contains_key(name) || (arity > 0 && !fresh) {
+                return Err(format!("ambiguous generic import {name}"));
+            }
+            if arity > 0 {
+                ctx.generic_classes.insert(name.to_owned(), ctx::GenericClass { arity, ..Default::default() });
+            }
+        }
+    }
     expr::with_emit_ctx(ctx, || {
         classes.iter().map(library::emit_library_class).collect()
     })

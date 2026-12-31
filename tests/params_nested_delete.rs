@@ -504,7 +504,7 @@ require_relative "app/controllers/items_controller"
   controller.params = {"item" => {key => value}}
   params = controller.send(:item_params)
   raise "part lost" unless params.key?(key) && params.to_h == {key => value}
-  raise "unsupported part accepted" unless params.rh_multiparameter_fields == ["body"] && params.rh_multiparameter_unsupported
+  raise "unsupported part accepted" unless params.rh_multiparameter_fields == ["body", "body(!)"] && params.rh_multiparameter_unsupported
   begin
     Item.from_params(params)
     raise "model accepted unsupported part"

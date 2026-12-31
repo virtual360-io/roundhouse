@@ -230,6 +230,11 @@ module ActiveRecord
     def after_commit(work)
       ActiveRecord::Base._after_commit(work)
     end
+
+    def open?
+      depth = Db._txn_depth
+      depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
   end
 
   class EnlistedRecord
@@ -2825,11 +2830,9 @@ module ActiveRecord
       all.without(*records)
     end
 
-    # `User.take` — the Rails 8 authentication generator's tests set up
-    # with it (`setup { @user = User.take }`), so the Rails Guides store
-    # reaches here. Same row as `first` under SQLite; see Relation#take.
+    # Like Relation#take, leave the order to the database.
     def self.take
-      ActiveRecord::Relation.new(self).first
+      ActiveRecord::Relation.new(self).take
     end
 
     # The Relation load path's Hash fallback for a hand-written model
@@ -3237,7 +3240,7 @@ module ActiveRecord
         # Rails stamps `updated_at` only when the save writes something
         # (`should_record_timestamps?`), and with nothing pending the
         # UPDATE itself is skipped.
-        fill_timestamps(false) if stamps_timestamps? && changed?
+        fill_timestamps(false) if stamps_timestamps? && has_changes_to_save?
         _adapter_update
         _enlist_write(1)
         __track_saved_changes(was_new)

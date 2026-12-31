@@ -1107,11 +1107,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // ONLY the surface the port implements, the IPAddr rule: campfire's
     // `WebPush::Pool` posts, shuts down, kills and waits on its two
     // pools, and its suite reads `completed_task_count`. `FixedThreadPool`
-    // is the same surface — it IS a `ThreadPoolExecutor` in the gem and
+    // (and `SingleThreadExecutor`) is the same surface — it IS a `ThreadPoolExecutor` in the gem and
     // in the port — registered under its own name because the universal
     // `.new` yields `Class { id: <name> }` and the registry has no
     // subclass walk for stdlib entries.
-    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool"] {
+    for pool in ["Concurrent::ThreadPoolExecutor", "Concurrent::FixedThreadPool", "Concurrent::SingleThreadExecutor"] {
         register_stdlib_class(classes, pool, &[], &[
             ("post", Ty::Bool),
             ("shutdown", Ty::Nil),
@@ -1134,9 +1134,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Concurrent::Map", &[], &[
         ("[]", Ty::Untyped),
         ("[]=", Ty::Untyped),
+        ("key?", Ty::Bool),
+        ("fetch", Ty::Untyped),
+        ("compute", Ty::Untyped),
         ("compute_if_absent", Ty::Untyped),
+        ("put_if_absent", Ty::Untyped),
+        ("delete", Ty::Untyped),
         ("clear", concurrent_map.clone()),
         ("keys", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("values", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
+        ("each_value", concurrent_map.clone()),
         ("each_pair", concurrent_map),
     ]);
     register_stdlib_class(classes, "Concurrent::Semaphore", &[], &[
@@ -1155,6 +1162,24 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("wait", concurrent_ivar),
         ("value", Ty::Untyped),
         ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
+    ]);
+    // An IVar, without the `set` and `fail` the gem keeps protected on it.
+    let scheduled_task = Ty::Class { id: ClassId(Symbol::from("Concurrent::ScheduledTask")), args: vec![].into() };
+    register_stdlib_class(classes, "Concurrent::ScheduledTask", &[("execute", scheduled_task.clone())], &[
+        ("execute", scheduled_task.clone()),
+        ("cancel", Ty::Bool),
+        ("initial_delay", Ty::Float),
+        ("unscheduled?", Ty::Bool),
+        ("pending?", Ty::Bool),
+        ("processing?", Ty::Bool),
+        ("complete?", Ty::Bool),
+        ("fulfilled?", Ty::Bool),
+        ("rejected?", Ty::Bool),
+        ("wait", scheduled_task),
+        ("value", Ty::Untyped),
+        ("value!", Ty::Untyped),
+        ("reason", Ty::Untyped),
     ]);
     // `Net::HTTP` — a real client on BOTH lanes: CRuby's own stdlib, and
     // spinel's `packages/net` (HTTPS included, since the openssl package

@@ -120,8 +120,66 @@ pub fn apply_method_missing_calls(app: &mut App, registry: &HashMap<ClassId, cra
         .iter()
         .map(|c| (c.name.0.as_str().to_string(), c.includes().map(|m| m.0.as_str().trim_start_matches("::").to_string()).collect()))
         .collect();
+    // ActionView helpers lowered by `tag_builder` / `capture_inline` after this
+    // pass runs: a ViewComponent / ActionView / ActionController class whose
+    // hierarchy defines `method_missing` must leave these calls intact so
+    // `tag_builder` sees bare `tag.span(...)` rather than `method_missing(:tag)`.
+    const ACTION_VIEW_LOWERED_HELPERS: &[&str] = &[
+        "tag",
+        "content_tag",
+        "turbo_frame_tag",
+        "button_tag",
+        "stylesheet_link_tag",
+        "link_to",
+        "button_to",
+        "safe_join",
+        "raw",
+        "capture",
+        "concat",
+    ];
+    let view_helper_flagged: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|c| c.includes_view_helpers)
+        .map(|c| c.name.0.as_str().to_string())
+        .collect();
+    let view_helper_host = |id: &ClassId| -> bool {
+        let (chain, root) = chain_of(id);
+        let is_view_root = |name: &str| {
+            matches!(name, "ViewComponent::Base" | "ActionView::Base" | "ActionController::Base")
+                || view_helper_flagged.contains(name)
+        };
+        if is_view_root(&root) || chain.iter().any(|c| is_view_root(c)) {
+            return true;
+        }
+        let mut pending: Vec<String> = chain
+            .iter()
+            .chain(std::iter::once(&root))
+            .flat_map(|c| includes.get(c).into_iter().flatten().cloned())
+            .collect();
+        let mut seen = crate::det::HashSet::default();
+        while let Some(m) = pending.pop() {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            if m == "ActionView::Helpers"
+                || m.starts_with("ActionView::Helpers::")
+                || m == "Turbo::FramesHelper"
+                || view_helper_flagged.contains(&m)
+            {
+                return true;
+            }
+            if let Some(sub) = includes.get(&m) {
+                pending.extend(sub.iter().cloned());
+            }
+        }
+        false
+    };
     let module_answers = |id: &ClassId, method: &str| {
         if active_record(id, method) {
+            return true;
+        }
+        if ACTION_VIEW_LOWERED_HELPERS.contains(&method) && view_helper_host(id) {
             return true;
         }
         let mut current = Some(id.0.as_str().to_string());

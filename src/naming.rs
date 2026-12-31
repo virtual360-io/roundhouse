@@ -225,6 +225,10 @@ fn is_reserved_as_local(name: &str) -> bool {
 pub fn safe_local(name: &str) -> String {
     if is_reserved_as_local(name) {
         format!("{name}_")
+    } else if !matches!(name, "BEGIN" | "END")
+        && name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+    {
+        format!("_{name}")
     } else {
         name.to_string()
     }

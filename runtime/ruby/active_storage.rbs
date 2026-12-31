@@ -97,6 +97,7 @@ module ActiveStorage
     def image?: () -> bool
     def audio?: () -> bool
     def variable?: () -> bool
+    def representable?: () -> bool
     def redirect_url: (String disposition) -> String
     def proxy_url: (String disposition) -> String
     def service_route: (String kind, String disposition) -> String
@@ -226,17 +227,75 @@ module ActiveStorage
     @width: Integer
     @height: Integer
     @format: String
-    def initialize: (String name, Integer width, Integer height, String format) -> void
+    @resize_mode: String
+    @saver_strip: bool?
+    @saver_quality: Integer?
+    @preprocessed: bool?
+    def initialize: (String name, Integer width, Integer height, String format, ?String resize_mode, ?bool? saver_strip, ?Integer? saver_quality, ?bool? preprocessed) -> void
     def name: () -> String
     def width: () -> Integer
     def height: () -> Integer
     def format: () -> String
+    def resize_mode: () -> String
+    def saver_strip: () -> bool?
+    def saver_quality: () -> Integer?
+    def preprocessed: () -> bool?
     def resize?: () -> bool
     def output_format: (String source_content_type) -> String
     def output_content_type: (String source_content_type) -> String
     def encode: () -> String
     def digest: () -> String
+    def self.decode_format_token: (String token) -> String?
+    def self.parse_nonneg_int: (String str) -> Integer?
     def self.decode: (String key) -> ActiveStorage::Variation?
+    def self.decode_legacy: (String key) -> ActiveStorage::Variation?
+  end
+
+  class SaverOptions
+    @strip: bool?
+    @quality: Integer?
+    def initialize: (bool? strip, Integer? quality) -> void
+    def strip: () -> bool?
+    def quality: () -> Integer?
+    def key?: (Symbol key) -> bool
+    def []: (Symbol key) -> (bool | Integer | nil)
+    def fetch: (Symbol key) -> (bool | Integer)
+  end
+
+  class VariantTransformations
+    @variation: ActiveStorage::Variation
+    def initialize: (ActiveStorage::Variation variation) -> void
+    def to_variation: () -> ActiveStorage::Variation
+    def key?: (Symbol key) -> bool
+    def []: (Symbol key) -> (Array[Integer] | Symbol | ActiveStorage::SaverOptions | nil)
+    def fetch: (Symbol key) -> (Array[Integer] | Symbol | ActiveStorage::SaverOptions)
+  end
+
+  class NamedVariant
+    @variation: ActiveStorage::Variation
+    def initialize: (ActiveStorage::Variation variation) -> void
+    def transformations: () -> ActiveStorage::VariantTransformations
+    def preprocessed: () -> bool?
+  end
+
+  module Reflection
+    class HasAttachedReflection
+      @name: Symbol
+      @macro: Symbol
+      @variations: Array[ActiveStorage::Variation]
+      def initialize: (Symbol name, Symbol macro, Array[ActiveStorage::Variation] variations) -> void
+      def name: () -> Symbol
+      def macro: () -> Symbol
+      def named_variants: () -> Hash[Symbol, ActiveStorage::NamedVariant]
+    end
+
+    class HasOneAttachedReflection < ActiveStorage::Reflection::HasAttachedReflection
+      def initialize: (Symbol name, Array[ActiveStorage::Variation] variations) -> void
+    end
+
+    class HasManyAttachedReflection < ActiveStorage::Reflection::HasAttachedReflection
+      def initialize: (Symbol name, Array[ActiveStorage::Variation] variations) -> void
+    end
   end
 
   class VariantWithRecord
@@ -271,12 +330,16 @@ module ActiveStorage
     @attachment_id: Integer
     @blob: ActiveStorage::Blob?
     @variations: Array[ActiveStorage::Variation]
+    @record: ActiveRecord::Base?
     # The blob that `attach` keeps for a record that is not saved yet.
     @staged: ActiveStorage::Blob?
     @replaced: bool
-    def initialize: (String record_type, Integer? record_id, String name, Array[ActiveStorage::Variation] variations) -> void
+    @pending_purge: bool
+    def initialize: (String record_type, Integer? record_id, String name, Array[ActiveStorage::Variation] variations, ?ActiveRecord::Base? record) -> void
     def variations: () -> Array[ActiveStorage::Variation]
+    def record: () -> ActiveRecord::Base?
     def record_id: () -> Integer?
+    def mark_pending_purge: () -> nil
     def take_staged: () -> ActiveStorage::Blob?
     def staged_blob: () -> ActiveStorage::Blob?
     def stage_blob: (ActiveStorage::Blob blob) -> nil
@@ -285,6 +348,7 @@ module ActiveStorage
     def _preload_row: (Integer attachment_id, ActiveStorage::Blob? blob) -> nil
     def attached?: () -> bool
     def blob: () -> ActiveStorage::Blob?
+    def attachment: () -> ActiveStorage::OneAttachment?
     def filename: () -> ActiveStorage::Filename?
     def content_type: () -> String?
     def download: () -> String?
@@ -301,10 +365,11 @@ module ActiveStorage
     def analyze: () -> nil
     # The named variant (`:thumb`) — a declared variation — or an
     # inline transformation hash, which is the identity variant.
-    def variant: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation transformations) -> ActiveStorage::VariantWithRecord
-    def representation: (Symbol | Hash[Symbol, untyped] transformations) -> ActiveStorage::VariantWithRecord
-    def find_variation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Variation?
-    def preview: (Symbol | ActiveStorage::Variation | nil transformations) -> ActiveStorage::Preview
+    def variant: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | ActiveStorage::VariantTransformations transformations) -> ActiveStorage::VariantWithRecord
+    def representation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | ActiveStorage::VariantTransformations transformations) -> ActiveStorage::VariantWithRecord
+    def find_variation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | ActiveStorage::VariantTransformations | nil transformations) -> ActiveStorage::Variation?
+    def preprocessed_variations: () -> Array[ActiveStorage::Variation]
+    def preview: (Symbol | ActiveStorage::Variation | ActiveStorage::VariantTransformations | nil transformations) -> ActiveStorage::Preview
     # nil when nothing is attached, as Rails' delegate does.
     def url: () -> String?
     # The String a URL position (`image_tag`, `url_for`) takes.
@@ -316,6 +381,45 @@ module ActiveStorage
     def detach_each: () -> Array[ActiveStorage::Blob]
     # `Attached::One#destroy` — see the .rb: purge under Rails' name.
     def destroy: () -> nil
+  end
+
+  class OneAttachment
+    @id: Integer?
+    @name: String
+    @record_type: String
+    @record_id: Integer?
+    @blob: ActiveStorage::Blob?
+    @variations: Array[ActiveStorage::Variation]
+    @record: ActiveRecord::Base?
+    def initialize: (Integer? id, String name, String record_type, Integer? record_id, ActiveStorage::Blob? blob, Array[ActiveStorage::Variation] variations, ActiveRecord::Base? record) -> void
+    def id: () -> Integer?
+    def name: () -> String
+    def record_type: () -> String
+    def record_id: () -> Integer?
+    def blob_id: () -> Integer
+    def blob: () -> ActiveStorage::Blob?
+    def record: () -> ActiveRecord::Base?
+    def filename: () -> ActiveStorage::Filename?
+    def content_type: () -> String?
+    def byte_size: () -> Integer
+    def metadata: () -> ActiveStorage::BlobMetadata
+    def key: () -> String
+    def signed_id: () -> String
+    def download: () -> String?
+    def video?: () -> bool
+    def image?: () -> bool
+    def audio?: () -> bool
+    def variable?: () -> bool
+    def previewable?: () -> bool
+    def representable?: () -> bool
+    def find_variation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | ActiveStorage::VariantTransformations | nil transformations) -> ActiveStorage::Variation?
+    def variant: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | ActiveStorage::VariantTransformations transformations) -> ActiveStorage::VariantWithRecord
+    def representation: (Symbol | Hash[Symbol, untyped] | ActiveStorage::Variation | ActiveStorage::VariantTransformations transformations) -> ActiveStorage::VariantWithRecord
+    def preview: (Symbol | ActiveStorage::Variation | ActiveStorage::VariantTransformations | nil transformations) -> ActiveStorage::Preview
+    def url: () -> String?
+    def route_url: () -> String
+    def purge: () -> nil
+    def purge_later: () -> nil
   end
 
   # Join-row value behind `AttachedMany#attachments` — mirrors the
@@ -384,8 +488,25 @@ module ActiveStorage
     def self.perform_later: (ActiveStorage::Blob blob) -> nil
   end
 
+  class TransformJob
+    def perform: (ActiveStorage::Blob blob, ActiveStorage::Variation variation) -> nil
+    def self.perform_later: (ActiveStorage::Blob blob, ActiveStorage::Variation variation) -> nil
+  end
+
   class VariantRecord
     def self.count: () -> Integer
+  end
+end
+
+module ActiveRecord
+  class Base
+    def self._attachment_names: () -> Array[Symbol]
+    def self._attachment_macros: () -> Array[Symbol]
+    def self._attachment_variations: () -> Array[Array[ActiveStorage::Variation]]
+    def self.reflect_on_attachment: (Symbol | String name) -> ActiveStorage::Reflection::HasAttachedReflection?
+    def self.reflect_on_attachment_at: (String needle, Integer i) -> ActiveStorage::Reflection::HasAttachedReflection?
+    def self.reflect_on_all_attachments: () -> Array[ActiveStorage::Reflection::HasAttachedReflection]
+    def self.reflect_on_all_attachments_at: (Integer i, Array[ActiveStorage::Reflection::HasAttachedReflection] out) -> Array[ActiveStorage::Reflection::HasAttachedReflection]
   end
 end
 
@@ -393,13 +514,13 @@ end
 # onto the app's generated RouteHelpers so a view that writes one
 # compiles on every target.
 module RouteHelpers
-  def self.rails_blob_path: (ActiveStorage::Attached | ActiveStorage::Blob | nil model, ?disposition: String?, ?only_path: bool?) -> String
-  def self.rails_blob_url: (ActiveStorage::Attached | ActiveStorage::Blob | nil model, ?disposition: String?, ?only_path: bool?) -> String
-  def self.rails_storage_proxy_path: (ActiveStorage::Attached | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
-  def self.rails_storage_proxy_url: (ActiveStorage::Attached | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
-  def self.rails_storage_redirect_path: (ActiveStorage::Attached | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
-  def self.rails_storage_redirect_url: (ActiveStorage::Attached | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
-  def self.storage_blob: (ActiveStorage::Attached | ActiveStorage::Blob | nil model) -> ActiveStorage::Blob?
+  def self.rails_blob_path: (ActiveStorage::Attached | ActiveStorage::OneAttachment | ActiveStorage::Blob | nil model, ?disposition: String?, ?only_path: bool?) -> String
+  def self.rails_blob_url: (ActiveStorage::Attached | ActiveStorage::OneAttachment | ActiveStorage::Blob | nil model, ?disposition: String?, ?only_path: bool?) -> String
+  def self.rails_storage_proxy_path: (ActiveStorage::Attached | ActiveStorage::OneAttachment | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
+  def self.rails_storage_proxy_url: (ActiveStorage::Attached | ActiveStorage::OneAttachment | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
+  def self.rails_storage_redirect_path: (ActiveStorage::Attached | ActiveStorage::OneAttachment | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
+  def self.rails_storage_redirect_url: (ActiveStorage::Attached | ActiveStorage::OneAttachment | ActiveStorage::Blob model, ?disposition: String?, ?only_path: bool?) -> String
+  def self.storage_blob: (ActiveStorage::Attached | ActiveStorage::OneAttachment | ActiveStorage::Blob | nil model) -> ActiveStorage::Blob?
   def self.rails_representation_path: (ActiveStorage::VariantWithRecord variant, ?only_path: bool?) -> String
   def self.rails_representation_url: (ActiveStorage::VariantWithRecord variant, ?only_path: bool?) -> String
   def self.rails_direct_uploads_path: () -> String

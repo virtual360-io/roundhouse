@@ -34,11 +34,13 @@ pub fn apply(app: &mut App) -> Vec<Diagnostic> {
         .into_iter()
         .filter(|name| !app.library_classes.iter().any(|lc| lc.methods().any(|m| m.name.as_str() == *name)))
         .collect();
+    let asset_host = super::asset_host::named(app);
     let App { views, importmap, engine_importmaps, .. } = app;
     let maps = Maps {
         own: importmap.as_ref().map(|m| m.pins.as_slice()),
         engines: engine_importmaps.iter().map(|(module, map)| (module.as_str(), map.pins.as_slice())).collect(),
         names: own_names,
+        asset_host,
     };
     let mut diags = Vec::new();
     views.iter_mut().for_each(|v| maps.rewrite(&mut v.body, &mut diags));
@@ -49,6 +51,7 @@ struct Maps<'a> {
     own: Option<&'a [ImportmapPin]>,
     engines: Vec<(&'a str, &'a [ImportmapPin])>,
     names: Vec<&'a str>,
+    asset_host: bool,
 }
 
 type Call = (&'static str, Vec<Expr>);
@@ -61,6 +64,10 @@ impl Maps<'_> {
             return;
         }
         match self.settled(method.as_str(), args, e.span) {
+            // The runtime puts the host on every path in the map's JSON, and Rails on none in JSON the page gives.
+            Ok(Some(("_importmap_json_tag", _))) if self.asset_host && !args.is_empty() => {
+                diags.push(Diagnostic::unsupported(e.span, None, method.as_str(), "an import map given as JSON, where the app has an asset host".to_string()));
+            }
             Ok(Some((name, args))) => {
                 *e.node = ExprNode::Send { recv: None, method: Symbol::from(name), args, block: None, parenthesized: true };
             }

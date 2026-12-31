@@ -3313,6 +3313,46 @@ impl<'a> BodyTyper<'a> {
                         _ => unknown(),
                     };
                 }
+                if instance_receiver
+                    && id.0.as_str() == "ActiveStorage::VariantTransformations"
+                    && matches!(method.as_str(), "[]" | "fetch")
+                    && block_ret.is_none()
+                    && call_args.len() == 1
+                    && let Some(crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: key } }) =
+                        call_args.first().map(|a| &*a.node)
+                {
+                    let narrowed = match key.as_str() {
+                        "resize_to_limit" | "resize_to_fit" | "resize_to_fill" => {
+                            Some(Ty::Array { elem: std::sync::Arc::new(Ty::Int) })
+                        }
+                        "format" => Some(Ty::Sym),
+                        "saver" => Some(Ty::Class {
+                            id: ClassId(Symbol::from("ActiveStorage::SaverOptions")),
+                            args: vec![].into(),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(ty) = narrowed {
+                        return if method.as_str() == "[]" { union_of(ty, Ty::Nil) } else { ty };
+                    }
+                }
+                if instance_receiver
+                    && id.0.as_str() == "ActiveStorage::SaverOptions"
+                    && matches!(method.as_str(), "[]" | "fetch")
+                    && block_ret.is_none()
+                    && call_args.len() == 1
+                    && let Some(crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: key } }) =
+                        call_args.first().map(|a| &*a.node)
+                {
+                    let narrowed = match key.as_str() {
+                        "strip" => Some(Ty::Bool),
+                        "quality" => Some(Ty::Int),
+                        _ => None,
+                    };
+                    if let Some(ty) = narrowed {
+                        return if method.as_str() == "[]" { union_of(ty, Ty::Nil) } else { ty };
+                    }
+                }
                 if id.0.as_str() == "Jbuilder" {
                     return match method.as_str() {
                         "array!" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
@@ -6699,7 +6739,7 @@ pub(super) fn is_module_protocol(method: &Symbol) -> bool {
 }
 
 /// The Module protocol names that only read a class, which a strict emit has no class object to answer.
-pub(super) fn is_module_query(method: &Symbol) -> bool {
+pub(crate) fn is_module_query(method: &Symbol) -> bool {
     matches!(method.as_str(),
         "const_defined?" | "const_get" | "constants" | "method_defined?" | "public_method_defined?"
         | "private_method_defined?" | "instance_method" | "public_instance_method" | "instance_methods"

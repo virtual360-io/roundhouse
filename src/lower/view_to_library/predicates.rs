@@ -414,6 +414,11 @@ pub(super) fn rewrite_predicates_with_models(
             | crate::expr::GROUNDED_TIME_FORMAT
             | crate::expr::ERASED_KEYWORD_SPLAT
             | crate::expr::APP_HELPER_CALL);
+    // `TRY_FALLBACK_GUARD` shares its bit with `WRITTEN_EMPTY_PARENS` on Send/Hash;
+    // propagate it only when the expression is a `BoolOp::And`.
+    if matches!(&*cond.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, .. }) {
+        out.decisions |= cond.decisions & crate::expr::TRY_FALLBACK_GUARD;
+    }
     out.ty = cond.ty.clone();
     out.set_hint(*cond.hint());
     out

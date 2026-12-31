@@ -89,14 +89,34 @@ end
 
 module ActiveStorage
   class Processor
+    # Default `transform_fill` raises; CRuby/JRuby append
+    # `active_storage_processor_fill_cruby.rb` (reopening with `crop: :centre`),
+    # while Spinel omits it and refuses `resize_to_fill:` at compile time.
+    def self.transform_fill(data, variation, suffix)
+      raise NotImplementedError,
+            "ActiveStorage::Processor.transform_fill: resize_to_fill is not " \
+            "supported on this target"
+    end
+
     # image_processing's vips pipeline for the transformations a
-    # variation carries: `resize_to_limit` is `thumbnail(w, h, size:
-    # :down)` — fit within, never enlarge — and `format` is the
-    # encoder suffix. One libvips pipeline per output, which is also
-    # the gem's shape (its lazy thumbnail is read once).
+    # variation carries: `resize_to_limit` / `resize_to_fit` use
+    # `thumbnail_buffer(w, h, size: :down)`, `resize_to_fill` dispatches
+    # to `transform_fill`, and `format` + `saver: { strip:, quality: }`
+    # build the libvips suffix option string (`.webp[Q=80,strip]`,
+    # skipping `Q=` for `png`/`gif`, applied on both resized and
+    # no-resize paths).
     def self.transform(data, content_type, variation)
-      suffix = "." + variation.output_format(content_type)
-      if variation.resize?
+      fmt = variation.output_format(content_type)
+      opts = []
+      q = variation.saver_quality
+      if !q.nil? && q > 0 && (fmt == "webp" || fmt == "jpg" || fmt == "jpeg" || fmt == "avif" || fmt == "heif" || fmt == "tiff")
+        opts << "Q=" + q.to_s
+      end
+      opts << "strip" if variation.saver_strip == true
+      suffix = opts.empty? ? "." + fmt : "." + fmt + "[" + opts.join(",") + "]"
+      if variation.resize? && variation.resize_mode == "fill"
+        transform_fill(data, variation, suffix)
+      elsif variation.resize?
         Vips::Image.thumbnail_buffer(data, variation.width, height: variation.height, size: :down).write_to_buffer(suffix)
       else
         Vips::Image.new_from_buffer(data, "").write_to_buffer(suffix)

@@ -179,6 +179,13 @@ module ActiveStorage
     end
   end
 
+  class OneAttachment
+    def download(&block)
+      b = @blob
+      b.nil? ? nil : b.download(&block)
+    end
+  end
+
   class Blob
     def download(&block)
       Blob.service.download(@key, &block)
@@ -551,14 +558,46 @@ module ActiveStorage
         if blob.nil?
           head(:not_found)
         else
-          variation = ActiveStorage::Variation.decode(Params.str(@params, "variation_key", ""))
-          # Rails' `blob.representation(variation)`: a previewable blob
-          # (a video) answers its poster's variant, drawn on demand;
-          # any other its own.
-          image = if blob.previewable?
-            ActiveStorage::Preview.new(blob, variation).variant.image_blob
+          raw_key = Params.str(@params, "variation_key", "")
+          variation = ActiveStorage::Variation.decode(raw_key)
+          image = nil
+          if !variation.nil?
+            # Step 1: HMAC-verified variation key — process & serve normally.
+            image = if blob.previewable?
+              ActiveStorage::Preview.new(blob, variation).variant.image_blob
+            else
+              ActiveStorage::VariantWithRecord.new(blob, variation).image_blob
+            end
           else
-            ActiveStorage::VariantWithRecord.new(blob, variation).image_blob
+            # Step 2: Legacy unsigned key — strict read-only lookup; NEVER
+            # invokes Preview#variant / ffmpeg / VariantWithRecord#process.
+            legacy = ActiveStorage::Variation.decode_legacy(raw_key)
+            if !legacy.nil?
+              if blob.previewable?
+                preview = ActiveStorage::Preview.new(blob, nil)
+                if preview.processed?
+                  poster = preview.image.blob
+                  if !poster.nil?
+                    vwr = ActiveStorage::VariantWithRecord.new(poster, legacy)
+                    image = vwr.image_blob if vwr.processed?
+                  end
+                end
+              else
+                vwr = ActiveStorage::VariantWithRecord.new(blob, legacy)
+                image = vwr.image_blob if vwr.processed?
+              end
+            end
+            # Step 3: Unverifiable / forged / tampered / Rails-minted key not
+            # already in DB — serve identity poster for previewable blobs or
+            # original blob for non-previewable blobs (0 forged transforms).
+            if image.nil? && blob.previewable?
+              preview = ActiveStorage::Preview.new(blob, nil)
+              image = if preview.processed?
+                preview.image.blob
+              else
+                preview.variant.image_blob
+              end
+            end
           end
           redirect_to(ActiveStorage::DiskKey.disk_url(image.nil? ? blob : image, "inline"))
         end
@@ -738,7 +777,7 @@ end
 module ActionView
   module ViewHelpers
     def self.polymorphic_url(record, only_path: false)
-      if record.is_a?(ActiveStorage::Attached)
+      if record.is_a?(ActiveStorage::Attached) || record.is_a?(ActiveStorage::OneAttachment)
         record.route_url
       elsif record.is_a?(ActiveStorage::VariantWithRecord)
         record.url

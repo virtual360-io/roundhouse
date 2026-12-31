@@ -5,9 +5,8 @@ module Kaminari
   class ZeroPerPageOperation < ZeroDivisionError
   end
 
-  def self.paginate_array(array, limit: nil, offset: nil, total_count: nil)
-    size = limit.nil? ? Rails.application.default_per_page : limit.to_s.to_i
-    PaginatableArray.new(array, size, offset.to_s.to_i, total_count, !limit.nil? && !offset.nil?)
+  def self.paginate_array(array, limit: nil, offset: nil, total_count: nil, padding: nil)
+    PaginatableArray.new(array, limit: limit, offset: offset, total_count: total_count, padding: padding)
   end
 
   # Not the gem's Array subclass: Spinel compiles no subclass of a built-in.
@@ -16,13 +15,14 @@ module Kaminari
 
     attr_reader :limit_value, :offset_value
 
-    def initialize(original, limit_value, offset_value, known_total, paged)
+    def initialize(original = [], limit: nil, offset: nil, total_count: nil, padding: nil)
       @original = original
-      @limit_value = limit_value
-      @offset_value = offset_value
-      @known_total = known_total
-      @paged = paged
-      @items = window(original, limit_value, offset_value, known_total)
+      @limit_value = limit.nil? ? Rails.application.default_per_page : limit.to_s.to_i
+      @offset_value = offset.to_s.to_i
+      @known_total = total_count
+      @padding = padding.to_s.to_i
+      @paged = !limit.nil? && !offset.nil?
+      @items = window(original, @limit_value, @offset_value, total_count)
     end
 
     def window(original, limit_value, offset_value, known_total)
@@ -39,12 +39,11 @@ module Kaminari
     end
 
     def limit(num)
-      size = num.nil? ? Rails.application.default_per_page : num.to_s.to_i
-      PaginatableArray.new(@original, size, @offset_value, @known_total, true)
+      PaginatableArray.new(@original, limit: num, offset: @offset_value, total_count: @known_total, padding: @padding)
     end
 
     def offset(num)
-      PaginatableArray.new(@original, @limit_value, num.to_s.to_i, @known_total, true)
+      PaginatableArray.new(@original, limit: @limit_value, offset: num, total_count: @known_total, padding: @padding)
     end
 
     def per(num)
@@ -53,7 +52,16 @@ module Kaminari
       return self unless text.match?(/^\d/)
       size = text.to_i
       return limit(size) if size == 0
-      PaginatableArray.new(@original, size, @offset_value / @limit_value * size, @known_total, true)
+      limit(size).offset(@offset_value / @limit_value * size)
+    end
+
+    def padding(num)
+      paged!("padding")
+      before = num.to_s.to_i
+      raise ArgumentError, "padding must not be negative" if before < 0
+      # Not the answer's alone: the gem counts it off the page it was asked of, too.
+      @padding = before
+      PaginatableArray.new(@original, limit: @limit_value, offset: @offset_value + before, total_count: @known_total, padding: before)
     end
 
     def total_count
@@ -66,13 +74,16 @@ module Kaminari
       if @limit_value == 0
         raise ZeroPerPageOperation, "The number of total pages was incalculable. Perhaps you called .per(0)?"
       end
-      (total_count + @limit_value - 1) / @limit_value
+      counted = total_count - @padding
+      counted = 0 if counted < 0
+      (counted + @limit_value - 1) / @limit_value
     end
 
     def current_page
       paged!("current_page")
       raise ZeroPerPageOperation, "Current page was incalculable. Perhaps you called .per(0)?" if @limit_value == 0
-      before = @offset_value < 0 ? 0 : @offset_value
+      before = @offset_value - @padding
+      before = 0 if before < 0
       before / @limit_value + 1
     end
 
@@ -145,6 +156,34 @@ module Kaminari
   end
 
   module Helpers
+    def self.page_url(path, query, params, param_name, number)
+      asked = {}
+      query.each { |key, value| asked[key.to_s] = value }
+      %w[authenticity_token commit utf8 _method script_name original_script_name].each { |key| asked.delete(key) }
+      params.each { |key, value| asked[key.to_s] = value }
+      # A list of pages, or a name of nothing, is written by no link here.
+      raise ArgumentError, "param_name: #{param_name.to_s.inspect} is not supported" if param_name.to_s.empty? || param_name.to_s.include?("[]")
+      asked = with_page(asked, param_name.to_s.delete("]").split("["), number <= 1 ? nil : number)
+      # As the router drops them, at the top alone.
+      given = {}
+      asked.each { |key, value| given[key] = value unless value.nil? }
+      text = ActiveSupport.to_query(given)
+      text.empty? ? path : "#{path}?#{text}"
+    end
+
+    def self.with_page(params, names, number)
+      out = {}
+      params.each { |key, value| out[key.to_s] = value }
+      name = names[0]
+      if names.length == 1
+        out[name] = number
+      else
+        inner = out[name]
+        out[name] = with_page(inner.is_a?(Hash) ? inner : {}, names[1..], number)
+      end
+      out
+    end
+
     # What the pagination templates ask (`ingest::kaminari_views`): the pages near the one shown, and their links.
     class Paginator
       attr_reader :total_pages, :per_page, :remote, :number, :window, :left, :right
@@ -190,29 +229,7 @@ module Kaminari
       # The link of a tag, which is then the last one shown.
       def url_of(number)
         @gapped = false
-        asked = {}
-        @query.each { |key, value| asked[key.to_s] = value }
-        %w[authenticity_token commit utf8 _method script_name original_script_name].each { |key| asked.delete(key) }
-        @params.each { |key, value| asked[key.to_s] = value }
-        asked = with_page(asked, @param_name.delete("]").split("["), number <= 1 ? nil : number)
-        # As the router drops them, at the top alone.
-        given = {}
-        asked.each { |key, value| given[key] = value unless value.nil? }
-        query = ActiveSupport.to_query(given)
-        query.empty? ? @path : "#{@path}?#{query}"
-      end
-
-      def with_page(params, names, number)
-        out = {}
-        params.each { |key, value| out[key.to_s] = value }
-        name = names[0]
-        if names.length == 1
-          out[name] = number
-        else
-          inner = out[name]
-          out[name] = with_page(inner.is_a?(Hash) ? inner : {}, names[1..], number)
-        end
-        out
+        Helpers.page_url(@path, @query, @params, @param_name, number)
       end
     end
 

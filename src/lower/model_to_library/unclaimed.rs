@@ -17,6 +17,10 @@
 //!   forms), or
 //! - a known no-op on every target (visibility keywords, sorbet annotations).
 //!
+//! So is a statement that reaches outside the class (a call on another
+//! object, a write through one, a `@@x` or `$x` write: `reaches_outside`)
+//! unless ingest marked it to run as a plain class's does.
+//!
 //! A call that already carries its own diagnostic (an unresolved
 //! `include`) or a project extension's attribute macro (refused by
 //! `analyze::diagnostics::attribute_macro_refusals`) is not reported a
@@ -47,7 +51,7 @@ pub(crate) struct Unclaimed {
 
 /// The model's class-body statements no pass claims, in body order.
 pub(crate) fn unclaimed_calls(model: &Model, schema: &Schema) -> Vec<Unclaimed> {
-    calls(model, schema, false, None)
+    calls(model, schema, None)
 }
 
 const IN_A_CONDITION: &str = "it is written in a condition of the class body";
@@ -128,8 +132,6 @@ fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
 fn calls(
     model: &Model,
     schema: &Schema,
-    // A plain Ruby class on the model path (`App::is_plain_ruby_model`).
-    plain: bool,
     context: Option<(&ConstResolver, &crate::extensions::Extensions)>,
 ) -> Vec<Unclaimed> {
     use crate::diagnostic::{Diagnostic, Severity};
@@ -143,10 +145,17 @@ fn calls(
         if expr.decisions & crate::expr::RUNS_IN_CLASS_BODY != 0 || model.refused_class_macros.contains(&expr.span) {
             continue;
         }
-        // A plain Ruby class's statement that reaches outside it runs as a plain class's does (marked at ingest), or
+        // A model's statement that reaches outside it runs as a plain class's does (marked at ingest), or
         // is reported: nothing on the model path lowers one. Ahead of the diagnostic skip below, as the analyzer's note
         // on a call it cannot dispatch (`Registry.missing(self)`) is not itself reported.
-        if plain && super::reaches_outside(expr) {
+        // Another model's `primary_key =` stays as it was: `parse_primary_key_decl` reads only a model's own.
+        if super::reaches_outside(expr, model) && !matches!(&*expr.node, ExprNode::Send { method, .. } if method.as_str() == "primary_key=") {
+            // A declaration in a condition is named by itself.
+            let before = out.len();
+            in_a_condition(expr, &mut out);
+            if out.len() > before {
+                continue;
+            }
             let name = match &*expr.node {
                 ExprNode::Send { method, .. } => method.to_string(),
                 _ => "class-body statement".to_string(),
@@ -396,6 +405,14 @@ fn calls(
         // warns, as other arities do.
         if recv.is_none() && name == "attribute" {
             if let ExprNode::Send { args, .. } = &*expr.node {
+                if let Some((_, attr, _)) = crate::lower::serialize::json_attribute_decls(model)
+                    .into_iter()
+                    .find(|(span, _, _)| *span == expr.span)
+                    && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
+                    && crate::lower::column_slot::ColumnSlot::classify(col, model).is_json()
+                {
+                    continue;
+                }
                 if let Some((attr, _)) = crate::lower::column_slot::EncryptedCast::parse_encrypted_attribute_args(args)
                     && let Some(col) = schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name == attr))
                     && crate::lower::column_slot::ColumnSlot::classify(col, model).has_encrypted_cast()
@@ -526,7 +543,7 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
-        let mut unclaimed = calls(model, &app.schema, app.is_plain_ruby_model(model), Some((&resolver, &app.extensions)));
+        let mut unclaimed = calls(model, &app.schema, Some((&resolver, &app.extensions)));
         // The ruby family runs these as methods; every other target refuses them itself (each module's `refuse`).
         unclaimed.retain(|call| {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }

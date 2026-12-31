@@ -22,7 +22,7 @@ that loads the real gem anyway fails, so a pass is always the runtime's.
 
 | Path | Content |
 |---|---|
-| `suite.json` | upstream repository, tag and commit; `runner`, `"rspec"` or Minitest when absent; the `app` to emit, if any; the `files` that run; `extra_files`, what they read; `jobs`, where they cannot run side by side; `replaces`, the require paths the runtime stands in for; `survey`, the glob of upstream's test files |
+| `suite.json` | upstream repository, tag and commit; `runner`, `"rspec"` or Minitest when absent; the `app` to emit, if any; the `files` that run; `extra_files`, what they read; `jobs`, where they cannot run side by side; `replaces`, the require paths the runtime stands in for; `requires`, what is loaded before each file that names no test helper; `compiles`, where the stand-in runs the compiler itself; `survey`, the glob of upstream's test files |
 | `vendor/` | those files, byte for byte, with upstream's license |
 | `support/` | files laid over `vendor/`, in place of the test helper that would load the gem |
 | `ledger.json` | tests that do not pass, by file and test name |
@@ -57,6 +57,11 @@ whose models are compiled. Leave `app` out, and have the stand-in load the real
 Active Record and the gem's runtime files from `ENV["UPSTREAM_SUITE_RUNTIME"]`,
 as `tests/upstream/kt-paperclip` does. What the compiler writes into a model is
 then the stand-in's, so cover that with `tests/emit_and_run.rs`.
+
+A gem the compiler reads instead of running has no runtime to boot. Leave `app`
+out, set `compiles`, and have the stand-in write the test's input as an app,
+compile it with `ENV["UPSTREAM_SUITE_ROUNDHOUSE"]` and answer from the result,
+as `tests/upstream/haml` does with each template.
 
 When the gem is compiled from source, `app` is a fixture whose Gemfile names it,
 so the emitted tree carries the compiled gem.

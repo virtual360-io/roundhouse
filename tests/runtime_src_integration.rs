@@ -1691,7 +1691,9 @@ fn every_runtime_method_body_concretely_typed() {
     // record to the block, as `find_or_create_by` does.
     // MEASURED 1711 with `_given_by_symbol` (connection.rb) and `keep_in_list` (relation.rb): what `new` or `update` is given may be
     // permitted parameters, and a list's own value is of its column's class.
-    const CEILING: usize = 1711;
+    // MEASURED 1721 with `haml_attrs` and `haml_merge` (view_helpers.rb), +10: an attribute's value is a String, a number, true, false
+    // or nil, and which one decides whether it is written.
+    const CEILING: usize = 1721;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

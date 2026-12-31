@@ -112,6 +112,17 @@ class ShelvesControllerTest < ActionDispatch::IntegrationTest
     assert_equal [25, 2, true, false], [whole.size, whole.total_pages, whole.first_page?, whole.last_page?]
   end
 
+  test "a page that starts further on" do
+    page = Shelf.numbers(30).page(2).per(5).padding("3")
+    assert_equal [[9, 10, 11, 12, 13], 2, 6, 3], [page.to_a, page.current_page, page.total_pages, page.next_page]
+    assert_equal [12, 13], Shelf.numbers(13, limit: 5, offset: 11, padding: 1).to_a
+    asked = Shelf.numbers(100).page(2)
+    asked.padding(25)
+    assert_equal [1, 3], [asked.current_page, asked.total_pages]
+    raised = assert_raises(ArgumentError) { Shelf.numbers(3).page(1).padding(-1) }
+    assert_equal "padding must not be negative", raised.message
+  end
+
   test "a total of its own, and a window" do
     assert_equal [[1, 2, 3], 17], Shelf.numbers(3, total_count: 50).page(2).per(3).then { |page| [page.to_a, page.total_pages] }
     assert_equal [[4], 2], Shelf.numbers(7, total_count: 4).page(2).per(3).then { |page| [page.to_a, page.total_pages] }

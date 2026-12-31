@@ -599,7 +599,7 @@ module Params
   # the model refuses (raises) for any other column type, and every
   # other shape is `multiparameter_unsupported`.
   def self.scalar_provided(sub, key)
-    Params.provided(sub, key) || Params.nil_sent(sub, key) || Params.multiparameter_cast(sub, key) != ""
+    Params.provided(sub, key) || Params.nil_sent(sub, key) || Params.multiparameter_cast(sub, key) != "" || Params.multiparameter_blank(sub, key)
   end
 
   # A JSON null, or `?key` with no `=`: a scalar Rails' `permit` keeps.
@@ -654,14 +654,41 @@ module Params
     found
   end
 
-  # The permitted `keys` the request sent multiparameter keys for.
+  # The permitted `keys` the request sent multiparameter keys for, each
+  # with `key()` after it where every part is blank, or `key(!)` where
+  # its value is not reproduced.
   def self.multiparameter_fields(sub, keys)
     out = [""]
     out.pop
     keys.each do |key|
-      out << key if Params.multiparameter_names(sub, key).length > 0
+      names = Params.multiparameter_names(sub, key)
+      next if names.length == 0
+      out << key
+      next unless Params.multiparameter_cast(sub, key) == ""
+      out << (Params.multiparameter_blank(sub, key) ? key + "()" : key + "(!)")
     end
     out
+  end
+
+  # Whether every part sent for `key` is blank, which Rails assigns as nil.
+  def self.multiparameter_blank(sub, key)
+    names = Params.multiparameter_names(sub, key)
+    blank = names.length > 0
+    names.each { |name| blank = false if !Params.provided(sub, name) || Params.str(sub, name, "") != "" }
+    blank
+  end
+
+  # `unsupported`, but for the blank parts of one of `temporal`, the
+  # date, time and datetime columns: Rails assigns those nil.
+  def self.multiparameter_refused(fields, unsupported, temporal)
+    return false unless unsupported
+    marked = false
+    fields.each do |field|
+      next unless field.end_with?(")")
+      return true unless field.end_with?("()") && temporal.include?(field[0, field.length - 2].to_s)
+      marked = true
+    end
+    !marked
   end
 
   # Whether any of `keys` has multiparameter keys whose value Rails
@@ -705,6 +732,8 @@ module Params
   # date (Rails raises MultiparameterAssignmentErrors), or a part outside
   # its calendar range (Rails' `Time.utc` raises ArgumentError).
   def self.multiparameter_temporal_refusal(text, kind)
+    # Every part blank (`multiparameter_fields`), a datetime's date among them.
+    return "" if text == ""
     sent = [false, false, false, false, false, false, false]
     body = text.length >= 2 ? text[1, text.length - 2].to_s : ""
     body.split(", ").each do |pair|

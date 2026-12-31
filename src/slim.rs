@@ -27,7 +27,7 @@ pub fn compile_slim(source: &str) -> String {
 
 /// As [`compile_slim`], plus the compiled-Ruby ↔ template segment map.
 pub fn compile_slim_mapped(source: &str) -> (String, Vec<ErbSegment>) {
-    let mut c = Compiler { out: String::new(), map: Vec::new(), stack: Vec::new() };
+    let mut c = Compiler { out: String::new(), map: Vec::new(), stack: Vec::new(), spaces: Vec::new(), spaces_end: 0, children: false, };
     c.out.push_str("_buf = \"\"\n");
 
     // Indent of an open `|` / `'` text block: deeper lines are its text.
@@ -100,7 +100,7 @@ fn gap(message: String) {
 }
 
 fn skip_frame(c: &mut Compiler, indent: usize, capture: Capture) {
-    c.stack.push(Frame { indent, close: Close::Nothing, capture, ruby_block: false });
+    c.stack.push(Frame { indent, close: Close::Nothing, capture, ruby_block: false, space: Default::default() });
 }
 
 /// Compile one (continuation-joined) Slim line.
@@ -169,6 +169,7 @@ fn line_to_ruby(
                         close: Close::Tag(tag.to_string()),
                         capture: Capture::None,
                         ruby_block: false,
+                        space: Default::default(),
                     });
                     *text_block = Some(indent);
                 } else {
@@ -417,7 +418,7 @@ fn element(
     let off = e_base + content.len() - rest.len();
 
     if rest.is_empty() {
-        c.stack.push(Frame { indent, close: Close::Tag(tag), capture: Capture::None, ruby_block: false });
+        c.stack.push(Frame { indent, close: Close::Tag(tag), capture: Capture::None, ruby_block: false, space: Default::default() });
     } else if let Some(expr) = rest.strip_prefix("==").or_else(|| rest.strip_prefix('=')) {
         let skip = rest.len() - expr.len();
         let expr = expr.trim();
@@ -429,7 +430,7 @@ fn element(
         c.text(&format!("</{tag}>"));
     } else if let Some(child) = rest.strip_prefix(':').filter(|r| r.starts_with(' ')) {
         // `li: a href="x" text` — nest the rest of the line one level down.
-        c.stack.push(Frame { indent, close: Close::Tag(tag), capture: Capture::None, ruby_block: false });
+        c.stack.push(Frame { indent, close: Close::Tag(tag), capture: Capture::None, ruby_block: false, space: Default::default() });
         let child_trim = child.trim_start();
         let child_off = off + rest.len() - child_trim.len();
         line_to_ruby(c, child_trim, indent + 1, child_off, text_block);
@@ -440,7 +441,7 @@ fn element(
         c.seg(c_start, off, off + rest.len());
         c.out.push('\n');
         // Deeper lines continue the inline text; the frame closes the tag.
-        c.stack.push(Frame { indent, close: Close::Tag(tag), capture: Capture::None, ruby_block: false });
+        c.stack.push(Frame { indent, close: Close::Tag(tag), capture: Capture::None, ruby_block: false, space: Default::default() });
         *text_block = Some(indent);
     }
 }

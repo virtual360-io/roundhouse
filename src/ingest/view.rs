@@ -128,7 +128,17 @@ pub fn ingest_template(
     // rewrites them to template offsets via the engine's segment table,
     // so every span downstream indexes the text actually registered.
     super::sources::register(file, source);
-    let (compiled, map) = compile(source);
+    let ((compiled, map), mut gaps) = super::survey::gaps_of(|| compile(source));
+    // A line is read more than once.
+    let mut told = crate::det::HashSet::default();
+    gaps.retain(|gap| told.insert(gap.to_string()));
+    for gap in gaps {
+        let message = match gap {
+            super::IngestError::Unsupported { message, .. } => message,
+            other => other.to_string(),
+        };
+        super::survey::continue_or_fail(super::IngestError::Unsupported { file: file.to_string(), message })?;
+    }
     let mut body = ingest_ruby_program(&compiled, file)?;
     erb::translate_spans(&mut body, &map);
     // `__LINE__` was parsed at a compiled-Ruby offset, whereas the

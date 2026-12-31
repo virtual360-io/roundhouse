@@ -383,6 +383,17 @@ const RECOGNIZERS: &[Recognizer] = &[
         reads: |p| super::json_response_config::reads(p.node),
     },
     Recognizer {
+        name: "asset_host (config.asset_host / config.action_controller.asset_host =)",
+        origins: INIT_APP,
+        levels: ANY,
+        // The statement itself, not a line in it: `CarrierWave.configure do |config| … end` holds a `config.asset_host =` too.
+        reads: |p| {
+            let text = p.text.trim_start();
+            let text = text.strip_prefix("Rails.application.").unwrap_or(text);
+            text.starts_with("config.asset_host =") || text.starts_with("config.action_controller.asset_host =")
+        },
+    },
+    Recognizer {
         name: "forgery_protection_verification_strategy",
         origins: INIT_APP,
         levels: ANY,

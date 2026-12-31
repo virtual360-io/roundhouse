@@ -3387,8 +3387,15 @@ end
     // top-level helper module defined directly in `test/test_helper.rb`.
     let included_test_helpers = ingest_included_test_helper_files(vfs, dir, &shared_test_helpers.modules, &test_files)?;
     // The app-wide `setup` and `teardown` the same file declares — see
-    // `ingest_test_case_setup` / `ingest_test_case_teardown`.
-    let (test_case_setup, test_case_teardown): (Option<crate::expr::Expr>, Option<crate::expr::Expr>) = {
+    // `ingest_test_case_setup` / `ingest_test_case_teardown` — plus callbacks
+    // declared on reopened Rails test subclasses such as
+    // `ActionDispatch::IntegrationTest`.
+    let (test_case_setup, test_case_teardown, base_setups, base_teardowns): (
+        Option<crate::expr::Expr>,
+        Option<crate::expr::Expr>,
+        Vec<(String, crate::expr::Expr)>,
+        Vec<(String, crate::expr::Expr)>,
+    ) = {
         let helper_rb = dir.join("test/test_helper.rb");
         if vfs.exists(&helper_rb) {
             match read_or_ledger(vfs, &helper_rb)? {
@@ -3396,12 +3403,26 @@ end
                     let path_str = helper_rb.display().to_string();
                     let setup = unwrap_or_record(super::test::ingest_test_case_setup(&source, &path_str))?.flatten();
                     let teardown = unwrap_or_record(super::test::ingest_test_case_teardown(&source, &path_str))?.flatten();
-                    (setup, teardown)
+                    let mut sub_setups = Vec::new();
+                    let mut sub_teardowns = Vec::new();
+                    for &(base, parent) in RAILS_TEST_BASES {
+                        if parent.is_empty() {
+                            continue;
+                        }
+                        let parts: Vec<&str> = base.split("::").collect();
+                        if let Some(s) = unwrap_or_record(super::test::ingest_test_base_setup(&source, &path_str, &parts, false))?.flatten() {
+                            sub_setups.push((base.to_string(), s));
+                        }
+                        if let Some(t) = unwrap_or_record(super::test::ingest_test_base_teardown(&source, &path_str, &parts))?.flatten() {
+                            sub_teardowns.push((base.to_string(), t));
+                        }
+                    }
+                    (setup, teardown, sub_setups, sub_teardowns)
                 }
-                None => (None, None),
+                None => (None, None, Vec::new(), Vec::new()),
             }
         } else {
-            (None, None)
+            (None, None, Vec::new(), Vec::new())
         }
     };
 
@@ -3431,6 +3452,7 @@ end
     // def sign_in_as(user)`), spliced into each test class that descends from
     // the base reopened.
     let reopened_bases = reopened_test_base_methods(vfs, dir)?;
+    app.test_base_runtime_includes = reopened_bases.runtime_includes;
 
     // Test classes left out for a base the emitted harness lacks.
     let mut unharnessed: Vec<String> = Vec::new();
@@ -3464,6 +3486,36 @@ end
                 for mut tm in tms.into_iter().filter(|tm| tm.parent.is_some()) {
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
+                    }
+                    let parent_is_app_base = tm.parent.as_ref().is_some_and(|p| {
+                        base_index_by_name.contains_key(p.0.as_str().trim_start_matches("::"))
+                    });
+                    if !parent_is_app_base && (test_case_teardown.is_some() || !base_teardowns.is_empty()) {
+                        let base_ancestors = rails_test_base_ancestors(&tm, &app.test_modules);
+                        let mut teardown_exprs = Vec::new();
+                        for base in &base_ancestors {
+                            for (name, expr) in &base_teardowns {
+                                if name == base {
+                                    match &*expr.node {
+                                        crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                        _ => teardown_exprs.push(expr.clone()),
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(case_teardown) = &test_case_teardown {
+                            match &*case_teardown.node {
+                                crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                _ => teardown_exprs.push(case_teardown.clone()),
+                            }
+                        }
+                        if !teardown_exprs.is_empty() {
+                            let combined = crate::expr::Expr::new(
+                                crate::span::Span::synthetic(),
+                                crate::expr::ExprNode::Seq { exprs: teardown_exprs },
+                            );
+                            super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, combined);
+                        }
                     }
                     let helpers = test_case_helpers(
                         &tm,
@@ -3635,12 +3687,76 @@ end
                 // carried here, so the `include` would name nothing.
                 tm.includes.retain(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i));
                 // The app-wide setup and teardown first: what they call is
-                // reached, so the helper splice below copies it.
-                if let Some(case_setup) = &test_case_setup {
-                    splice_test_case_setup(&mut tm, case_setup);
+                // reached, so the helper splice below copies it. Subclass
+                // Rails-base setups (`ActionDispatch::IntegrationTest`) run
+                // after `ActiveSupport::TestCase` setup and before the class's
+                // own; teardowns run in reverse LIFO order.
+                let base_ancestors = if !base_setups.is_empty() || !base_teardowns.is_empty() {
+                    rails_test_base_ancestors(&tm, &app.test_modules)
+                } else {
+                    Vec::new()
+                };
+                if test_case_setup.is_some() || !base_setups.is_empty() {
+                    let mut setup_exprs = Vec::new();
+                    if let Some(case_setup) = &test_case_setup {
+                        match &*case_setup.node {
+                            crate::expr::ExprNode::Seq { exprs } => setup_exprs.extend(exprs.iter().cloned()),
+                            _ => setup_exprs.push(case_setup.clone()),
+                        }
+                    }
+                    // Ancestors from root down to most-specific base.
+                    for base in base_ancestors.iter().rev() {
+                        for (name, expr) in &base_setups {
+                            if name == base {
+                                match &*expr.node {
+                                    crate::expr::ExprNode::Seq { exprs } => setup_exprs.extend(exprs.iter().cloned()),
+                                    _ => setup_exprs.push(expr.clone()),
+                                }
+                            }
+                        }
+                    }
+                    if !setup_exprs.is_empty() {
+                        let combined = crate::expr::Expr::new(
+                            crate::span::Span::synthetic(),
+                            crate::expr::ExprNode::Seq { exprs: setup_exprs },
+                        );
+                        splice_test_case_setup(&mut tm, &combined);
+                    }
                 }
-                if let Some(case_teardown) = &test_case_teardown {
-                    super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, case_teardown.clone());
+                if test_case_teardown.is_some() || !base_teardowns.is_empty() {
+                    // Only splice reopened-base teardowns that are not already
+                    // wrapped onto an app-defined ancestor test class in
+                    // `app.test_modules` (which descendants reach via `super()`).
+                    let parent_is_app_base = tm.parent.as_ref().is_some_and(|p| {
+                        base_index_by_name.contains_key(p.0.as_str().trim_start_matches("::"))
+                    });
+                    if !parent_is_app_base {
+                        let mut teardown_exprs = Vec::new();
+                        // Most-specific base first, then `ActiveSupport::TestCase`.
+                        for base in &base_ancestors {
+                            for (name, expr) in &base_teardowns {
+                                if name == base {
+                                    match &*expr.node {
+                                        crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                        _ => teardown_exprs.push(expr.clone()),
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(case_teardown) = &test_case_teardown {
+                            match &*case_teardown.node {
+                                crate::expr::ExprNode::Seq { exprs } => teardown_exprs.extend(exprs.iter().cloned()),
+                                _ => teardown_exprs.push(case_teardown.clone()),
+                            }
+                        }
+                        if !teardown_exprs.is_empty() {
+                            let combined = crate::expr::Expr::new(
+                                crate::span::Span::synthetic(),
+                                crate::expr::ExprNode::Seq { exprs: teardown_exprs },
+                            );
+                            super::test::wrap_teardown_blocks(&mut tm.helpers, &tm.name, combined);
+                        }
+                    }
                 }
                 // The modules the class includes itself next: their bodies
                 // are reachability roots, and they answer ahead of its
@@ -4465,6 +4581,7 @@ end
     // The blocks of what an `on_load` hook or another class's body included since.
     super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     class_methods_includes(&mut app, &mut concern_class_method_spans);
+    inline_model_variant_dim_constants(&mut app);
     splice_concerns_into_models(&mut app, &concern_class_method_spans, &hook_include_hops);
     splice_concern_class_methods_into_includers(&mut app, &concern_class_method_spans);
     // After both splices: a concern's `included do self.table_name = compute_…` and the class method it calls are the model's now.
@@ -4561,6 +4678,8 @@ end
     super::impersonates::lower_impersonates(&mut app);
     super::inertia::lower_inertia(&mut app);
     super::vite::lower_vite_tags(&mut app);
+    super::rendered_builder::rewrite(&mut app);
+    super::collection_counters::rewrite(&mut app);
     super::form_record_lists::specialize_view_locals(&mut app);
     super::form_record_lists::specialize(&mut app);
     super::view_defs::lower(&mut app);
@@ -4700,6 +4819,7 @@ end
     super::helper_method_delegates::drop_declared(&mut app);
     super::partial_name_locals::expand(&mut app);
     super::formless_fields::stamp(&mut app);
+    super::bare_form_fields::rewrite(&mut app);
     gap_uniqueness_on_polymorphic_attribute(&mut app);
     // After every model and library class: a custom `validates` key is
     // kept only when it names an app `EachValidator`.
@@ -5925,6 +6045,9 @@ fn splice_concerns_into_models_named(
         })
         .filter(|(_, consts)| !consts.is_empty())
         .collect();
+    // All literal 2-element positive-integer dimension constants across
+    // concerns/modules/models, for `inline_variant_dim_constants`.
+    let (variant_dim_consts, variant_dim_namespaces) = collect_variant_dim_constants(app);
 
     let dependencies = concern_dependencies(app, carriers);
     let facts = super::gem_hooks::Facts::of(app);
@@ -6240,6 +6363,7 @@ fn splice_concerns_into_models_named(
                     for item in plain {
                         let mut item = rehome_default_fk(item, id, &model_name);
                         if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            inline_variant_dim_constants(expr, id, &variant_dim_consts, &variant_dim_namespaces);
                             qualify_carried_constants(expr, id.0.as_str(), &defined);
                             if let Some(consts) = literals.get(id) {
                                 inline_concern_literals(expr, consts);
@@ -6374,6 +6498,8 @@ fn splice_concerns_into_models_named(
                     facts: &super::gem_hooks::Facts,
                     defined: &crate::det::HashSet<String>,
                     literals: &crate::det::HashMap<crate::ident::ClassId, Vec<(crate::ident::Symbol, crate::expr::Expr)>>,
+                    variant_dim_consts: &VariantDimConstMap,
+                    variant_dim_namespaces: &crate::det::HashSet<String>,
                     spliced: &mut crate::det::HashSet<crate::ident::ClassId>,
                     run_order: &mut Vec<crate::ident::ClassId>,
                     concern_seeded: &mut crate::det::HashSet<crate::ident::Symbol>,
@@ -6400,6 +6526,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6497,6 +6625,7 @@ fn splice_concerns_into_models_named(
                     for (pos, raw_item) in ordered.iter().enumerate() {
                         let mut item = rehome_default_fk(raw_item, id, model_name);
                         if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            inline_variant_dim_constants(expr, id, variant_dim_consts, variant_dim_namespaces);
                             qualify_carried_constants(expr, id.0.as_str(), defined);
                             if let Some(consts) = literals.get(id) {
                                 inline_concern_literals(expr, consts);
@@ -6623,6 +6752,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6667,6 +6798,8 @@ fn splice_concerns_into_models_named(
                                 facts,
                                 defined,
                                 literals,
+                                variant_dim_consts,
+                                variant_dim_namespaces,
                                 spliced,
                                 run_order,
                                 concern_seeded,
@@ -6693,6 +6826,8 @@ fn splice_concerns_into_models_named(
                         &facts,
                         &defined,
                         &literals,
+                        &variant_dim_consts,
+                        &variant_dim_namespaces,
                         &mut spliced,
                         &mut run_order,
                         &mut concern_seeded,
@@ -6918,6 +7053,219 @@ fn inline_concern_literals(
     if let ExprNode::Send { recv: None, args, .. } = &mut *expr.node {
         for arg in args.iter_mut() {
             inline(arg, consts);
+        }
+    }
+}
+
+type VariantDimConstMap =
+    crate::det::HashMap<crate::ident::ClassId, crate::det::HashMap<crate::ident::Symbol, (i64, i64)>>;
+
+/// Unwraps any trailing `.freeze` calls and extracts a 2-element positive
+/// integer literal array (`[1280, 720].freeze` -> `Some((1280, 720))`).
+fn literal_dim_pair(mut expr: &crate::expr::Expr) -> Option<(i64, i64)> {
+    use crate::expr::{ExprNode, Literal};
+    loop {
+        match &*expr.node {
+            ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                if method.as_str() == "freeze" && args.is_empty() =>
+            {
+                expr = inner;
+            }
+            _ => break,
+        }
+    }
+    let ExprNode::Array { elements, .. } = &*expr.node else { return None };
+    if elements.len() != 2 {
+        return None;
+    }
+    let (
+        ExprNode::Lit { value: Literal::Int { value: w } },
+        ExprNode::Lit { value: Literal::Int { value: h } },
+    ) = (&*elements[0].node, &*elements[1].node)
+    else {
+        return None;
+    };
+    (*w > 0 && *h > 0).then_some((*w, *h))
+}
+
+/// Collects each class/module/model's own 2-int literal dimension constants,
+/// plus the set of all known class/module/model names for ambiguity checks.
+fn collect_variant_dim_constants(app: &App) -> (VariantDimConstMap, crate::det::HashSet<String>) {
+    use crate::dialect::ModelBodyItem;
+    use crate::expr::{ExprNode, LValue};
+
+    let mut consts: VariantDimConstMap = Default::default();
+    let mut namespaces: crate::det::HashSet<String> = Default::default();
+
+    for class in &app.library_classes {
+        namespaces.insert(class.name.0.as_str().to_string());
+        let entry = consts.entry(class.name.clone()).or_default();
+        for (name, value) in class.constants() {
+            if let Some(pair) = literal_dim_pair(value) {
+                entry.insert(name.clone(), pair);
+            } else {
+                entry.remove(name);
+            }
+        }
+    }
+    for model in &app.models {
+        namespaces.insert(model.name.0.as_str().to_string());
+        let entry = consts.entry(model.name.clone()).or_default();
+        for item in &model.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            if let ExprNode::Assign { target: LValue::Const { path }, value } = &*expr.node
+                && let [name] = path.as_slice()
+            {
+                if let Some(pair) = literal_dim_pair(value) {
+                    entry.insert(name.clone(), pair);
+                } else {
+                    entry.remove(name);
+                }
+            }
+        }
+    }
+    consts.retain(|_, map| !map.is_empty());
+    (consts, namespaces)
+}
+
+/// Resolves a constant standing as a variant resize dimension value:
+/// - Bare `CONST` (`path.len() == 1`): checks ONLY `owner`'s own constants.
+/// - Rooted `::A::B::CONST`: exact lookup on `A::B`.
+/// - Relative qualified `A::CONST`: exact lookup on `A` when Rubydex resolved
+///   it (`RESOLVED_MIXIN`), or when `A` does not ambiguously match >1 namespace
+///   suffix in the app.
+fn resolve_variant_dim_const(
+    owner: &crate::ident::ClassId,
+    path: &[crate::ident::Symbol],
+    decisions: u64,
+    dim_consts: &VariantDimConstMap,
+    namespaces: &crate::det::HashSet<String>,
+) -> Option<(i64, i64)> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() == 1 {
+        return dim_consts.get(owner)?.get(&path[0]).copied();
+    }
+    if path[0].as_str().is_empty() {
+        if path.len() < 3 {
+            return None;
+        }
+        let ns = path[1..path.len() - 1]
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        let name = &path[path.len() - 1];
+        return dim_consts
+            .get(&crate::ident::ClassId(crate::ident::Symbol::from(ns.as_str())))?
+            .get(name)
+            .copied();
+    }
+    let ns = path[..path.len() - 1]
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    let name = &path[path.len() - 1];
+    if decisions & crate::expr::RESOLVED_MIXIN == 0 {
+        let suffix = format!("::{ns}");
+        let matches = namespaces
+            .iter()
+            .filter(|cand| cand.as_str() == ns || cand.ends_with(&suffix))
+            .count();
+        if matches > 1 {
+            return None;
+        }
+    }
+    dim_consts
+        .get(&crate::ident::ClassId(crate::ident::Symbol::from(ns.as_str())))?
+        .get(name)
+        .copied()
+}
+
+/// Replaces resolved dimension constants inside a `has_one_attached` block's
+/// `attachable.variant` resize options with literal `[w, h]` arrays in-place,
+/// so `claims()`, `unclaimed_calls()`, `attached_variations()`, and
+/// `variations_ruby_source()` all read the exact same resolved AST.
+fn inline_variant_dim_constants(
+    expr: &mut crate::expr::Expr,
+    owner: &crate::ident::ClassId,
+    dim_consts: &VariantDimConstMap,
+    namespaces: &crate::det::HashSet<String>,
+) {
+    use crate::expr::{Expr, ExprNode, Literal};
+    let ExprNode::Send { recv: None, method, block: Some(block), .. } = &mut *expr.node else { return };
+    if method.as_str() != "has_one_attached" {
+        return;
+    }
+    let ExprNode::Lambda { extra_params, params, body, .. } = &mut *block.node else { return };
+    if !extra_params.is_empty() || params.len() != 1 {
+        return;
+    }
+    let attachable = params[0].clone();
+    let inline_stmt = |stmt: &mut Expr| {
+        let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *stmt.node else { return };
+        let ExprNode::Var { name, .. } = &*recv.node else { return };
+        if *name != attachable || method.as_str() != "variant" || args.len() != 2 {
+            return;
+        }
+        let ExprNode::Hash { entries, .. } = &mut *args[1].node else { return };
+        for (k, v) in entries.iter_mut() {
+            let is_resize = matches!(
+                &*k.node,
+                ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "resize_to_limit" | "resize_to_fit" | "resize_to_fill")
+            );
+            if !is_resize {
+                continue;
+            }
+            let resolved = match &*v.node {
+                ExprNode::Const { path } => {
+                    resolve_variant_dim_const(owner, path, v.decisions, dim_consts, namespaces)
+                }
+                _ => None,
+            };
+            if let Some((w, h)) = resolved {
+                let span = v.span;
+                *v = Expr::new(
+                    span,
+                    ExprNode::Array {
+                        elements: vec![
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: w } }),
+                            Expr::new(span, ExprNode::Lit { value: Literal::Int { value: h } }),
+                        ],
+                        style: Default::default(),
+                    },
+                );
+            }
+        }
+    };
+    match &mut *body.node {
+        ExprNode::Seq { exprs } => {
+            for stmt in exprs.iter_mut() {
+                inline_stmt(stmt);
+            }
+        }
+        _ => inline_stmt(body),
+    }
+}
+
+/// Inline dimension constants in model-owned `has_one_attached` blocks
+/// (before concern splicing so a model's constants never resolve a concern's
+/// spliced block).
+fn inline_model_variant_dim_constants(app: &mut App) {
+    use crate::dialect::ModelBodyItem;
+    let (dim_consts, namespaces) = collect_variant_dim_constants(app);
+    if dim_consts.is_empty() {
+        return;
+    }
+    for model in &mut app.models {
+        let owner = model.name.clone();
+        for item in &mut model.body {
+            if let ModelBodyItem::Unknown { expr, .. } = item {
+                inline_variant_dim_constants(expr, &owner, &dim_consts, &namespaces);
+            }
         }
     }
 }
@@ -22882,6 +23230,10 @@ struct ReopenedTestBases {
     /// `class ActionDispatch::IntegrationTest`), keyed by the enclosing base
     /// name with the `<Base>::` prefix stripped from the class's name/parent.
     nested: Vec<(String, LibraryClass)>,
+    /// Runtime-provided gem test helper modules (`Devise::Test::IntegrationHelpers`,
+    /// `Warden::Test::Helpers`) included into reopened Rails test bases in
+    /// `test/test_helper.rb`.
+    runtime_includes: Vec<(String, String)>,
 }
 
 /// The instance methods, constants, and nested classes `test/test_helper.rb`
@@ -22891,16 +23243,17 @@ struct ReopenedTestBases {
 fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<ReopenedTestBases> {
     let helper_rb = dir.join("test/test_helper.rb");
     if !vfs.exists(&helper_rb) {
-        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new(), runtime_includes: Vec::new() });
     }
     let Some(source) = read_or_ledger(vfs, &helper_rb)? else {
-        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new(), runtime_includes: Vec::new() });
     };
     let Some(classes) = unwrap_or_record(ingest_library_classes(&source, &helper_rb.display().to_string()))? else {
-        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new() });
+        return Ok(ReopenedTestBases { bases: Vec::new(), nested: Vec::new(), runtime_includes: Vec::new() });
     };
     let mut reopened: Vec<LibraryClass> = Vec::new();
     let mut nested: Vec<(String, LibraryClass)> = Vec::new();
+    let mut runtime_includes: Vec<(String, String)> = Vec::new();
     let mut modules: Vec<LibraryClass> = classes.iter().filter(|lc| lc.is_module).cloned().collect();
     // Not among the classes: a module that only delegates defines nothing, and the library ingest passes it over.
     modules.extend(undefining_modules(&source, &helper_rb.display().to_string(), &modules));
@@ -22910,6 +23263,12 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             // Ahead of the class: its own `def` of a name wins over an included module's.
             for include in lc.includes() {
                 let included = include.0.as_str().trim_start_matches("::");
+                if matches!(included, "Devise::Test::IntegrationHelpers" | "Warden::Test::Helpers") {
+                    let pair = (name.clone(), included.to_string());
+                    if !runtime_includes.contains(&pair) {
+                        runtime_includes.push(pair);
+                    }
+                }
                 reopened.extend(modules.iter().filter(|m| m.name.0.as_str().trim_start_matches("::") == included).filter_map(|m| as_test_base(m, &lc.name)));
             }
         }
@@ -23024,7 +23383,7 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             }
         }
     }
-    Ok(ReopenedTestBases { bases: reopened, nested })
+    Ok(ReopenedTestBases { bases: reopened, nested, runtime_includes })
 }
 
 fn carry_shared_helper_nested_classes(
@@ -23045,17 +23404,9 @@ fn carry_shared_helper_nested_classes(
     carry_nested_classes_from_candidates(tm, &candidates);
 }
 
-/// Carry nested classes/structs defined inside reopened Rails test bases
-/// (e.g. `FakeSamlResponse` on `ActionDispatch::IntegrationTest`) onto test
-/// classes that inherit from that base and reference them.
-fn carry_reopened_base_nested_classes(
-    tm: &mut TestModule,
-    bases: &[TestModule],
-    nested: &[(String, LibraryClass)],
-) {
-    if nested.is_empty() {
-        return;
-    }
+/// Walk `tm`'s parent chain through custom test bases and `RAILS_TEST_BASES`,
+/// returning ancestor names from nearest parent to root.
+fn rails_test_base_ancestors(tm: &TestModule, bases: &[TestModule]) -> Vec<String> {
     let mut ancestors: Vec<String> = Vec::new();
     let mut current = tm.parent.as_ref().map(|p| p.0.as_str().trim_start_matches("::").to_string());
     while let Some(name) = current {
@@ -23072,6 +23423,21 @@ fn carry_reopened_base_nested_classes(
                 .filter(|p| !p.is_empty()),
         };
     }
+    ancestors
+}
+
+/// Carry nested classes/structs defined inside reopened Rails test bases
+/// (e.g. `FakeSamlResponse` on `ActionDispatch::IntegrationTest`) onto test
+/// classes that inherit from that base and reference them.
+fn carry_reopened_base_nested_classes(
+    tm: &mut TestModule,
+    bases: &[TestModule],
+    nested: &[(String, LibraryClass)],
+) {
+    if nested.is_empty() {
+        return;
+    }
+    let ancestors = rails_test_base_ancestors(tm, bases);
     let candidates: Vec<(&str, &LibraryClass)> = nested
         .iter()
         .filter(|(base, _)| ancestors.iter().any(|a| a == base))
@@ -25977,5 +26343,42 @@ mod show_exceptions_tests {
         assert!(method.contains("ENV[\"RESCUE\"]"), "{method}");
         let method = read("  mode = :rescuable\n  config.action_dispatch.show_exceptions = mode\n").unwrap();
         assert!(method.contains("mode = :rescuable"), "{method}");
+    }
+}
+
+#[cfg(test)]
+mod variant_dim_const_tests {
+    use super::{VariantDimConstMap, resolve_variant_dim_const};
+    use crate::ident::{ClassId, Symbol};
+
+    #[test]
+    fn refuses_ambiguous_unresolved_relative_qualified_paths() {
+        let mut consts: VariantDimConstMap = Default::default();
+        consts
+            .entry(ClassId(Symbol::from("Sizes")))
+            .or_default()
+            .insert(Symbol::from("THUMB"), (111, 222));
+        consts
+            .entry(ClassId(Symbol::from("Media::Sizes")))
+            .or_default()
+            .insert(Symbol::from("THUMB"), (320, 180));
+        let mut namespaces = crate::det::HashSet::default();
+        namespaces.insert("Sizes".to_string());
+        namespaces.insert("Media::Sizes".to_string());
+        let owner = ClassId(Symbol::from("Channel"));
+
+        // Unresolved relative `Sizes::THUMB` matches both `Sizes` and `Media::Sizes` -> refused!
+        let rel = [Symbol::from("Sizes"), Symbol::from("THUMB")];
+        assert_eq!(resolve_variant_dim_const(&owner, &rel, 0, &consts, &namespaces), None);
+
+        // Once Rubydex canonicalizes & marks RESOLVED_MIXIN, exact lookup succeeds.
+        assert_eq!(
+            resolve_variant_dim_const(&owner, &rel, crate::expr::RESOLVED_MIXIN, &consts, &namespaces),
+            Some((111, 222))
+        );
+
+        // Explicitly rooted `::Sizes::THUMB` always resolves unambiguously.
+        let rooted = [Symbol::from(""), Symbol::from("Sizes"), Symbol::from("THUMB")];
+        assert_eq!(resolve_variant_dim_const(&owner, &rooted, 0, &consts, &namespaces), Some((111, 222)));
     }
 }

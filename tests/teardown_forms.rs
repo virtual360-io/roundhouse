@@ -38,3 +38,9 @@ fn self_teardown_is_refused_rather_than_dropped() {
     let err = ingest("  self.teardown do\n    cleanup\n  end\n\n  test \"a\" do\n    assert true\n  end").unwrap_err();
     assert!(err.contains("test teardown not modeled"), "{err}");
 }
+
+#[test]
+fn a_setup_block_s_option_other_than_a_condition_is_refused_by_name() {
+    let err = ingest("  setup(prepend: true) { open }\n\n  test \"a\" do\n    assert true\n  end").unwrap_err();
+    assert!(err.contains("test setup not modeled: `prepend: true`"), "{err}");
+}

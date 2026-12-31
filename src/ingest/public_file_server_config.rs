@@ -495,7 +495,18 @@ fn read_file<V: Vfs + ?Sized>(vfs: &V, path: &Path, setting: &Setting, rails: Op
         let mut mentions = Mentions { key: setting.key, count: 0 };
         ruby_prism::Visit::visit(&mut mentions, &result.node());
         mentions.count
-    } else { src
+    } else {
+        // `asset_host` is other libraries' setting too: `config.action_controller.asset_host` has a reader of its own, and forem's
+        // `CarrierWave.configure do |config|` is no Rails configuration. An initializer writes Rails' by its full name.
+        let bare_is_rails = !file.contains("config/initializers/") || src.contains("Rails.application.configure");
+        let rails = |before: &str| {
+            setting.key != "asset_host"
+                || !setting.section.is_empty()
+                || before.ends_with("Rails.application.config.")
+                || before.ends_with("Rails.configuration.")
+                || (bare_is_rails && before.trim_start() == "config.")
+        };
+        src
         .lines()
         .map(|line| line.split('#').next().unwrap_or(""))
         // Not a longer name the setting's spells part of (`config.eager_load_paths`, `config.rake_eager_load` beside `eager_load`).
@@ -505,6 +516,9 @@ fn read_file<V: Vfs + ?Sized>(vfs: &V, path: &Path, setting: &Setting, rails: Op
                 // Nor a plain read of the setting (`if config.eager_load`, `x == config.eager_load`): it writes nothing, while
                 // any other use (a mutation, an unmodelled write) still counts against the assignments read.
                 .filter(|(at, m)| {
+                    if !rails(&code[..*at]) {
+                        return false;
+                    }
                     let rest = code[at + m.len()..].trim_start();
                     let before = code[..*at].trim_end_matches(|c: char| word(c) || c == '.' || c == ':').trim_end();
                     let read_after = ["==", "!=", ")", ",", "?", "then"].iter().any(|t| rest.starts_with(t))

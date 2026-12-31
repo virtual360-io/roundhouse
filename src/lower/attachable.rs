@@ -279,7 +279,7 @@ pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
     // `include ActiveModel::Model` class is a tableless model, any other a
     // library class.
     let mut by_content_type: Vec<AttachablePartial> = Vec::new();
-    let tableless = app.models.iter().filter(|m| app.is_plain_ruby_model(m)).map(|m| (&m.name, m.methods().collect::<Vec<_>>(), model_constants(m)));
+    let tableless = app.models.iter().filter(|m| tableless_root(app, m)).map(|m| (&m.name, m.methods().collect::<Vec<_>>(), model_constants(m)));
     let library = app
         .library_classes
         .iter()
@@ -338,6 +338,20 @@ pub fn attachable_partial_bindings(app: &App) -> Vec<AttachablePartial> {
     }
     out.extend(by_content_type);
     out
+}
+
+/// Is the model a tableless one: with no superclass, or below a chain of app models that ends in one (a form's
+/// subclass)? An ActiveRecord model's chain ends in `ApplicationRecord`, which `ActiveRecord::Base` follows.
+fn tableless_root(app: &App, model: &Model) -> bool {
+    let mut current = model;
+    for _ in 0..32 {
+        let Some(parent) = &current.parent else { return true };
+        match app.models.iter().find(|m| m.name == *parent) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// The constants a model's body assigns, as a library class's `constants`.

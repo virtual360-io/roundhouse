@@ -1447,6 +1447,10 @@ pub struct LibraryClass {
     /// and a module never does, so `Mod[X]` on one stays a `[]` send.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_sorbet_generic: bool,
+    /// True when the class or module included an `ActionView::Helpers::*`
+    /// marker module that ingest drops from `includes`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub includes_view_helpers: bool,
 }
 
 impl LibraryClass {
@@ -1465,6 +1469,7 @@ impl LibraryClass {
             origin: None,
             conditional_definitions: Vec::new(),
             is_sorbet_generic: false,
+            includes_view_helpers: false,
         }
     }
 

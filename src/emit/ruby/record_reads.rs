@@ -1280,6 +1280,7 @@ fn classify_hydration_setter(lc: &LibraryClass, setter: &Symbol, read_kind: Read
         }
         while let Some((last, rest)) = slice.split_last() {
             if matches!(&*last.node, ExprNode::Lit { value: Literal::Nil })
+                || matches!(&*last.node, ExprNode::Var { name, .. } if *name == param.name)
                 || is_fresh_instance_noop_ivar_reset(last)
             {
                 slice = rest;

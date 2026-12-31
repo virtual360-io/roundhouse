@@ -461,6 +461,17 @@ pub(super) fn string_interp_fmt_and_args(parts: &[InterpPart]) -> (String, Vec<S
                 // annotation imprecisely marks an actually-`&String`
                 // closure param as Untyped.
                 let arg = emit_expr(expr);
+                // Narrowing the expression does not change the stored field.
+                // Ruby interpolates nil as the empty string.
+                if let ExprNode::Ivar { name } = expr.node.as_ref()
+                    && !super::in_constructor() && !super::in_module_singleton()
+                    && let Some(field) = super::ivar_field_ty(name.as_str())
+                    && super::util::is_option_ty(&field)
+                    && matches!(super::util::peel_nil(&field), crate::ty::Ty::Int)
+                {
+                    args.push(format!("({arg}).map(|n| n.to_string()).unwrap_or_default()"));
+                    continue;
+                }
                 // Fire on Untyped / Record (method-style; those files
                 // import `RubyToS`) and on other rust_value_shaped
                 // types via UFCS so ActionController compiles without

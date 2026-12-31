@@ -41,6 +41,46 @@ module Arel
     def to_s
       to_sql
     end
+
+    def project(*exprs)
+      SelectManager.new(self).project(*exprs)
+    end
+
+    def where(expr)
+      SelectManager.new(self).where(expr)
+    end
+
+    def order(*exprs)
+      SelectManager.new(self).order(*exprs)
+    end
+
+    def group(*exprs)
+      SelectManager.new(self).group(*exprs)
+    end
+
+    def having(expr)
+      SelectManager.new(self).having(expr)
+    end
+
+    def take(limit)
+      SelectManager.new(self).take(limit)
+    end
+
+    def skip(offset)
+      SelectManager.new(self).skip(offset)
+    end
+
+    def distinct(val = true)
+      SelectManager.new(self).distinct(val)
+    end
+
+    def join(relation, klass = Nodes::InnerJoin)
+      SelectManager.new(self).join(relation, klass)
+    end
+
+    def outer_join(relation)
+      join(relation, Nodes::OuterJoin)
+    end
   end
 
   class SelectManager
@@ -53,6 +93,7 @@ module Arel
         @from = source
       end
       @projections = []
+      @joins = []
       @wheres = []
       @groups = []
       @havings = []
@@ -70,6 +111,40 @@ module Arel
     def project(*exprs)
       @projections.concat(exprs.flatten)
       self
+    end
+
+    def join(relation, klass = Nodes::InnerJoin)
+      return self if relation.nil?
+      node = case relation
+      when Nodes::Join
+        relation
+      when String, Nodes::SqlLiteral
+        Nodes::StringJoin.new(relation)
+      else
+        klass.new(relation)
+      end
+      @joins << node
+      self
+    end
+
+    def outer_join(relation)
+      join(relation, Nodes::OuterJoin)
+    end
+
+    def on(*exprs)
+      exprs = exprs.compact
+      return self if @joins.empty? || exprs.empty?
+      cond = if exprs.length == 1
+        exprs[0]
+      else
+        Nodes::Predicate.new(exprs.map { |e| e.respond_to?(:to_sql) ? e.to_sql : e.to_s }.join(" AND "))
+      end
+      @joins.last.right = Nodes::On.new(cond)
+      self
+    end
+
+    def join_sources
+      @joins.dup
     end
 
     def where(expr)
@@ -109,7 +184,7 @@ module Arel
     end
 
     def _has_builder_clauses?
-      !@from.nil? || !@projections.empty? || !@wheres.empty? || !@groups.empty? ||
+      !@from.nil? || !@projections.empty? || !@joins.empty? || !@wheres.empty? || !@groups.empty? ||
         !@havings.empty? || !@orders.empty? || @distinct || !@limit.nil? || !@offset.nil?
     end
 
@@ -204,6 +279,9 @@ module Arel
           parsed["FROM"]
         end
         sql << " FROM #{from_sql}"
+        unless @joins.empty?
+          sql << " " << @joins.map { |j| j.respond_to?(:to_sql) ? j.to_sql : j.to_s }.join(" ")
+        end
         wheres = []
         wheres << "(#{parsed["WHERE"]})" if parsed["WHERE"] && !parsed["WHERE"].empty?
         @wheres.each { |w| wheres << (w.respond_to?(:to_sql) ? w.to_sql : w.to_s) }
@@ -238,6 +316,9 @@ module Arel
       elsif !@sql.nil?
         base_sql = ActiveRecord::Relation.inline_sql(@sql)
         sql << " FROM (#{base_sql}) AS __rh_arel_base"
+      end
+      unless @joins.empty?
+        sql << " " << @joins.map { |j| j.respond_to?(:to_sql) ? j.to_sql : j.to_s }.join(" ")
       end
       unless @wheres.empty?
         sql << " WHERE " << @wheres.map { |w| w.respond_to?(:to_sql) ? w.to_sql : w.to_s }.join(" AND ")
@@ -738,6 +819,77 @@ module Arel
 
       def to_s
         to_sql
+      end
+    end
+
+    class On < Node
+      attr_reader :expr
+
+      def initialize(expr)
+        @expr = expr
+      end
+
+      def to_sql
+        inner = @expr.respond_to?(:to_sql) ? @expr.to_sql : @expr.to_s
+        "ON #{inner}"
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class Join < Node
+      attr_reader :left
+      attr_accessor :right
+
+      def initialize(left, right = nil)
+        @left = left
+        @right = right
+      end
+
+      def join_keyword
+        "INNER JOIN"
+      end
+
+      def to_sql
+        lhs = @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
+        rhs = @right.nil? ? "" : " #{@right.respond_to?(:to_sql) ? @right.to_sql : @right.to_s}"
+        "#{join_keyword} #{lhs}#{rhs}"
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class InnerJoin < Join
+      def join_keyword
+        "INNER JOIN"
+      end
+    end
+
+    class OuterJoin < Join
+      def join_keyword
+        "LEFT OUTER JOIN"
+      end
+    end
+
+    class RightOuterJoin < Join
+      def join_keyword
+        "RIGHT OUTER JOIN"
+      end
+    end
+
+    class FullOuterJoin < Join
+      def join_keyword
+        "FULL OUTER JOIN"
+      end
+    end
+
+    class StringJoin < Join
+      def to_sql
+        @left.respond_to?(:to_sql) ? @left.to_sql : @left.to_s
       end
     end
   end

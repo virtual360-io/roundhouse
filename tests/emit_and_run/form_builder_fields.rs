@@ -3,7 +3,7 @@
 //! `telephone_field` and its alias `phone_field` — on real-blog's
 //! article form, and the builder calls the lowering does not expand,
 //! which `check` refuses rather than emitting a page that fails at
-//! render (a literal `form.date_select` reached the view module's own
+//! render (a literal `form.datetime_select` reached the view module's own
 //! `form` method: `wrong number of arguments`).
 
 use super::emit_and_run;
@@ -54,7 +54,7 @@ fn number_range_search_and_telephone_fields_render() {
 #[test]
 fn a_builder_method_with_no_lowering_is_refused() {
     for field in [
-        "<%= form.date_select :created_at %>",
+        "<%= form.datetime_select :created_at %>",
         "<%= form.time_zone_select :title %>",
         "<%= form.tel_field :title %>",
     ] {

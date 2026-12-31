@@ -8,11 +8,13 @@ mod prerequisite;
 use std::process::{Command, Output};
 
 /// Each suite with what its runner loads.
-const SUITES: [(&str, &str, &str); 5] = [
+const SUITES: [(&str, &str, &str); 7] = [
     ("activesupport", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
     ("audited", "require 'rspec'; require 'sqlite3'", "ruby with the rspec and sqlite3 gems"),
     ("delayed_job", "require 'rspec'; require 'active_record'; require 'sqlite3'", "ruby with the rspec, activerecord and sqlite3 gems"),
     ("globalid", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
+    ("haml", "require 'minitest'; require 'sqlite3'", "ruby with the minitest and sqlite3 gems"),
+    ("kaminari", "require 'minitest'; require 'active_support/all'", "ruby with the minitest and activesupport gems"),
     (
         "kt-paperclip",
         "require 'rspec'; require 'active_record'; require 'sqlite3'; require 'marcel'; exit system('convert -version', out: File::NULL) && system('identify -version', out: File::NULL)",
@@ -43,6 +45,14 @@ fn every_suite_has_a_test() {
     let mut found: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     found.sort();
     assert_eq!(found, SUITES.map(|(name, ..)| name.to_string()));
+}
+
+#[test]
+fn kaminaris_array_tests_pass() {
+    let Some(output) = upstream_suite(&["kaminari"]) else { return };
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("array_test.rb: 33/33 pass"), "{text}");
 }
 
 #[test]
@@ -84,4 +94,14 @@ fn globalids_tests_match_their_ledger() {
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");
     assert!(text.contains("test/cases/signed_global_id_test.rb: 27/27 pass"), "{text}");
+}
+
+/// Over the pages the compiler wrote from the tests' own templates. What the gem answers where upstream compares it with
+/// itself is `support/test/haml_answers.json`.
+#[test]
+fn hamls_tests_match_their_ledger() {
+    let Some(output) = upstream_suite(&["haml"]) else { return };
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("test/haml/engine/tag_test.rb: 18/19 pass"), "{text}");
 }

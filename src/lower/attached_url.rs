@@ -119,7 +119,7 @@ fn urlize(e: &mut Expr, attrs: &HashSet<Symbol>) {
 fn attachment_url_reader(e: &Expr, attrs: &HashSet<Symbol>) -> Option<&'static str> {
     if let Some(crate::ty::Ty::Class { id, .. }) = &e.ty {
         match id.0.as_str() {
-            "ActiveStorage::Attached" => return Some("route_url"),
+            "ActiveStorage::Attached" | "ActiveStorage::OneAttachment" => return Some("route_url"),
             "ActiveStorage::VariantWithRecord" | "ActiveStorage::Preview" => return Some("url"),
             _ => {}
         }

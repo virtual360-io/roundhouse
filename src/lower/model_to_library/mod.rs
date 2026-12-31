@@ -841,11 +841,12 @@ impl Drop for RequestFinderRegistryGuard<'_> {
 thread_local! {
     static MODULE_WRITERS: std::cell::RefCell<HashMap<String, Vec<Symbol>>> = std::cell::RefCell::new(HashMap::default());
     static WRITERS_ELSEWHERE: std::cell::RefCell<HashMap<ClassId, crate::det::HashSet<Symbol>>> = std::cell::RefCell::new(Default::default());
+    static OVER_PARENTS_WRITERS: std::cell::RefCell<crate::det::HashSet<ClassId>> = std::cell::RefCell::new(Default::default());
 }
 
 /// The public writers (`def x=`) of each library module, for the mass assignment of the models that include them, and
-/// the models that answer a writer they do not define, held for the guard's life.
-pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>, HashMap<ClassId, crate::det::HashSet<Symbol>>);
+/// the models that answer a writer they do not define or are given one over their parent's, held for the guard's life.
+pub(crate) struct ModuleWritersGuard(HashMap<String, Vec<Symbol>>, HashMap<ClassId, crate::det::HashSet<Symbol>>, crate::det::HashSet<ClassId>);
 
 impl Drop for ModuleWritersGuard {
     fn drop(&mut self) {
@@ -853,6 +854,8 @@ impl Drop for ModuleWritersGuard {
         MODULE_WRITERS.with(|slot| *slot.borrow_mut() = previous);
         let previous = std::mem::take(&mut self.1);
         WRITERS_ELSEWHERE.with(|slot| *slot.borrow_mut() = previous);
+        let previous = std::mem::take(&mut self.2);
+        OVER_PARENTS_WRITERS.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -885,10 +888,19 @@ pub(crate) fn share_module_writers(app: &crate::App) -> ModuleWritersGuard {
         }
     }
     let elsewhere = crate::analyze::writers_from_elsewhere(app);
+    let over_parents =
+        app.models.iter().filter(|m| crate::ingest::inherited_accessors::on_an_ancestors_table(app, m)).map(|m| m.name.clone()).collect();
     ModuleWritersGuard(
         MODULE_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), writers)),
         WRITERS_ELSEWHERE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), elsewhere)),
+        OVER_PARENTS_WRITERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), over_parents)),
     )
+}
+
+/// Whether `model` is given its columns' writers over the ones it inherits, which its records then do not answer
+/// (`on_an_ancestors_table`).
+pub(crate) fn writes_over_parents(model: &ClassId) -> bool {
+    OVER_PARENTS_WRITERS.with(|slot| slot.borrow().contains(model))
 }
 
 /// Whether a record of `model` or of a subclass may answer a writer from elsewhere than the model's own body: any, or
@@ -2313,45 +2325,80 @@ pub(crate) fn touches_class_state(expr: &Expr, cvars: bool) -> bool {
     }
 }
 
+/// Whether `recv` is the constant `name` written out in full.
+pub(crate) fn written_as(recv: &Expr, name: &str) -> bool {
+    let ExprNode::Const { path } = &*recv.node else { return false };
+    path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).eq(name.split("::"))
+}
+
 /// Whether a class-body statement calls or writes something that outlives the body and is not the class's own
 /// macro surface: a call on another object (`Registry.add(self)`, `LIST << 1`), a write through one, or a write of a
-/// `@@x` or `$x`. An `@ivar` statement answers `false`: it has its own rule ([`touches_class_ivar`]).
-pub(crate) fn reaches_outside(expr: &Expr) -> bool {
+/// `@@x` or `$x`. A call on the model by its own name is not one on another object,
+/// unless it is to a class method the model has defined by then, which nothing runs. An `@ivar` statement
+/// answers `false`: it has its own rule ([`touches_class_ivar`]).
+pub(crate) fn reaches_outside(expr: &Expr, model: &Model) -> bool {
+    let is_own = |recv: &Expr, method: &str| {
+        written_as(recv, model.name.0.as_str())
+            && !model.methods().any(|m| {
+                let later = m.name_span.file == recv.span.file && m.name_span.start > recv.span.start;
+                m.receiver == MethodReceiver::Class && m.name.as_str() == method && !later
+            })
+    };
     use crate::expr::LValue;
-    fn on_self(recv: Option<&Expr>) -> bool {
-        recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    type Own<'a> = &'a dyn Fn(&Expr, &str) -> bool;
+    fn on_self(recv: Option<&Expr>, method: &str, own: Own) -> bool {
+        recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef) || own(r, method))
     }
     // A value built on the spot (`%w[a b].map`): nothing else holds it.
     fn literal(e: &Expr) -> bool {
         match &*e.node {
-            ExprNode::Lit { .. } | ExprNode::Array { .. } | ExprNode::Hash { .. } => true,
+            ExprNode::Lit { .. } => true,
+            // Not one holding something that was there before (`[Registry].first`).
+            ExprNode::Array { elements, .. } => elements.iter().all(literal),
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| literal(k) && literal(v)),
             ExprNode::Send { recv: Some(r), .. } => literal(r),
             _ => false,
         }
     }
-    fn outside(target: &LValue) -> bool {
+    fn outside(target: &LValue, own: Own) -> bool {
         match target {
-            LValue::Attr { recv, .. } | LValue::Index { recv, .. } => !on_self(Some(recv)),
+            LValue::Attr { recv, name } => !on_self(Some(recv), &format!("{}=", name.as_str()), own),
+            LValue::Index { recv, .. } => !on_self(Some(recv), "[]=", own),
             LValue::Var { name, .. } => name.as_str().starts_with("@@") || name.as_str().starts_with('$'),
             _ => false,
         }
     }
-    fn walk(e: &Expr) -> bool {
+    fn walk(e: &Expr, own: Own) -> bool {
         match &*e.node {
-            ExprNode::Send { recv: Some(r), .. } if !on_self(Some(r)) && !literal(r) => return true,
-            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if outside(target) => return true,
-            ExprNode::MultiAssign { targets, .. } if targets.iter().any(outside) => return true,
+            ExprNode::Send { recv: Some(r), method, .. } if !on_self(Some(r), method.as_str(), own) && !literal(r) => return true,
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } if outside(target, own) => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(|t| outside(t, own)) => return true,
             _ => {}
         }
         let mut found = false;
-        e.node.for_each_child(&mut |child| found = found || walk(child));
+        e.node.for_each_child(&mut |child| found = found || walk(child, own));
         found
     }
+    // In a branch nothing collects a constant, so its value counts like any other code.
+    fn branch(e: &Expr, model: &Model, own: Own) -> bool {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Const { .. }, value } => walk(value, own),
+            _ => reaches_outside(e, model),
+        }
+    }
+    // Ahead of the shapes below: a statement naming an `@ivar` runs whole, its condition with it.
+    if touches_class_ivar(expr) {
+        return false;
+    }
     match &*expr.node {
+        // A condition only reads: what its branches do decides, each as a statement of its own.
+        ExprNode::If { then_branch, else_branch, .. } => branch(then_branch, model, &is_own) || branch(else_branch, model, &is_own),
+        ExprNode::Case { arms, .. } => arms.iter().any(|arm| branch(&arm.body, model, &is_own)),
+        ExprNode::Seq { exprs } => exprs.iter().any(|e| branch(e, model, &is_own)),
         // The class's own macros, and a constant's value, have their own rules.
-        ExprNode::Send { recv, .. } if on_self(recv.as_ref()) => false,
+        ExprNode::Send { recv, method, .. } if on_self(recv.as_ref(), method.as_str(), &is_own) => false,
         ExprNode::Assign { target: LValue::Const { .. }, .. } => false,
-        _ => !touches_class_ivar(expr) && walk(expr),
+        _ => walk(expr, &is_own),
     }
 }
 
@@ -3132,7 +3179,7 @@ fn build_methods_with_finder_inputs(
     // method wins). The Attachment MODEL itself gets its blob helpers
     // here too (`url` / `filename` / `content_type`).
     crate::lower::attachment_model::push_attachment_record_methods(&mut methods, model);
-    crate::lower::attached::push_attached_methods(&mut methods, model);
+    crate::lower::attached::push_attached_methods(&mut methods, model, models);
     // Snapshot BEFORE push_user_methods: an association reader or
     // `attr_accessor` pair's PRISTINE synthesized body, for
     // `resolve_model_aliases` below. `push_user_methods` mutates

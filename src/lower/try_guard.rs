@@ -223,7 +223,12 @@ pub(crate) fn rewrite_node(
     let answerers = core_value_answerers(name.as_str());
     let core_receiver = every_object_answers(name.as_str())
         || recv.ty.as_ref().map_or(ruby_answers, |ty| may_hold_one_of(ty, &answerers, ruby_answers));
-    let arms = if bang || core_receiver { None } else { narrowing(&name, definers, parents) };
+    let arms = if bang || core_receiver {
+        None
+    } else {
+        narrowing(&name, definers, parents)
+            .or_else(|| union_narrowing(&name, recv.ty.as_ref(), definers, parents, &answerers))
+    };
     // Not the app's definers alone where the receiver's class is not known: a runtime object answers the name too
     // (Devise's `Rails.application.config.try(:relative_url_root)`), which `is_a?(Devise::FailureApp)` answered nil for.
     let arms = match arms {
@@ -525,16 +530,23 @@ pub(crate) fn rewrite_node(
         }
         // Unknown, or `try!`. The nil guard is what this has always
         // emitted and it is right whenever the receiver is nil or does
-        // define the method.
-        None => Expr::new(
-            span,
-            ExprNode::BoolOp {
-                op: BoolOpKind::And,
-                surface: BoolOpSurface::Symbol,
-                left: recv,
-                right: call,
-            },
-        ),
+        // define the method. Stamp `TRY_FALLBACK_GUARD` for non-bang `try`
+        // so Ruby-family targets can emit a runtime `respond_to?` check.
+        None => {
+            let mut and = Expr::new(
+                span,
+                ExprNode::BoolOp {
+                    op: BoolOpKind::And,
+                    surface: BoolOpSurface::Symbol,
+                    left: recv,
+                    right: call,
+                },
+            );
+            if !bang && !every_object_answers(name.as_str()) {
+                and.decisions |= crate::expr::TRY_FALLBACK_GUARD;
+            }
+            and
+        }
     };
     if !arg_binds.is_empty() {
         arg_binds.push(replaced);
@@ -639,6 +651,78 @@ fn may_hold_one_of(ty: &Ty, answerers: &[&'static str], unknown: bool) -> bool {
     }
 }
 
+/// When the receiver's static type is a concrete union (no `Untyped` / `Var`)
+/// where some non-nil variants answer `name` and others do not (e.g.
+/// `Article | Integer` receiving `.try(:id)`), narrow directly to the
+/// answering variants without being defeated by unrelated definers elsewhere
+/// in the app exceeding `MAX_ARMS`.
+fn union_narrowing(
+    name: &Symbol,
+    recv_ty: Option<&Ty>,
+    definers: &HashMap<Symbol, HashSet<Symbol>>,
+    parents: &HashMap<Symbol, Symbol>,
+    answerers: &[&'static str],
+) -> Option<Vec<Symbol>> {
+    let Some(Ty::Union { variants }) = recv_ty else {
+        return None;
+    };
+    if every_object_answers(name.as_str()) {
+        return None;
+    }
+    let set = definers.get(name);
+    let runtime = runtime_definers(name.as_str());
+    let mut matching: Vec<Symbol> = Vec::new();
+    let mut non_matching = false;
+    for variant in variants.iter() {
+        match variant {
+            Ty::Nil => continue,
+            Ty::Untyped | Ty::Var { .. } | Ty::SelfInstance | Ty::Union { .. } => return None,
+            Ty::Class { id, .. } => {
+                if matches!(id.0.as_str(), "Object" | "BasicObject" | "Numeric") {
+                    return None;
+                }
+                let chain = ancestry(&id.0, parents);
+                let answers = chain.iter().any(|c| {
+                    set.is_some_and(|s| s.contains(c))
+                        || runtime.contains(c)
+                        || answerers.contains(&c.as_str())
+                });
+                if answers {
+                    if !matching.contains(&id.0) {
+                        matching.push(id.0.clone());
+                    }
+                } else {
+                    non_matching = true;
+                }
+            }
+            other => {
+                let classes = core_classes_of(other);
+                if classes.is_empty() {
+                    return None;
+                }
+                let mut any = false;
+                for c in classes {
+                    if answerers.contains(&c) {
+                        any = true;
+                        let sym = Symbol::from(c);
+                        if !matching.contains(&sym) {
+                            matching.push(sym);
+                        }
+                    }
+                }
+                if !any {
+                    non_matching = true;
+                }
+            }
+        }
+    }
+    if !non_matching || matching.is_empty() {
+        return None;
+    }
+    matching.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    Some(matching)
+}
+
 /// The classes to test with `is_a?`, or None to keep the nil guard.
 ///
 /// `Some(vec![])` means NOTHING defines the name — a distinct answer
@@ -673,9 +757,30 @@ fn narrowing(
     // `ApplicationRecord` is right for `to_gid_param` and would be
     // badly wrong for `username`, where Room descends from the same
     // base and answers nothing.
+    if let Some(cover) = cover_definers(set, &[], parents) {
+        return Some(cover);
+    }
+    // When app-only climbing exceeds `MAX_ARMS` (e.g., `id` defined on every
+    // table-backed model whose abstract parent `ApplicationRecord` has no
+    // table of its own), retry climbing through runtime ancestors such as
+    // `ActiveRecord::Base` that also define the name.
+    let runtime = runtime_definers(name.as_str());
+    if !runtime.is_empty() {
+        if let Some(cover) = cover_definers(set, &runtime, parents) {
+            return Some(cover);
+        }
+    }
+    None
+}
+
+fn cover_definers(
+    set: &HashSet<Symbol>,
+    runtime: &[Symbol],
+    parents: &HashMap<Symbol, Symbol>,
+) -> Option<Vec<Symbol>> {
     let mut cover: Vec<Symbol> = Vec::new();
     for klass in set {
-        let base = highest_safe_ancestor(klass, set, parents);
+        let base = highest_safe_ancestor(klass, set, runtime, parents);
         if !cover.contains(&base) {
             cover.push(base);
             // The cover only grows, so once it is past the bound the
@@ -710,11 +815,12 @@ fn narrowing(
 fn highest_safe_ancestor(
     klass: &Symbol,
     set: &HashSet<Symbol>,
+    runtime: &[Symbol],
     parents: &HashMap<Symbol, Symbol>,
 ) -> Symbol {
     let mut best = klass.clone();
     for ancestor in ancestry(klass, parents) {
-        if set.contains(&ancestor) {
+        if set.contains(&ancestor) || runtime.contains(&ancestor) {
             best = ancestor;
         }
     }

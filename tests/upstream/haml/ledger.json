@@ -1,0 +1,370 @@
+{
+  "test/haml/engine/attributes_test.rb": {
+    "Haml::Engine::data attributes#test_0003_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "a Hash that holds itself has no literal to put in the page"
+    },
+    "Haml::Engine::data attributes#test_0025_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::data attributes#test_0002_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "a Hash that holds itself has no literal to put in the page"
+    },
+    "Haml::Engine::data attributes#test_0027_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::data attributes#test_0019_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "skipped upstream"
+    },
+    "Haml::Engine::boolean attributes#test_0029_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0009_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0014_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0021_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0002_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0012_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0011_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0015_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0019_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0007_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0020_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0005_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0003_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0006_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0017_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0010_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0008_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0018_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote, format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0004_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0016_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::attr_quote#test_0013_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `attr_quote`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0003_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0029_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0014_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0011_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0027_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0025_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0028_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0012_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0018_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0023_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0006_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0017_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0009_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0015_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0024_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0021_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0002_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0030_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0007_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0005_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0019_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0020_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0010_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0008_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0026_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0004_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0001_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0022_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0016_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::escape_attrs#test_0013_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_attrs`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::format#test_0006_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::format#test_0003_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::format#test_0002_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::format#test_0004_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::format#test_0001_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::engine options::format#test_0005_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::common attributes::compatibility#test_0010_anonymous": {
+      "kind": "out_of_scope",
+      "reason": "a name with a space is escaped on purpose, as a key from the request could open another attribute"
+    }
+  },
+  "test/haml/engine/doctype_test.rb": {
+    "Haml::Engine::doctype#test_0003_renders rdfa doctype": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::doctype#test_0002_renders xml doctype": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    }
+  },
+  "test/haml/engine/new_attribute_test.rb": {
+    "Haml::Engine::new attributes::html escape#test_0001_escapes attribute values on static attributes": {
+      "kind": "unsupported",
+      "reason": "a backslash in a `(…)` value is reported"
+    }
+  },
+  "test/haml/engine/old_attribute_test.rb": {
+    "Haml::Engine::old attributes#test_0007_renders an instance variable interpolated without braces": {
+      "kind": "out_of_scope",
+      "reason": "the gem's own class, called with a scope or a block"
+    },
+    "Haml::Engine::old attributes::runtime attributes#test_0004_does not crash when nil is given": {
+      "kind": "unsupported",
+      "reason": "`%div{ nil }` raises NoMethodError, not ArgumentError"
+    },
+    "Haml::Engine::old attributes::deletable attributes#test_0004_deletes custom attributes in BOOLEAN_ATTRIBUTES": {
+      "kind": "out_of_scope",
+      "reason": "adds to the gem's constant"
+    },
+    "Haml::Engine::old attributes::brace balancing#test_0009_ignores a brace of a character literal": {
+      "kind": "unsupported",
+      "reason": "`?}` in an attribute is reported"
+    }
+  },
+  "test/haml/engine/script_test.rb": {
+    "Haml::Engine::script#test_0007_renders tag internal block script": {
+      "kind": "unsupported",
+      "reason": "a block given to a method that isn't a view helper writes nothing: ERB's `<%= 3.times do %>` does the same"
+    },
+    "Haml::Engine::script#test_0009_accepts a continuing script": {
+      "kind": "unsupported",
+      "reason": "a `def` in a template"
+    },
+    "Haml::Engine::script#test_0011_renders &=": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_html`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::script#test_0003_renders array with escape_html: false": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_html`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::script#test_0017_renders interpolated plain text calling yield": {
+      "kind": "out_of_scope",
+      "reason": "the gem's own class, called with a scope or a block"
+    },
+    "Haml::Engine::script#test_0010_renders !=": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_html`, which Rails' handler leaves at its default"
+    },
+    "Haml::Engine::script#test_0006_renders block script": {
+      "kind": "unsupported",
+      "reason": "a block given to a method that isn't a view helper writes nothing: ERB's `<%= 3.times do %>` does the same"
+    },
+    "Haml::Engine::script#test_0016_renders an instance variable interpolated without braces": {
+      "kind": "out_of_scope",
+      "reason": "the gem's own class, called with a scope or a block"
+    }
+  },
+  "test/haml/engine/silent_script_test.rb": {
+    "Haml::Engine::silent script#test_0014_renders case-in": {
+      "kind": "unsupported",
+      "reason": "`case … in` in a template is left out, with a warning"
+    },
+    "Haml::Engine::silent script#test_0018_accepts illegal indent in continuing code": {
+      "kind": "unsupported",
+      "reason": "a `def` in a template"
+    }
+  },
+  "test/haml/engine/tag_test.rb": {
+    "Haml::Engine::tag#test_0019_parses self-closing tag": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `format`, which Rails' handler leaves at its default"
+    }
+  },
+  "test/haml/engine/text_test.rb": {
+    "Haml::Engine::text::inline operator#test_0010_renders ~ operator": {
+      "kind": "out_of_scope",
+      "reason": "rendered with `escape_html`, which Rails' handler leaves at its default"
+    }
+  },
+  "test/haml/engine/whitespace_test.rb": {
+    "Haml::Engine::whitespace removal#test_0005_removes whitespaces inside block script": {
+      "kind": "unsupported",
+      "reason": "a block given to a method that isn't a view helper writes nothing: ERB's `<%= 3.times do %>` does the same"
+    },
+    "Haml::Engine::whitespace removal#test_0011_does not nuke inside script": {
+      "kind": "unsupported",
+      "reason": "a block given to a method that isn't a view helper writes nothing: ERB's `<%= 3.times do %>` does the same"
+    },
+    "Haml::Engine::whitespace removal#test_0007_removes whitespace inside script recursively": {
+      "kind": "unsupported",
+      "reason": "a block given to a method that isn't a view helper writes nothing: ERB's `<%= 3.times do %>` does the same"
+    }
+  },
+  "test/haml/filters/plain_test.rb": {
+    "Haml::Filters::#compile#test_0003_compiles interpolated content that does not parse": {
+      "kind": "out_of_scope",
+      "reason": "the gem's own class, called with a scope or a block"
+    },
+    "Haml::Filters::#compile#test_0002_renders interpolated content calling yield": {
+      "kind": "out_of_scope",
+      "reason": "the gem's own class, called with a scope or a block"
+    }
+  }
+}

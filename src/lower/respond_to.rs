@@ -117,24 +117,27 @@ fn drop_unanswered_branches(app: &mut crate::app::App, registry: &HashMap<ClassI
         let Some(owner) = owner.filter(|o| models.contains(*o) && side == Some(crate::dialect::MethodReceiver::Instance)) else { return };
         fold_unanswered(body, &|name| {
             responds(&surface, owner, name) == Some(false)
-                && registry.keys().filter(|class| *class != owner && below(&surface, class, owner, 0)).all(|class| responds(&surface, class, name) == Some(false))
+                && registry.keys().filter(|class| *class != owner && below(&surface, class, owner, &mut Default::default())).all(|class| responds(&surface, class, name) == Some(false))
         });
     });
 }
 
 /// Whether `class` is `owner` or may be a class under it.
-fn below(surface: &Surface, class: &ClassId, owner: &ClassId, depth: usize) -> bool {
-    // Too deep to say.
-    if class == owner || depth >= 32 {
+fn below<'a>(surface: &'a Surface, class: &'a ClassId, owner: &ClassId, seen: &mut crate::det::HashSet<&'a ClassId>) -> bool {
+    if class == owner {
         return true;
+    }
+    // `class Config < Config` in a module has itself among what its parent's name may be.
+    if !seen.insert(class) {
+        return false;
     }
     let Some(info) = surface.registry.get(class) else {
         // Written relative to its module, so it may be any class the registry has under a longer name.
         let tail = format!("::{}", class.0.as_str());
-        return surface.registry.keys().any(|known| known.0.as_str().ends_with(&tail) && below(surface, known, owner, depth + 1));
+        return surface.registry.keys().any(|known| known.0.as_str().ends_with(&tail) && below(surface, known, owner, seen));
     };
-    let parent = info.parent.clone().or_else(|| surface.model_parents.get(class).cloned().flatten());
-    parent.is_some_and(|parent| below(surface, &parent, owner, depth + 1))
+    let parent = info.parent.as_ref().or_else(|| surface.model_parents.get(class).and_then(Option::as_ref));
+    parent.is_some_and(|parent| below(surface, parent, owner, seen))
 }
 
 /// Whether `e` is, or has become, false for want of the method it asks for.
@@ -611,9 +614,15 @@ mod tests {
         add("Shop::Item", "Base");
         add("Mail::Letter", "Root");
         let surface = Surface { registry: &registry, model_parents: HashMap::default() };
-        assert!(below(&surface, &id("Shop::Item"), &id("Snapshot"), 0));
-        assert!(!below(&surface, &id("Mail::Letter"), &id("Snapshot"), 0));
-        assert!(!below(&surface, &id("Shop::Item"), &id("Mail::Root"), 0));
+        assert!(below(&surface, &id("Shop::Item"), &id("Snapshot"), &mut Default::default()));
+        assert!(!below(&surface, &id("Mail::Letter"), &id("Snapshot"), &mut Default::default()));
+        assert!(!below(&surface, &id("Shop::Item"), &id("Mail::Root"), &mut Default::default()));
+        // `class Shop::Config < Config`: its own name is one its parent's may mean.
+        let mut info = ClassInfo::default();
+        info.parent = Some(id("Config"));
+        registry.insert(id("Shop::Config"), info);
+        let surface = Surface { registry: &registry, model_parents: HashMap::default() };
+        assert!(!below(&surface, &id("Shop::Config"), &id("Snapshot"), &mut Default::default()));
     }
 
     #[test]

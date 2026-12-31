@@ -459,6 +459,10 @@ mod hstore_records;
 mod attribute_writes;
 #[path = "emit_and_run/late_defaults.rs"]
 mod late_defaults;
+#[path = "emit_and_run/text_writer_given_value.rs"]
+mod text_writer_given_value;
+#[path = "emit_and_run/temporal_writer_super.rs"]
+mod temporal_writer_super;
 #[path = "emit_and_run/store_accessor.rs"]
 mod store_accessor;
 #[path = "emit_and_run/rspec_specs.rs"]
@@ -994,12 +998,12 @@ mod instance_extend;
 mod class_configuration;
 #[path = "support/class_body_calls.rs"]
 mod class_body_calls_contract;
-#[path = "emit_and_run/active_model_class_body.rs"]
-mod active_model_class_body;
 #[path = "emit_and_run/class_body_calls.rs"]
 mod class_body_calls;
 #[path = "emit_and_run/class_body_state.rs"]
 mod class_body_state;
+#[path = "emit_and_run/model_class_body.rs"]
+mod model_class_body;
 #[path = "support/dry_initializer.rs"]
 mod dry_initializer;
 #[path = "support/runtime_block_signature.rs"]
@@ -1380,6 +1384,8 @@ mod autoload_once_paths;
 mod config_require_relative;
 #[path = "emit_and_run/active_storage_current.rs"]
 mod active_storage_current;
+#[path = "emit_and_run/active_storage_variants.rs"]
+mod active_storage_variants;
 #[path = "emit_and_run/defined_const_fold.rs"]
 mod defined_const_fold;
 #[path = "emit_and_run/job_payload.rs"]
@@ -1488,6 +1494,8 @@ mod cross_class_constants;
 mod regex_literal_hash_guard;
 #[path = "emit_and_run/stdlib_values.rs"]
 mod stdlib_values;
+#[path = "emit_and_run/process_wnohang.rs"]
+mod process_wnohang;
 #[path = "emit_and_run/numericality_allow_nil_blank.rs"]
 mod numericality_allow_nil_blank;
 #[path = "emit_and_run/stdlib_email_regexp.rs"]
@@ -18000,6 +18008,22 @@ mod errors_by_name;
 mod turbo_frame_splat_app;
 #[path = "emit_and_run/turbo_frame_splat.rs"]
 mod turbo_frame_splat;
+#[path = "support/render_value_app.rs"]
+mod render_value_app;
+#[path = "emit_and_run/render_value.rs"]
+mod render_value;
+#[path = "support/bare_form_fields_app.rs"]
+mod bare_form_fields_app;
+#[path = "emit_and_run/bare_form_fields.rs"]
+mod bare_form_fields;
+#[path = "support/rendered_builder_app.rs"]
+mod rendered_builder_app;
+#[path = "emit_and_run/rendered_builder.rs"]
+mod rendered_builder;
+#[path = "support/collection_counter_app.rs"]
+mod collection_counter_app;
+#[path = "emit_and_run/collection_counter.rs"]
+mod collection_counter;
 #[path = "emit_and_run/undefined_view_helper.rs"]
 mod undefined_view_helper;
 #[path = "emit_and_run/helper_escaping.rs"]
@@ -22834,6 +22858,10 @@ mod importmap_preloads;
 mod importmap_map_app;
 #[path = "emit_and_run/importmap_map.rs"]
 mod importmap_map;
+#[path = "support/asset_host_app.rs"]
+mod asset_host_app;
+#[path = "emit_and_run/asset_host.rs"]
+mod asset_host;
 #[path = "emit_and_run/initializer_top_level_def.rs"]
 mod initializer_top_level_def;
 #[path = "emit_and_run/initializer_nested_class.rs"]
@@ -23015,6 +23043,8 @@ mod computed_class_constants;
 mod guarded_absent_constant;
 #[path = "emit_and_run/concurrent_map_default.rs"]
 mod concurrent_map_default;
+#[path = "emit_and_run/concurrent_executors.rs"]
+mod concurrent_executors;
 #[path = "emit_and_run/time_subclass_constructor.rs"]
 mod time_subclass_constructor;
 #[path = "emit_and_run/included_instance_eval_extend.rs"]
@@ -24745,6 +24775,8 @@ mod deprecation_assertions;
 mod enqueued_jobs_with;
 #[path = "emit_and_run/execution_context_per_test.rs"]
 mod execution_context_per_test;
+#[path = "emit_and_run/setup_block_next_and_condition.rs"]
+mod setup_block_next_and_condition;
 #[path = "emit_and_run/included_setup_block_self.rs"]
 mod included_setup_block_self;
 #[path = "emit_and_run/private_lifecycle_hooks.rs"]
@@ -24996,6 +25028,14 @@ mod json_update_columns;
 mod paginate_helper_app;
 #[path = "emit_and_run/paginate_helper.rs"]
 mod paginate_helper;
+#[path = "support/page_links_app.rs"]
+mod page_links_app;
+#[path = "emit_and_run/page_links.rs"]
+mod page_links;
+#[path = "support/date_select_app.rs"]
+mod date_select_app;
+#[path = "emit_and_run/date_select.rs"]
+mod date_select;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
 #[path = "support/faker_shape_gem.rs"]
@@ -25810,6 +25850,8 @@ mod helper_method_scope;
 mod alias_after_private_app;
 #[path = "emit_and_run/alias_after_private.rs"]
 mod alias_after_private;
+#[path = "emit_and_run/inline_visibility_attr_accessors.rs"]
+mod inline_visibility_attr_accessors;
 
 #[path = "support/prepended_own_def_app.rs"]
 mod prepended_own_def_app;
@@ -25887,6 +25929,10 @@ mod attribute_column_type;
 mod temporal_column_default_app;
 #[path = "emit_and_run/temporal_column_default.rs"]
 mod temporal_column_default;
+#[path = "support/haml_forms_app.rs"]
+mod haml_forms_app;
+#[path = "emit_and_run/haml_forms.rs"]
+mod haml_forms;
 #[path = "support/haml_attributes_app.rs"]
 mod haml_attributes_app;
 #[path = "emit_and_run/haml_attributes.rs"]

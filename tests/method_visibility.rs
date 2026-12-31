@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use roundhouse::dialect::{MethodDef, MethodReceiver, MethodVisibility, ModelBodyItem};
 use roundhouse::ingest::{
-    ingest_app_from_tree, ingest_library_class, ingest_library_classes, ingest_model, ingest_schema,
+    ingest_app_from_tree, ingest_controller, ingest_library_class, ingest_library_classes,
+    ingest_model, ingest_schema,
 };
 use roundhouse::schema::Schema;
 
@@ -651,4 +652,553 @@ fn a_def_on_the_class_s_own_name_is_a_class_method() {
     }
     let foreign = "class Shape\n  def Other.configure(x)\n    x\n  end\nend\n";
     assert!(ingest_library_classes(foreign.as_bytes(), "shape.rb").is_err(), "a def on another class stays refused");
+}
+
+#[test]
+fn inline_visibility_attr_accessors_preserve_lexical_defaults_and_overrides() {
+    use MethodReceiver::{Class, Instance};
+    use MethodVisibility::{Private, Protected, Public};
+
+    // Edge case 1: `private attr_reader :a; def b; end` leaves `b` public.
+    let m = methods("class Box\n  private attr_reader :a\n  def b; 1; end\nend\n", false);
+    assert_eq!(visibility(&m, "a", Instance), Private);
+    assert_eq!(visibility(&m, "b", Instance), Public);
+
+    // Edge case 2: `private; public attr_reader :a; def b; end` leaves `b` private.
+    let m = methods("class Box\n  private\n  public attr_reader :a\n  def b; 1; end\nend\n", false);
+    assert_eq!(visibility(&m, "a", Instance), Public);
+    assert_eq!(visibility(&m, "b", Instance), Private);
+
+    // Edge case 3: 0-arg inline wrapper is a clean no-op in both library classes and models.
+    for body in [
+        "private attr_reader\n  def b; 1; end",
+        "protected attr_writer\n  def b; 1; end",
+        "public attr_accessor\n  def b; 1; end",
+    ] {
+        let lib_src = format!("class Box\n  {body}\nend\n");
+        let m = methods(&lib_src, false);
+        assert_eq!(m.len(), 1, "{lib_src}");
+        assert_eq!(visibility(&m, "b", Instance), Public, "{lib_src}");
+
+        let model_src = format!("class Thing < ApplicationRecord\n  {body}\nend\n");
+        let model = ingest_model(model_src.as_bytes(), "thing.rb", &Schema::default(), &Default::default())
+            .expect("model ingest")
+            .expect("model");
+        assert!(
+            !model.body.iter().any(|i| matches!(i, ModelBodyItem::Unknown { .. })),
+            "0-arg inline accessor must not leave Unknown item: {model_src}"
+        );
+        let mm = methods(&model_src, true);
+        assert_eq!(visibility(&mm, "b", Instance), Public, "{model_src}");
+    }
+
+    // Edge case 4: multi-arg `private attr_accessor :a, :b` and subsequent `public :a`.
+    let m = methods("class Box\n  private attr_accessor :a, :b\nend\n", false);
+    for name in ["a", "a=", "b", "b="] {
+        assert_eq!(visibility(&m, name, Instance), Private, "{name}");
+    }
+    let m = methods("class Box\n  private attr_accessor :a\n  public :a\nend\n", false);
+    assert_eq!(visibility(&m, "a", Instance), Public);
+    assert_eq!(visibility(&m, "a=", Instance), Private);
+
+    // Edge case 5: `private attr_reader :a; def a; 42; end` overrides under lexical default (public).
+    let m = methods("class Box\n  private attr_reader :a\n  def a; 42; end\nend\n", false);
+    assert_eq!(visibility(&m, "a", Instance), Public);
+
+    // Edge case 6: `private attr_reader :a; private :a; def a; 42; end` is refused as ambiguous.
+    let err = ingest_library_class(
+        b"class Box\n  private attr_reader :a\n  private :a\n  def a; 42; end\nend\n",
+        "box.rb",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("ambiguous visibility"), "{err}");
+
+    // Edge case 8: `class << self` in library class/module.
+    let m = methods(
+        "class Box\n  class << self\n    private attr_reader :a\n    protected attr_writer :w\n    def b; 1; end\n  end\nend\n",
+        false,
+    );
+    assert_eq!(visibility(&m, "a", Class), Private);
+    assert_eq!(visibility(&m, "w=", Class), Protected);
+    assert_eq!(visibility(&m, "b", Class), Public);
+
+    // Edge case 20: idiomatic `ApplicationQuery` + subclass shape using
+    // forwarding endless methods, default `self.class.model.all`, and
+    // `private attr_reader :relation`.
+    let query_src = r#"class ApplicationQuery
+  class << self
+    def resolve(...) = new.resolve(...)
+    def model = name.deconstantize.constantize
+  end
+
+  def initialize(relation = self.class.model.all)
+    @relation = relation
+  end
+
+  private attr_reader :relation
+end
+
+class RecentArticlesQuery < ApplicationQuery
+  def resolve(limit = 10)
+    relation.limit(limit)
+  end
+end
+"#;
+    let query_classes =
+        ingest_library_classes(query_src.as_bytes(), "application_query.rb").expect("ApplicationQuery ingest");
+    let base_query = query_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ApplicationQuery")
+        .expect("ApplicationQuery");
+    assert_eq!(visibility(base_query.methods(), "resolve", Class), Public);
+    assert_eq!(visibility(base_query.methods(), "model", Class), Public);
+    assert_eq!(visibility(base_query.methods(), "initialize", Instance), Private);
+    assert_eq!(visibility(base_query.methods(), "relation", Instance), Private);
+    let sub_query = query_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "RecentArticlesQuery")
+        .expect("RecentArticlesQuery");
+    assert_eq!(visibility(sub_query.methods(), "resolve", Instance), Public);
+}
+
+#[test]
+fn inline_visibility_attr_accessors_in_modules_concerns_structs_conditionals_and_models() {
+    use MethodReceiver::{Class, Instance};
+    use MethodVisibility::{Private, Protected, Public};
+
+    // Edge case 10: module whose ONLY declaration is `private attr_reader :x`, and `class_methods`.
+    let only_mod = ingest_library_classes(
+        b"module OnlyPrivateAttr\n  private attr_reader :x\nend\n",
+        "only.rb",
+    )
+    .expect("module surfaced");
+    assert_eq!(only_mod.len(), 1);
+    assert_eq!(visibility(only_mod[0].methods(), "x", Instance), Private);
+
+    let concern = ingest_library_classes(
+        b"module ConcernMod\n  extend ActiveSupport::Concern\n  class_methods do\n    private attr_reader :x\n    def y; x; end\n  end\nend\n",
+        "concern.rb",
+    )
+    .expect("concern surfaced");
+    assert_eq!(concern.len(), 1);
+    assert_eq!(visibility(concern[0].methods(), "x", Class), Private);
+    assert_eq!(visibility(concern[0].methods(), "y", Class), Public);
+
+    // Edge case 11 (positive): `module_function` mode stays active past `private attr_reader :x`,
+    // `mfp1` (`private def a = 1; module_function :a`), and `smb1` (bare 0-arg `self.module_function`).
+    let mf = ingest_library_classes(
+        b"module ModFn\n  module_function\n  private attr_reader :x\n  def y; 1; end\nend\n",
+        "mod_fn.rb",
+    )
+    .expect("module_function + inline attr_reader");
+    assert_eq!(visibility(mf[0].methods(), "x", Instance), Private);
+    assert_eq!(visibility(mf[0].methods(), "y", Class), Public);
+    assert_eq!(visibility(mf[0].methods(), "y", Instance), Private);
+
+    let mfp1 = ingest_library_classes(
+        b"module Mfp1\n  private def a = 1\n  module_function :a\nend\n",
+        "mfp1.rb",
+    )
+    .expect("mfp1 must stay supported");
+    assert_eq!(visibility(mfp1[0].methods(), "a", Class), Public);
+    assert_eq!(visibility(mfp1[0].methods(), "a", Instance), Private);
+
+    let smb1 = ingest_library_classes(
+        b"module Smb1\n  self.module_function\n  def a = 1\nend\n",
+        "smb1.rb",
+    )
+    .expect("smb1 bare 0-arg self.module_function must stay supported");
+    assert_eq!(visibility(smb1[0].methods(), "a", Class), Public);
+    assert_eq!(visibility(smb1[0].methods(), "a", Instance), Private);
+
+    // Bare 0-arg `module_function {}` and `self.module_function {}` ignore their
+    // block in Ruby and keep enabling `module_function` mode.
+    for bare_block_src in [
+        "module BareMfBlock\n  module_function {}\n  def a = 1\nend\n",
+        "module SelfBareMfBlock\n  self.module_function {}\n  def a = 1\nend\n",
+    ] {
+        let classes = ingest_library_classes(bare_block_src.as_bytes(), "bare_mf_block.rb")
+            .expect(bare_block_src);
+        assert_eq!(visibility(classes[0].methods(), "a", Class), Public, "{bare_block_src}");
+        assert_eq!(visibility(classes[0].methods(), "a", Instance), Private, "{bare_block_src}");
+    }
+
+    // Edge case 12: `extend self; private attr_reader :x` keeps Private on both copies.
+    let ext = ingest_library_classes(
+        b"module ExtSelf\n  extend self\n  private attr_reader :x\nend\n",
+        "ext.rb",
+    )
+    .expect("extend self + private attr_reader");
+    assert_eq!(visibility(ext[0].methods(), "x", Class), Private);
+
+    // Edge case 13: Concern `included do` with `private attr_reader :x` on library vs model includers.
+    let concern_src = "module HiddenAttr\n  extend ActiveSupport::Concern\n  included do\n    private attr_reader :x\n    def y; x; end\n  end\nend\n";
+    let lib_tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do; end"),
+        ("app/models/concerns/hidden_attr.rb", concern_src),
+        ("app/services/holder.rb", "class Holder\n  include HiddenAttr\n  def initialize(x); @x = x; end\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+    .collect();
+    let (app, lib_ingest_diags) =
+        roundhouse::ingest::prism::scope(|| ingest_app_from_tree(lib_tree));
+    let mut app = app.expect("library includer ingests cleanly");
+    let mut lib_diags = lib_ingest_diags;
+    lib_diags.extend(roundhouse::session::analyze_and_lower(&mut app));
+    lib_diags.extend(roundhouse::analyze::diagnose(&app));
+    assert!(
+        !lib_diags.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error),
+        "library includer must have zero errors: {lib_diags:?}"
+    );
+    let holder = app.library_classes.iter().find(|c| c.name.0.as_str() == "Holder").expect("Holder");
+    assert_eq!(visibility(holder.methods(), "x", Instance), Private);
+    let hidden_attr = app.library_classes.iter().find(|c| c.name.0.as_str() == "HiddenAttr").expect("HiddenAttr");
+    assert_eq!(visibility(hidden_attr.methods(), "y", Instance), Public);
+
+    // Concern `included do` with `private attr_reader :x` followed by `def x; 1; end` (hidden accessor)
+    // and with `alias to_s x` (alias hoist).
+    let alias_concern_src = "module AliasedHidden\n  extend ActiveSupport::Concern\n  included do\n    private attr_reader :x\n    alias to_s x\n  end\nend\n";
+    let alias_classes = ingest_library_classes(alias_concern_src.as_bytes(), "aliased.rb").expect("alias hoist");
+    assert_eq!(visibility(alias_classes[0].methods(), "x", Instance), Private);
+    assert_eq!(visibility(alias_classes[0].methods(), "to_s", Instance), Private);
+
+    let hidden_override_tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do; end"),
+        ("app/models/concerns/overridden.rb", "module Overridden\n  extend ActiveSupport::Concern\n  included do\n    private attr_reader :x\n    def x; 99; end\n  end\nend\n"),
+        ("app/services/holder.rb", "class Holder\n  include Overridden\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+    .collect();
+    let (hidden_app, mut diags) =
+        roundhouse::ingest::prism::scope(|| ingest_app_from_tree(hidden_override_tree));
+    let mut hidden_app = hidden_app.expect("hidden override ingest");
+    diags.extend(roundhouse::session::analyze_and_lower(&mut hidden_app));
+    diags.extend(roundhouse::analyze::diagnose(&hidden_app));
+    assert!(
+        !diags.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error),
+        "unexpected errors: {diags:?}"
+    );
+
+    // Model includer of `included do; private attr_reader :x; end` stays honestly refused.
+    let model_tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do; create_table :things do |t|; t.string :name; end; end"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ("app/models/concerns/hidden_attr.rb", concern_src),
+        ("app/models/thing.rb", "class Thing < ApplicationRecord\n  include HiddenAttr\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+    .collect();
+    let (model_app, mut model_diags) =
+        roundhouse::ingest::prism::scope(|| ingest_app_from_tree(model_tree));
+    let mut model_app = model_app.expect("tree");
+    model_diags.extend(roundhouse::session::analyze_and_lower(&mut model_app));
+    model_diags.extend(roundhouse::analyze::diagnose(&model_app));
+    assert!(
+        model_diags.iter().any(|d| d.severity == roundhouse::diagnostic::Severity::Error
+            && d.message.contains("included do")),
+        "model includer must refuse private attr_reader inside included do: {model_diags:?}"
+    );
+
+    // Edge case 14: ActiveRecord model positive & negative cases.
+    let model_ok = methods(
+        "class Thing < ApplicationRecord\n  private attr_reader :memo\n  protected attr_reader :tag\n  private\n  public attr_reader :shown\n  def secret; 1; end\nend\n",
+        true,
+    );
+    assert_eq!(visibility(&model_ok, "memo", Instance), Private);
+    assert_eq!(visibility(&model_ok, "tag", Instance), Protected);
+    assert_eq!(visibility(&model_ok, "secret", Instance), Private);
+
+    let model_retargeted = methods(
+        "class Thing < ApplicationRecord\n  public attr_reader :memo\n  private :memo\nend\n",
+        true,
+    );
+    assert_eq!(visibility(&model_retargeted, "memo", Instance), Private);
+
+    for (bad_model, expected) in [
+        (
+            "class Thing < ApplicationRecord\n  private attr_writer :a\nend\n",
+            "visibility of model accessors or aliases requires a local MethodDef",
+        ),
+        (
+            "class Thing < ApplicationRecord\n  private attr_accessor :tier\nend\n",
+            "visibility of model accessors or aliases requires a local MethodDef",
+        ),
+        (
+            "class Thing < ApplicationRecord\n  attribute :secret, :string\n  private attr_reader :secret\nend\n",
+            "visibility of model accessors or aliases requires a local MethodDef",
+        ),
+        (
+            "class Thing < ApplicationRecord\n  if cond\n    private attr_reader :a\n  end\nend\n",
+            "conditional or dynamic visibility declarations are not modeled",
+        ),
+    ] {
+        let err = ingest_model(bad_model.as_bytes(), "thing.rb", &Schema::default(), &Default::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "model must refuse with `{expected}`:\n{bad_model}\ngot: {err}"
+        );
+    }
+    let schema = ingest_schema(
+        b"ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :things do |t|\n    t.string :title\n  end\nend\n",
+        "db/schema.rb",
+    )
+    .unwrap();
+    let col_err = ingest_model(
+        b"class Thing < ApplicationRecord\n  private attr_reader :title\nend\n",
+        "thing.rb",
+        &schema,
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        col_err
+            .to_string()
+            .contains("visibility of model accessors or aliases requires a local MethodDef"),
+        "model must refuse private attr_reader over a DB column: {col_err}"
+    );
+
+    // Spliced load hook in model refuses `private attr_reader :a`.
+    let hook_tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do; create_table :things do |t|; t.string :title; end; end"),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n"),
+        ("config/initializers/hook.rb", "ActiveSupport.on_load(:thing_hook) do\n  private attr_reader :memo\nend\n"),
+        ("app/models/thing.rb", "class Thing < ApplicationRecord\n  ActiveSupport.run_load_hooks(:thing_hook, self)\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+    .collect();
+    let (hook_app, mut hook_diags) =
+        roundhouse::ingest::prism::scope(|| ingest_app_from_tree(hook_tree));
+    let mut hook_app = hook_app.expect("tree");
+    hook_diags.extend(roundhouse::session::analyze_and_lower(&mut hook_app));
+    hook_diags.extend(roundhouse::analyze::diagnose(&hook_app));
+    assert!(
+        hook_diags.iter().any(|d| d.message.contains("visibility in a load hook block is not carried")),
+        "expected load-hook visibility refusal, got: {hook_diags:?}"
+    );
+
+    // Edge case 17: Struct.new non-member vs in-class member overlap.
+    let struct_ok = ingest_library_classes(
+        b"class Box\n  S = Struct.new(:x) do\n    private attr_reader :y\n  end\nend\n",
+        "box.rb",
+    )
+    .expect("Struct.new non-member inline private attr_reader");
+    let s = struct_ok.iter().find(|c| c.name.0.as_str() == "Box::S").expect("Box::S");
+    assert_eq!(visibility(s.methods(), "y", Instance), Private);
+
+    let struct_overlap_err = ingest_library_classes(
+        b"class Box\n  S = Struct.new(:x) do\n    private attr_reader :x\n  end\nend\n",
+        "box.rb",
+    )
+    .unwrap_err();
+    assert!(
+        struct_overlap_err
+            .to_string()
+            .contains("conditional or dynamic visibility declarations are not modeled"),
+        "in-class Struct.new member overlap with private attr_reader must be refused: {struct_overlap_err}"
+    );
+
+    // Edge case 19: conditional inline `private attr_reader` in library class vs modifier/mixed refusal.
+    let cond_ok = ingest_library_classes(
+        b"class Box\n  if RUBY_VERSION >= \"3.0\"\n    private attr_reader :a\n  end\nend\n",
+        "box.rb",
+    )
+    .expect("load-time conditional private attr_reader");
+    assert_eq!(visibility(cond_ok[0].methods(), "a", Instance), Private);
+
+    for bad_cond in [
+        "class Box\n  private attr_reader :a if cond\nend\n",
+        "class Box\n  if cond\n    puts 1\n    private attr_reader :a\n  end\nend\n",
+    ] {
+        let err = ingest_library_classes(bad_cond.as_bytes(), "box.rb").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conditional or dynamic visibility declarations are not modeled"),
+            "must refuse {bad_cond}: {err}"
+        );
+    }
+}
+
+#[test]
+fn inline_visibility_attr_accessor_refusals_across_all_surfaces() {
+    // Edge case 7: wrong receiver (`private_class_method` / `public_class_method` wrapping `attr_*`).
+    for src in [
+        "class Box\n  private_class_method attr_reader :a\nend\n",
+        "class Box\n  public_class_method attr_writer :a\nend\n",
+        "class Box\n  def self.a; 1; end\n  private_class_method attr_reader :a\nend\n",
+        "module Box\n  private_class_method attr_reader :a\nend\n",
+    ] {
+        let err = ingest_library_classes(src.as_bytes(), "box.rb").unwrap_err();
+        assert!(
+            err.to_string().contains("wrong method receiver"),
+            "{src}: {err}"
+        );
+    }
+    for src in [
+        "class Box\n  class << self\n    private_class_method attr_reader :a\n  end\nend\n",
+        "class Box\n  class << self\n    public_class_method attr_accessor :a\n  end\nend\n",
+    ] {
+        let err = ingest_library_classes(src.as_bytes(), "box.rb").unwrap_err();
+        assert!(
+            err.to_string().contains("nested singleton"),
+            "{src}: {err}"
+        );
+    }
+
+    // Edge case 9: model & controller `class << self` refuse inline visibility on `attr_*`.
+    for bad_sc in [
+        "class Thing < ApplicationRecord\n  class << self\n    private attr_reader :a\n  end\nend\n",
+        "class Thing < ApplicationRecord\n  class << self\n    protected attr_accessor :a\n  end\nend\n",
+        "class Thing < ApplicationRecord\n  class << self\n    private attr_reader\n  end\nend\n",
+    ] {
+        let err = ingest_model(bad_sc.as_bytes(), "thing.rb", &Schema::default(), &Default::default()).unwrap_err();
+        assert!(err.to_string().contains("inline visibility on attr_*"), "{bad_sc}: {err}");
+    }
+    let ctrl_sc = "class FooController < ApplicationController\n  class << self\n    private attr_reader :a\n  end\nend\n";
+    let err = ingest_controller(ctrl_sc.as_bytes(), "foo_controller.rb").unwrap_err();
+    assert!(err.to_string().contains("inline visibility on attr_*"), "{err}");
+
+    // Edge case 15: controllers refuse inline visibility on `attr_*`.
+    for bad_ctrl in [
+        "class FooController < ApplicationController\n  private attr_reader :a\nend\n",
+        "class FooController < ApplicationController\n  protected attr_writer :a\nend\n",
+        "class FooController < ApplicationController\n  public attr_accessor :a\nend\n",
+        "class FooController < ApplicationController\n  private attr_reader\nend\n",
+        "class FooController < ApplicationController\n  private_class_method attr_reader :a\nend\n",
+        "class FooController < ApplicationController\n  public_class_method attr_accessor :a\nend\n",
+    ] {
+        let err = ingest_controller(bad_ctrl.as_bytes(), "foo_controller.rb").unwrap_err();
+        assert!(
+            err.to_string().contains("inline visibility on attr_* inside a controller"),
+            "{bad_ctrl}: {err}"
+        );
+    }
+
+    // Edge case 16: `Data.define` blocks (top-level & nested, including `class << self`).
+    for bad_data in [
+        "Pt = Data.define(:x) do\n  private attr_reader :y\nend\n",
+        "Pt = Data.define(:x) do\n  class << self\n    private attr_reader :y\n  end\nend\n",
+        "class Box\n  Pt = Data.define(:x) do\n    private attr_reader :y\n  end\nend\n",
+        "class Box\n  Pt = Data.define(:x) do\n    class << self\n      private attr_reader :y\n    end\n  end\nend\n",
+    ] {
+        let err = ingest_library_classes(bad_data.as_bytes(), "pt.rb").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Data visibility macro `private` requires a built-in static declaration with literal symbols"),
+            "Data.define must refuse: {bad_data}\ngot: {err}"
+        );
+    }
+
+    // Edge case 18: invalid/dynamic/nested forms.
+    for bad in [
+        "class Box\n  private attr_reader \"a\"\nend\n",
+        "module Box\n  private attr_reader \"a\"\nend\n",
+        "class Box\n  private attr_reader :ready?\nend\n",
+        "class Box\n  private attr_reader :foo=\nend\n",
+        "class Box\n  private attr_reader :\"\"\nend\n",
+        "class Box\n  private attr_reader :\"foo bar\"\nend\n",
+        "class Box\n  private attr_reader(*CONST)\nend\n",
+        "class Box\n  private attr_reader(:a) {}\nend\n",
+        "class Box\n  private attr_reader(:a), :b\nend\n",
+        "class Box\n  private self.attr_reader(:a)\nend\n",
+        "class Box\n  private cattr_reader(:a)\nend\n",
+        "class Box\n  private mattr_reader(:a)\nend\n",
+    ] {
+        let err = ingest_library_classes(bad.as_bytes(), "box.rb").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("visibility method names must be literal symbols or strings"),
+            "must refuse invalid form: {bad}\ngot: {err}"
+        );
+    }
+
+    // Nested visibility declarations explicitly refused (not silently broken out of).
+    for nested in [
+        "class Box\n  private public attr_reader :a\nend\n",
+        "class Box\n  private(public(attr_reader(:a)))\nend\n",
+        "class Box\n  private public def foo; 1; end\nend\n",
+        "class Box\n  def a; 1; end\n  def b; 2; end\n  private :a, protected(:b)\nend\n",
+        "module Box\n  private public attr_reader :a\nend\n",
+    ] {
+        let err = ingest_library_classes(nested.as_bytes(), "box.rb").unwrap_err();
+        assert!(
+            err.to_string().contains("nested visibility declarations are not modeled"),
+            "{nested}: {err}"
+        );
+    }
+}
+
+#[test]
+fn module_function_and_indirect_visibility_holes_are_refused() {
+    const NON_DEF: &str = "module_function on non-def declaration";
+    const SAME_BODY: &str = "requires a same-body def";
+    const LITERAL_SYMS: &str = "module_function method names must be literal symbols";
+    const WITH_BLOCK: &str = "module_function with a block is not modeled";
+    const DYNAMIC: &str = "conditional or dynamic visibility declarations are not modeled";
+
+    for (tag, source, expected) in [
+        // mfa1-mfa3: non-def targets (inline attr, bare attr, alias_method, keyword alias)
+        ("mfa1", "module M\n  private attr_reader :a\n  module_function :a\nend\n", NON_DEF),
+        ("mfa2", "module M\n  attr_reader :a\n  module_function :a\nend\n", NON_DEF),
+        ("mfa3_alias_method", "module M\n  def a = 1\n  alias_method :b, :a\n  module_function :b\nend\n", NON_DEF),
+        ("mfa3_alias_kw", "module M\n  def a = 1\n  alias b a\n  module_function :b\nend\n", NON_DEF),
+        ("mfa3_attr_alias", "module M\n  private attr_reader :a\n  alias_method :b, :a\n  module_function :b\nend\n", NON_DEF),
+        // mfc1-mfc2: conditional accessors / defs
+        ("mfc1", "module M\n  if RUBY_VERSION >= \"3.0\"\n    attr_reader :a\n  end\n  module_function :a\nend\n", NON_DEF),
+        ("mfc2", "module M\n  if RUBY_VERSION >= \"3.0\"\n    private attr_reader :a\n  end\n  module_function :a\nend\n", NON_DEF),
+        ("mfc_def", "module M\n  if RUBY_VERSION >= \"3.0\"\n    def a = 1\n  end\n  module_function :a\nend\n", NON_DEF),
+        // mfo1-mfo2: cross-opening module_function :a
+        ("mfo1", "module M\n  def a = 1\nend\nmodule M\n  module_function :a\nend\n", SAME_BODY),
+        ("mfo2", "module M\n  attr_reader :a\nend\nmodule M\n  module_function :a\nend\n", SAME_BODY),
+        // mff1: forward reference
+        ("mff1", "module M\n  module_function :a\n  def a = 1\nend\n", SAME_BODY),
+        // mfs1, mfs2, mfs4: non-Symbol module_function arguments
+        ("mfs1", "module M\n  def a = 1\n  module_function \"a\"\nend\n", LITERAL_SYMS),
+        ("mfs2", "module M\n  def a = 1\n  module_function(*NAMES)\nend\n", LITERAL_SYMS),
+        ("mfs4", "module M\n  def a = 1\n  module_function(a)\nend\n", LITERAL_SYMS),
+        ("mfs_array", "module M\n  def a = 1\n  module_function([:a])\nend\n", LITERAL_SYMS),
+        // mfr1-mfr3: receiver-qualified self.module_function :a
+        ("mfr1", "module M\n  def a = 1\n  self.module_function :a\nend\n", DYNAMIC),
+        ("mfr2", "module M\n  attr_reader :a\n  self.module_function :a\nend\n", DYNAMIC),
+        ("mfr3", "module M\n  def a = 1\nend\nmodule M\n  self.module_function :a\nend\n", DYNAMIC),
+        ("mfr_class_side", "module M\n  class << self\n    self.module_function\n    def a = 1\n  end\nend\n", DYNAMIC),
+        // mfb1: named block-form module_function
+        ("mfb1", "module M\n  def a = 1\n  module_function(:a) {}\nend\n", WITH_BLOCK),
+        // Wrapped / conditional module_function
+        ("mfx2", "module M\n  def a = 1\n  (module_function :a)\nend\n", DYNAMIC),
+        ("mfx3", "module M\n  def a = 1\n  module_function :a if true\nend\n", DYNAMIC),
+        ("mfx4", "module M\n  def a = 1\n  begin\n    module_function :a\n  end\nend\n", DYNAMIC),
+        ("mfx7", "module M\n  def a = 1\n  if true\n    module_function :a\n  end\nend\n", DYNAMIC),
+        ("mfx_opening_paren", "module M\n  def a = 1\nend\nmodule M\n  (module_function :a)\nend\n", DYNAMIC),
+        // Indirect method lookup targeting visibility / module_function
+        ("method_mf", "module M\n  def a = 1\n  method(:module_function).call(:a)\nend\n", DYNAMIC),
+        ("self_method_public", "class C\n  private\n  def a = 1\n  self.method(:public).(:a)\nend\n", DYNAMIC),
+        ("instance_method_priv", "class C\n  def a = 1\n  instance_method(:private).bind_call(self, :a)\nend\n", DYNAMIC),
+        ("method_mf_opening", "module M\n  def a = 1\nend\nmodule M\n  method(:module_function).call(:a)\nend\n", DYNAMIC),
+    ] {
+        let err = ingest_library_classes(source.as_bytes(), "probe.rb").unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "{tag}: expected `{expected}` for:\n{source}\ngot: {err}"
+        );
+    }
+
+    // ext1: conditional bare visibility marker inside a DSL extension block
+    // (`has_many :comments do; if true; private; end; def newest = first; end`)
+    // must remain refused in both model and library walks.
+    let ext1 = "class Post < ApplicationRecord\n  has_many :comments do\n    if true\n      private\n    end\n    def newest = first\n  end\nend\n";
+    let model_err = ingest_model(ext1.as_bytes(), "post.rb", &Schema::default(), &Default::default()).unwrap_err();
+    assert!(
+        model_err.to_string().contains(DYNAMIC),
+        "ext1 (model): expected `{DYNAMIC}`, got: {model_err}"
+    );
+    let lib_err = ingest_library_classes(ext1.as_bytes(), "post.rb").unwrap_err();
+    assert!(
+        lib_err.to_string().contains(DYNAMIC),
+        "ext1 (library): expected `{DYNAMIC}`, got: {lib_err}"
+    );
 }

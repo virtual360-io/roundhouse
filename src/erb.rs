@@ -51,7 +51,7 @@ pub struct ErbSegment {
 /// result (`render("x") + extra`, `yield.upcase`, `render "x" if cond`) is
 /// a different expression whose value the walker would escape, so it is
 /// wrapped in `raw`.
-fn is_unescaped_call(ruby: &str) -> bool {
+pub(crate) fn is_unescaped_call(ruby: &str) -> bool {
     // Inside a method, so a bare `yield` is not a top-level syntax error.
     let src = format!("def _t\n{ruby}\nend");
     let result = ruby_prism::parse(src.as_bytes());
@@ -589,7 +589,7 @@ pub(crate) fn ruby_string_literal(s: &str) -> String {
 
 /// Byte length of the `#{…}` at the start of `s` (brace-balanced, skipping
 /// quoted strings), or `None` when it never closes.
-fn interpolation_end(s: &str) -> Option<usize> {
+pub(crate) fn interpolation_end(s: &str) -> Option<usize> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut chars = s.char_indices().skip(1);

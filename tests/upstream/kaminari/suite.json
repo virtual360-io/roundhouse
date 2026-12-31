@@ -1,0 +1,16 @@
+{
+  "upstream": "https://github.com/kaminari/kaminari",
+  "tag": "v1.2.2",
+  "commit": "508caf4653b2ea7f4264680c9af28aa5105551ff",
+  "license": "MIT",
+  "replaces": [
+    "kaminari"
+  ],
+  "survey": "kaminari-core/test/models/array_test.rb",
+  "extra_files": [
+    "MIT-LICENSE"
+  ],
+  "files": [
+    "kaminari-core/test/models/array_test.rb"
+  ]
+}

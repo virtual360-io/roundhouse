@@ -3463,10 +3463,7 @@ module ActiveRecord
       rows.length == 0 ? nil : rows[0]
     end
 
-    # `take` — a row with no ordering imposed. Rails leaves the order
-    # to the database; SQLite hands back the lowest rowid, which is the
-    # row `first` orders to, so one query shape serves both. Rails'
-    # `take` puts its own limit in place of the relation's.
+    # `take` leaves the order to the database and replaces the relation's limit.
     def take
       loaded = @records
       return row_at(loaded, 0) unless loaded.nil?
@@ -3610,7 +3607,7 @@ module ActiveRecord
     # when it has no order of its own.
     def ordered_spawn
       rel = unloaded_spawn
-      rel.order_sql!(key_order("ASC")) if @orders.empty?
+      rel.order_sql!(key_order("ASC")) if @orders.empty? && !@model.primary_key.nil?
       rel
     end
 
@@ -3623,17 +3620,13 @@ module ActiveRecord
       @table
     end
 
-    def unordered?
-      @orders.empty?
-    end
-
     # The key as SQL. `composite_key.rb` answers these for a key of several columns.
     def key_sql
       "#{@table}.#{@model.primary_key}"
     end
 
     def key_order(direction)
-      "#{key_sql} #{direction}"
+      "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)} #{direction}"
     end
 
     # The rows of a key or of several, as `where(primary_key => key)` writes them.
@@ -3685,9 +3678,10 @@ module ActiveRecord
       "#{key_sql} AS #{key_names_sql}"
     end
 
-    # The first row where the database has the rows in the order of their key.
+    # A scan can follow an index in a different order from the primary key.
+    # Apply the implicit order only to this read, leaving the caller's relation alone.
     def first_row
-      one_row
+      ordered_spawn.one_row
     end
 
     # `rows[index]`. A helper, as `loaded_tail` is, so the loaded rows
@@ -3712,11 +3706,6 @@ module ActiveRecord
     # receiver keeps `Array#first(n)` — lobsters' `split.first(words * 2)`
     # must not be rewritten.
     #
-    # Also a TERMINAL, so the borrowed `@limit` is restored — as
-    # `first` and `pick` already do — and the one-page load is not
-    # left memoized. Otherwise a relation that is paged and then
-    # counted carries the page size into the count.
-    #
     # Loaded: the head of the rows in hand. A smaller `limit` the chain
     # already has stays (`limit(1).first(2)` is one record), and a count or
     # a limit below one asks for nothing: `LIMIT -1` would be every row.
@@ -3733,12 +3722,9 @@ module ActiveRecord
     end
 
     def first_rows(count)
-      prior = @limit
-      @limit = count
-      rows = to_a
-      @limit = prior
-      unload_records
-      rows
+      rel = ordered_spawn
+      rel.limit!(count)
+      rel.to_a
     end
 
     # Last n in relation order (Rails does not reverse the page).

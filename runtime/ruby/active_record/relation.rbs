@@ -460,7 +460,6 @@ module ActiveRecord
     def first_rows: (Integer count) -> Array[Base]
     def key_model: () -> Base
     def key_table: () -> String
-    def unordered?: () -> bool
     def key_sql: () -> String
     def key_order: (String direction) -> String
     def key_condition: (untyped key) -> String

@@ -1767,6 +1767,10 @@ impl FormI18n {
         FormI18n { catalog: app.i18n.clone(), models, classes_by_parameter }
     }
 
+    pub(crate) fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
     pub(crate) fn model_class(&self, object_name: &str) -> Option<&str> {
         self.classes_by_parameter.get(object_name.split('[').next().unwrap_or(object_name))?.as_deref()
     }

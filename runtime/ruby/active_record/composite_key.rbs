@@ -9,8 +9,6 @@ module ActiveRecord
     def key_sql: () -> String
     def key_order: (String direction) -> String
     def key_order_hash: (Symbol direction) -> Hash[Symbol, Symbol]
-    def first_row: () -> untyped
-    def first_rows: (Integer count) -> Array[Base]
     def key_condition: (untyped key) -> String
     def key_list_condition: (untyped keys) -> String
     def composite_condition: (untyped keys) -> String

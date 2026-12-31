@@ -438,7 +438,7 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     // Our own HAML lowering's shortcut-class merge helper
     // (`.g{ class: k }` → `render_attrs({ class: haml_class("g", k)
     // })`, see src/haml.rs) — renders the merged class string.
-    "haml_class", "haml_id",
+    "haml_class", "haml_id", "haml_attrs", "haml_merge", "haml_object",
     // dom / rendering / capture
     "dom_id", "dom_class", "render", "render_to_string", "capture",
     "content_for", "provide", "escape_javascript", "j",
@@ -464,7 +464,7 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     "radio_button_tag", "select_tag", "submit_tag", "button_tag",
     "field_set_tag", "file_field_tag", "email_field_tag",
     "number_field_tag", "search_field_tag", "telephone_field_tag", "tel_field_tag",
-    "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
+    "select_date", "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
     "month_field_tag", "week_field_tag", "color_field_tag", "range_field_tag",
     "fields_for", "token_list", "class_names",
     // controller/request context exposed to views (and controllers,

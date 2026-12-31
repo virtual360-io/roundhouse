@@ -69,7 +69,29 @@ class MultiparameterControllerTest < ActionDispatch::IntegrationTest
     assert_equal "2026-12-19 18:05", article.shown_at.strftime("%Y-%m-%d %H:%M")
   end
 
-  # Every part blank (Rails assigns nil) stays refused, as for a String attribute: the params text cannot carry it.
+  test "every part blank is nil" do
+    article = articles(:one)
+    article.update!(published_on: "2026-01-02", starts_at: "09:30", shown_at: "2026-01-02 09:30")
+    patch article_url(article), params: { article: {
+      "published_on(1i)" => "", "published_on(2i)" => "", "published_on(3i)" => "",
+      "starts_at(4i)" => "", "starts_at(5i)" => "",
+      "shown_at(1i)" => "", "shown_at(2i)" => "", "shown_at(3i)" => "", "shown_at(4i)" => "", "shown_at(5i)" => ""
+    } }
+    article.reload
+    assert_equal [nil, nil, nil], [article.published_on, article.starts_at, article.shown_at]
+  end
+
+  # Rails assigns nil here too, which the params text cannot carry for a String.
+  test "a String's blank parts are refused before anything changes" do
+    article = articles(:one)
+    article.update!(published_on: "2026-01-02")
+    body = article.body
+    assert_raises(RuntimeError) do
+      patch article_url(article), params: { article: { "body(1)" => "", "published_on(1i)" => "", "published_on(2i)" => "", "published_on(3i)" => "" } }
+    end
+    assert_equal ["2026-01-02", body], [article.reload.published_on.to_s, article.body]
+  end
+
   test "blank parts build nil, and a datetime's blank time is midnight" do
     article = articles(:one)
     patch article_url(article), params: { article: {

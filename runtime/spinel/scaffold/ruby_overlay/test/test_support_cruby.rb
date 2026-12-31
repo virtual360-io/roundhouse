@@ -2697,6 +2697,135 @@ if defined?(ActiveRecord::SchemaMigration) && defined?(Rails) && Rails.respond_t
   end
 end
 
+# Warden and Devise integration test helpers (`Warden.test_mode!`,
+# `Warden::Test::Helpers`, `Devise::Test::IntegrationHelpers`) for CRuby
+# apps compiled with `warden` / `devise`. Gated on `defined?(::Warden)` /
+# `defined?(::Devise)` so apps without those gems are unaffected.
+if defined?(::Warden)
+  module ::Warden
+    module Test
+      remove_const(:WardenHelpers) if autoload?(:WardenHelpers)
+      module WardenHelpers
+        def asset_paths
+          @asset_paths ||= [%r{\A/assets/}]
+        end
+
+        def asset_paths=(*vals)
+          @asset_paths = vals
+        end
+
+        def on_next_request(&blk)
+          _on_next_request << blk
+        end
+
+        def test_reset!
+          _on_next_request.clear
+        end
+
+        def _on_next_request
+          @_on_next_request ||= []
+        end
+      end unless const_defined?(:WardenHelpers, false)
+
+      remove_const(:Helpers) if autoload?(:Helpers)
+      module Helpers
+        def self.included(_base)
+          ::Warden.test_mode! if ::Warden.respond_to?(:test_mode!)
+        end
+
+        def login_as(user, opts = {})
+          ::Warden.test_mode! if ::Warden.respond_to?(:test_mode!)
+          ::Warden.on_next_request do |proxy|
+            merged = opts.dup
+            merged[:event] ||= :authentication
+            proxy.set_user(user, merged)
+          end
+        end
+
+        def logout(*scopes)
+          ::Warden.test_mode! if ::Warden.respond_to?(:test_mode!)
+          ::Warden.on_next_request do |proxy|
+            proxy.logout(*scopes)
+          end
+        end
+      end unless const_defined?(:Helpers, false)
+    end
+
+    # Always replace `Warden.test_mode!`: when `warden` is compiled from source,
+    # its original `Warden.extend(Warden::Test::WardenHelpers)` lowers to a
+    # runtime-mixin stub that raises at test boot.
+    def self.test_mode!
+      unless ::Warden::Test::WardenHelpers === ::Warden
+        ::Warden.extend(::Warden::Test::WardenHelpers)
+        if defined?(::Warden::Manager) && ::Warden::Manager.respond_to?(:on_request)
+          ::Warden::Manager.on_request do |proxy|
+            unless proxy.respond_to?(:asset_request?) && proxy.asset_request?
+              while (blk = ::Warden._on_next_request.shift)
+                blk.call(proxy)
+              end
+            end
+          end
+        end
+      end
+      true
+    end
+  end
+
+  if defined?(TestBase)
+    module RoundhouseWardenTestReset
+      def teardown
+        ::Warden.test_reset! if defined?(::Warden) && ::Warden.respond_to?(:test_reset!)
+        super
+      end
+    end
+    TestBase.prepend(RoundhouseWardenTestReset) unless TestBase.ancestors.include?(RoundhouseWardenTestReset)
+  end
+end
+
+if defined?(::Devise)
+  module ::Devise
+    module Test
+      # Devise registers `autoload :IntegrationHelpers`, making `const_defined?`
+      # true without loading it; its real `included` hook calls class-level
+      # `setup`/`teardown` macros that `TestBase` does not provide. Replace both
+      # pending autoloads and already-loaded non-shim modules with a
+      # `TestBase`-compatible helper backed by `Warden::Test::Helpers`.
+      if autoload?(:IntegrationHelpers) ||
+         (const_defined?(:IntegrationHelpers, false) &&
+          !(const_get(:IntegrationHelpers, false).is_a?(Module) &&
+            const_get(:IntegrationHelpers, false).const_defined?(:RH_CRUBY_SHIM, false)))
+        remove_const(:IntegrationHelpers)
+      end
+
+      module IntegrationHelpers
+        RH_CRUBY_SHIM = true
+        include ::Warden::Test::Helpers if defined?(::Warden::Test::Helpers)
+
+        def setup
+          ::Warden.test_mode! if defined?(::Warden) && ::Warden.respond_to?(:test_mode!)
+          super
+        end
+
+        def teardown
+          ::Warden.test_reset! if defined?(::Warden) && ::Warden.respond_to?(:test_reset!)
+          super
+        end
+
+        def sign_in(resource, scope: nil)
+          ::Warden.test_mode! if defined?(::Warden) && ::Warden.respond_to?(:test_mode!)
+          scope ||= ::Devise::Mapping.find_scope!(resource)
+          login_as(resource, scope: scope)
+        end
+
+        def sign_out(resource_or_scope)
+          scope = ::Devise::Mapping.find_scope!(resource_or_scope)
+          logout(scope)
+        end
+      end unless const_defined?(:IntegrationHelpers, false)
+    end
+  end
+end
+
 if defined?(FixtureLoader)
   module FixtureLoader
     def self.clear_caches!

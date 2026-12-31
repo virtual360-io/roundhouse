@@ -1158,6 +1158,31 @@ impl<'a> Gems<'a> {
                 if let crate::dialect::ModelBodyItem::Callback { callback, .. } = item {
                     calls.extend(callback.targets.iter().map(|t| (Target::Virtual(m.name.0.to_string(), false), t.to_string())));
                 }
+                // `validates_with` expands after shaking; keep referenced source-gem validators reachable.
+                if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                    && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                    && method.as_str() == "validates_with"
+                {
+                    for arg in args {
+                        if let ExprNode::Const { path } = &*arg.node {
+                            let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                            if !written.is_empty() {
+                                consts.push((Some(m.name.0.to_string()), written.clone()));
+                                calls.push((Target::Virtual(written.clone(), false), "validate".to_string()));
+                                calls.push((Target::Virtual(written, false), "validate_each".to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // `each_validator::expand` runs after shaking; keep resolved source-gem
+        // `ActiveModel::EachValidator` classes and their entrypoints reachable.
+        for call in &app.each_validator_calls {
+            for (_key, class) in &call.keys {
+                consts.push((None, class.clone()));
+                calls.push((Target::Virtual(class.clone(), false), "validate_each".to_string()));
+                calls.push((Target::Virtual(class.clone(), false), "validate".to_string()));
             }
         }
         // A template runs as a method of `ActionView::Base`: what a gem mixes into it (`on_load(:action_view) { include

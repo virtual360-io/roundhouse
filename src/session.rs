@@ -300,6 +300,8 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     if strict {
+        // Not before the analysis: whether a local is a list is its type.
+        refused.extend(crate::lower::haml_attributes::refuse(app, target.as_str()));
         crate::ingest::module_methods::drop_included(app);
         refused.extend(crate::lower::route_slugs::refuse_nilable(app, target));
         refused.extend(crate::analyze::refuse_enum_grouped_calculations(app, target.as_str()));

@@ -59,6 +59,13 @@ pub(super) fn surveying<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// What `f` records whether or not survey mode is on, for the caller to report.
+pub(crate) fn gaps_of<T>(f: impl FnOnce() -> T) -> (T, Vec<IngestError>) {
+    let saved = SURVEY_STATE.with(|s| s.borrow_mut().replace(Vec::new()));
+    let result = f();
+    (result, SURVEY_STATE.with(|s| std::mem::replace(&mut *s.borrow_mut(), saved)).unwrap_or_default())
+}
+
 /// Run `f` with survey mode temporarily off so `ingest_expr` fails closed
 /// instead of substituting `Literal::Nil` placeholders, then restore the
 /// caller's survey state.

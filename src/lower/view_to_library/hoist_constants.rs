@@ -167,6 +167,10 @@ fn hoistable_call_key(e: &Expr) -> Option<String> {
     if method.as_str().contains("importmap") && REQUEST_NONCES.with(|n| n.get()) {
         return None;
     }
+    // Nor one that writes an asset's path where the app has a host for it: a bare host takes the request's scheme.
+    if ASSET_HOST.with(|h| h.get()) && !matches!(method.as_str(), "content_tag" | "hidden_field_tag") {
+        return None;
+    }
     if args.iter().any(has_nonce_option) {
         return None;
     }
@@ -423,6 +427,7 @@ fn hoist_in_expr_at(
 /// values — redundant, and the only alternative that is safe.
 thread_local! {
     static REQUEST_NONCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ASSET_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `image_tag` with a per-call src split around it (`split_image_tag`).
     /// Set only by the Ruby emit's entry point below, whose output Ruby,
     /// JRuby and Spinel run; Kotlin, the other caller, keeps whole calls.
@@ -432,12 +437,15 @@ thread_local! {
 /// `hoist_pure_helper_constants` for the Ruby emit, `request_nonces` for an
 /// app whose CSP generates a nonce per request (the importmap's tags carry
 /// it); also splits `image_tag` around a per-call src (`split_image_tag`).
-pub(crate) fn hoist_pure_helper_constants_with_nonces(lcs: &mut [LibraryClass], request_nonces: bool) {
+pub(crate) fn hoist_pure_helper_constants_with_nonces(lcs: &mut [LibraryClass], request_nonces: bool, asset_host: bool) {
     REQUEST_NONCES.with(|n| n.set(request_nonces));
-    SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(true));
+    ASSET_HOST.with(|h| h.set(asset_host));
+    // Not with an asset host: the halves are built once around a mark that would take the host itself.
+    SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(!asset_host));
     hoist_pure_helper_constants(lcs);
     SPLIT_DYNAMIC_IMAGE_TAG.with(|s| s.set(false));
     REQUEST_NONCES.with(|n| n.set(false));
+    ASSET_HOST.with(|h| h.set(false));
 }
 
 pub(crate) fn hoist_pure_helper_constants(lcs: &mut [LibraryClass]) {

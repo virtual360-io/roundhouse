@@ -157,7 +157,7 @@ fn data_reopenings_refuse_non_method_block_statements_at_the_statement() {
     for work in [
         "VALUE = 1 if true", "VALUE = 1", "value = 1", "@value = 1",
         "if true; VALUE = 1; end", "unless false; VALUE = 1; end",
-        "if true; def hidden = digest; end", "puts 'loaded'", "private private(:label)",
+        "if true; def hidden = digest; end", "puts 'loaded'",
         "def Artifact.extra = 1", "private_class_method def Artifact.extra = 1",
     ] {
         let source = format!("Artifact = Data.define(:digest) do\n  def label = digest.to_s\n  {work}\nend\nclass Artifact\n  def value = VALUE\nend\n");
@@ -165,6 +165,18 @@ fn data_reopenings_refuse_non_method_block_statements_at_the_statement() {
             assert_review_refusal(&source, path, "Data.define reopening with load-time",
                 Some(source.find(work).unwrap()));
         }
+    }
+    // Nested visibility declarations (`private private(:label)`) are refused
+    // by `validate_data` before the reopening check, at that exact statement.
+    let nested = "private private(:label)";
+    let source = format!("Artifact = Data.define(:digest) do\n  def label = digest.to_s\n  {nested}\nend\nclass Artifact\n  def value = VALUE\nend\n");
+    for path in ["lib/artifact.rb", "app/models/artifact.rb"] {
+        assert_review_refusal(
+            &source,
+            path,
+            "Data visibility macro `private` requires a built-in static declaration with literal symbols",
+            Some(source.find(nested).unwrap()),
+        );
     }
 }
 

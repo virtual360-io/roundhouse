@@ -34,9 +34,10 @@ pub(super) fn expand_delegated_type_decl(
     call: &ruby_prism::CallNode<'_>,
     file: &str,
     leading_comments: &[Comment],
+    class_consts: &super::model::ClassConsts,
     resolve_constant: &impl Fn(&Node<'_>) -> Option<Vec<(String, Literal)>>,
 ) -> IngestResult<Option<Vec<ModelBodyItem>>> {
-    let Some(decl) = parse_declaration(call, file, resolve_constant)? else {
+    let Some(decl) = parse_declaration(call, file, class_consts, resolve_constant)? else {
         return Ok(None);
     };
     Ok(Some(expand(decl, leading_comments)))
@@ -58,6 +59,7 @@ struct Declaration {
 fn parse_declaration(
     call: &ruby_prism::CallNode<'_>,
     file: &str,
+    class_consts: &super::model::ClassConsts,
     resolve_constant: &impl Fn(&Node<'_>) -> Option<Vec<(String, Literal)>>,
 ) -> IngestResult<Option<Declaration>> {
     if call.receiver().is_some() || constant_id_str(&call.name()) != "delegated_type" {
@@ -159,7 +161,7 @@ fn parse_declaration(
     let Some(types_node) = types_node else {
         return Ok(None);
     };
-    let Some(types) = class_type_list(&types_node, resolve_constant) else {
+    let Some(types) = class_type_list(&types_node, class_consts, resolve_constant) else {
         return Ok(None);
     };
     if types.is_empty() {
@@ -196,6 +198,7 @@ fn parse_declaration(
 /// constants fail closed rather than inventing predicates.
 fn class_type_list(
     node: &Node<'_>,
+    class_consts: &super::model::ClassConsts,
     resolve_constant: &impl Fn(&Node<'_>) -> Option<Vec<(String, Literal)>>,
 ) -> Option<Vec<String>> {
     if let Some(call) = node.as_call_node() {
@@ -203,7 +206,12 @@ fn class_type_list(
             && call.arguments().is_none()
             && call.block().is_none()
         {
-            return class_type_list(&call.receiver()?, resolve_constant);
+            return class_type_list(&call.receiver()?, class_consts, resolve_constant);
+        }
+    }
+    if let Some(labels) = class_consts.enum_load_labels(node) {
+        if !labels.is_empty() && labels.iter().all(|s| is_class_name(s)) {
+            return Some(labels);
         }
     }
     if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {

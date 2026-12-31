@@ -577,14 +577,14 @@ module ActiveRecord
 
     def self.find_by(conditions = nil, *args, **kwargs)
       if conditions.is_a?(String) || conditions.is_a?(Array)
-        return where(conditions, *args).limit(1).first
+        return where(conditions, *args).take
       end
       if conditions.nil? && !kwargs.empty?
-        return where(kwargs).limit(1).first
+        return where(kwargs).take
       end
       if conditions.is_a?(Hash)
         conds = kwargs.empty? ? conditions : conditions.merge(kwargs)
-        return where(conds).limit(1).first
+        return where(conds).take
       end
       _shared_find_by(conditions)
     end
@@ -1372,10 +1372,23 @@ module ActiveRecord
     # as `_shared_initialize`, so a test can hold the two to the same ivars.
     alias_method :_shared_initialize, :initialize
 
-    def initialize(_attrs = {})
+    class << self
+      attr_accessor :rh_track_user_input
+    end
+    self.rh_track_user_input = false
+
+    def initialize(attrs = EMPTY_ATTRS)
       @id_previously_changed = false
       @persisted = false
       @destroyed = false
+      if Base.rh_track_user_input && attrs.is_a?(Hash) && !attrs.empty? && !attrs.equal?(HYDRATE_ATTRS) && !attrs.equal?(EMPTY_ATTRS)
+        fu = nil
+        attrs.each do |k, v|
+          canon = self.class._resolve_attribute_alias(k.to_s)
+          (fu ||= {})[canon] = v if has_attribute?(canon.to_sym)
+        end
+        @__rh_from_user = fu if fu
+      end
     end
 
     # Accept arbitrary forwarded arguments (`def create_or_update(...); super; end`)
@@ -1488,6 +1501,7 @@ module ActiveRecord
       @__rh_raw_cols = nil
       @__touched_updated_at = nil
       @__unloaded_writes = nil
+      @__rh_from_user = nil
       nil
     end
 
@@ -1498,6 +1512,7 @@ module ActiveRecord
     def _clear_lazy_dirty
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
+      @__rh_from_user = nil
       nil
     end
 
@@ -1997,12 +2012,46 @@ module ActiveRecord
       saved_change_to_attribute(attr_name)
     end
 
+    def _rh_note_user_input(key, value)
+      if ::Fiber[:__rh_in_init].equal?(self)
+        return nil if @__rh_from_user.nil?
+        raw_key = key.is_a?(::Symbol) ? key.name : key.to_s
+        canon = self.class._resolve_attribute_alias(raw_key)
+        return nil unless @__rh_from_user.key?(canon)
+        @__rh_from_user[canon] = value
+        @__rh_noting_set[canon] = true if @__rh_noting_set
+        return nil
+      end
+      raw_key = key.is_a?(::Symbol) ? key.name : key.to_s
+      canon = self.class._resolve_attribute_alias(raw_key)
+      (@__rh_from_user ||= {})[canon] = value
+      @__rh_noting_set[canon] = true if @__rh_noting_set
+      nil
+    end
+
+    def _rh_note_indexed_user_input(key, value)
+      canon = self.class._resolve_attribute_alias(key.to_s)
+      _rh_note_user_input(canon, value) if has_attribute?(canon.to_sym)
+      nil
+    end
+
+    def changed_attribute_names_to_save
+      changes_to_save.keys
+    end
+
+    def attribute_came_from_user?(attr_name)
+      key = self.class._resolve_attribute_alias(attr_name.to_s)
+      return true if @__rh_from_user && @__rh_from_user.key?(key)
+      attribute_changed?(key)
+    end
+
     # Rails' `ActiveModel::AttributeMethods::BeforeTypeCast#read_attribute_before_type_cast`:
-    # returns the raw stored ivar (`@<attr>_raw` for temporal columns, `@<attr>`
-    # for serialized / rich-text columns like `ActionText::RichText#body`, or
-    # `self[attr]` fallback) before type-casting wrappers like `ActionText::Content`.
+    # returns the raw user-supplied value when recorded via `new` / `assign_attributes` /
+    # `write_attribute` / synthesized column setters, falling back to `@<attr>_raw`,
+    # `@<attr>`, or `self[attr]`.
     def read_attribute_before_type_cast(attr_name)
-      key = attr_name.to_s
+      key = self.class._resolve_attribute_alias(attr_name.to_s)
+      return @__rh_from_user[key] if @__rh_from_user && @__rh_from_user.key?(key)
       __send__(:"_take_late_#{key}") if instance_variable_get(:"@__late_#{key}")
       raw_ivar = :"@#{key}_raw"
       return instance_variable_get(raw_ivar) if instance_variable_defined?(raw_ivar)
@@ -2354,8 +2403,7 @@ module ActiveRecord
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
       _reread_held_columns
-      @__rh_raw_row = nil
-      @__rh_raw_cols = nil
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       @__forced_changes = nil
@@ -2752,8 +2800,33 @@ module ActiveRecord
       @__selected_aliases = nil
       @__rh_alias0_key = nil
       @__rh_alias0_val = nil
+      @__rh_from_user = nil
       _rh_set_batch_peers(nil)
       super
+    end
+
+    def _assign_attributes_hash(attributes)
+      return super unless Base.rh_track_user_input && attributes.is_a?(Hash) && !attributes.empty?
+      prev = @__rh_noting_set
+      noted = {}
+      @__rh_noting_set = noted
+      begin
+        res = super
+      ensure
+        @__rh_noting_set = prev
+      end
+      fu = (@__rh_from_user ||= {})
+      attributes.each do |name, value|
+        canon = self.class._resolve_attribute_alias(name.to_s)
+        fu[canon] = value if !noted.key?(canon) && has_attribute?(canon.to_sym)
+      end
+      res
+    end
+
+    def write_attribute(name, value)
+      res = super
+      _rh_note_user_input(name, value) if Base.rh_track_user_input
+      res
     end
 
     def has_attribute?(name)
@@ -2785,6 +2858,15 @@ module ActiveRecord
         unless selected.nil?
           return selected[key] if selected.key?(key)
         end
+        if key.end_with?("_came_from_user?")
+          base = key.delete_suffix("_came_from_user?")
+          canon = self.class._resolve_attribute_alias(base).to_sym
+          return attribute_came_from_user?(base) if has_attribute?(canon)
+        elsif key.end_with?("_before_type_cast")
+          base = key.delete_suffix("_before_type_cast")
+          canon = self.class._resolve_attribute_alias(base).to_sym
+          return read_attribute_before_type_cast(base) if has_attribute?(canon)
+        end
       end
       super
     end
@@ -2793,7 +2875,15 @@ module ActiveRecord
       key = name.is_a?(Symbol) ? name.name : name.to_s
       return true if @__rh_alias0_key == key
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(key)) || super
+      return true if !selected.nil? && selected.key?(key)
+      if key.end_with?("_came_from_user?")
+        canon = self.class._resolve_attribute_alias(key.delete_suffix("_came_from_user?")).to_sym
+        return true if has_attribute?(canon)
+      elsif key.end_with?("_before_type_cast")
+        canon = self.class._resolve_attribute_alias(key.delete_suffix("_before_type_cast")).to_sym
+        return true if has_attribute?(canon)
+      end
+      super
     end
   end
   Base.prepend(DynamicSelectedAliases)

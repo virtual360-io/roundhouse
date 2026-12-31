@@ -687,6 +687,7 @@ impl<'a> Eval<'a> {
             // As a method `omits_on_failure` names: what it drew, and the mapper state it changed, are the statement's or none of it.
             let drawn = self.drawn.last().map_or(0, Vec::len);
             let ivars = self.router.ivars.clone();
+            let unsure = self.unsure.clone();
             let written: Vec<_> = self.written.iter().filter(|((h, _), _)| matches!(h, Holder::Router)).map(|(k, t)| (k.clone(), *t)).collect();
             return match self.eval(e, frame) {
                 Ok(Flow::Return(v)) => Ok(Some(v)),
@@ -696,6 +697,7 @@ impl<'a> Eval<'a> {
                         last.truncate(drawn);
                     }
                     self.router.ivars = ivars;
+                    self.unsure = unsure;
                     self.written.retain(|(h, _), _| !matches!(h, Holder::Router));
                     self.written.extend(written);
                     self.omitted.push(format!("{why} ({err})"));
@@ -1262,6 +1264,7 @@ impl<'a> Eval<'a> {
                 // Not half its routes, nor the `@scope` it changed on the way: what it drew is the call's or none of it.
                 let drawn = self.drawn.last().map_or(0, Vec::len);
                 let ivars = self.router.ivars.clone();
+                let unsure = self.unsure.clone();
                 // Nor when it wrote them: a restored value keeps the uncertainty it had.
                 let written: Vec<_> = self.written.iter().filter(|((h, _), _)| matches!(h, Holder::Router)).map(|(k, t)| (k.clone(), *t)).collect();
                 return match self.invoke(&def, scope, this, given, blk) {
@@ -1271,6 +1274,7 @@ impl<'a> Eval<'a> {
                             last.truncate(drawn);
                         }
                         self.router.ivars = ivars;
+                        self.unsure = unsure;
                         self.written.retain(|(h, _), _| !matches!(h, Holder::Router));
                         self.written.extend(written);
                         self.omitted.push(format!("{why} ({err})"));

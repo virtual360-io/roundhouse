@@ -147,6 +147,21 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         for item in items {
             if let ModelBodyItem::Unknown { expr, .. } = item {
                 names.rewrite_mixin_call(expr, &["include"]);
+                names.rewrite_variant_dim_consts(expr);
+            }
+        }
+    }
+    for items in app.concern_prepended_items.values_mut() {
+        for item in items {
+            if let ModelBodyItem::Unknown { expr, .. } = item {
+                names.rewrite_variant_dim_consts(expr);
+            }
+        }
+    }
+    for items in app.concern_guarded_items.values_mut() {
+        for guarded in items {
+            if let ModelBodyItem::Unknown { expr, .. } = &mut guarded.item {
+                names.rewrite_variant_dim_consts(expr);
             }
         }
     }
@@ -157,6 +172,7 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         for item in &mut model.body {
             if let ModelBodyItem::Unknown { expr, .. } = item {
                 names.rewrite_mixin_call(expr, &["include", "prepend"]);
+                names.rewrite_variant_dim_consts(expr);
             }
         }
     }
@@ -405,6 +421,58 @@ impl Names<'_> {
         let written = path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::");
         if let Some(resolved) = self.resolved(span, &written) {
             *path = resolved.0.as_str().split("::").map(Symbol::from).collect();
+        }
+    }
+
+    /// Resolve relative qualified constant paths (e.g. `Sizes::THUMB`) standing as
+    /// resize dimension values in `has_one_attached ... do |a| a.variant ... end`,
+    /// using Rubydex's lexical namespace lookup on the prefix. Bare constants stay
+    /// untouched so owner-only inlining handles them without guessing across scopes.
+    fn rewrite_variant_dim_consts(&self, expr: &mut Expr) {
+        let ExprNode::Send { recv: None, method, block: Some(block), .. } = &mut *expr.node else { return };
+        if method.as_str() != "has_one_attached" {
+            return;
+        }
+        let ExprNode::Lambda { extra_params, params, body, .. } = &mut *block.node else { return };
+        if !extra_params.is_empty() || params.len() != 1 {
+            return;
+        }
+        let attachable = params[0].clone();
+        let rewrite_stmt = |stmt: &mut Expr| {
+            let ExprNode::Send { recv: Some(recv), method, args, .. } = &mut *stmt.node else { return };
+            let ExprNode::Var { name, .. } = &*recv.node else { return };
+            if *name != attachable || method.as_str() != "variant" || args.len() != 2 {
+                return;
+            }
+            let ExprNode::Hash { entries, .. } = &mut *args[1].node else { return };
+            for (k, v) in entries.iter_mut() {
+                let is_resize = matches!(
+                    &*k.node,
+                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
+                        if matches!(value.as_str(), "resize_to_limit" | "resize_to_fit" | "resize_to_fill")
+                );
+                if !is_resize {
+                    continue;
+                }
+                let span = v.span;
+                let ExprNode::Const { path } = &mut *v.node else { continue };
+                if path.len() <= 1 || path[0].as_str().is_empty() {
+                    continue;
+                }
+                let Some(text) = self.source(span) else { continue };
+                if let Some(resolved) = self.resolved_prefix(span, path, text) {
+                    *path = resolved.0.as_str().split("::").map(Symbol::from).collect();
+                    v.decisions |= crate::expr::RESOLVED_MIXIN;
+                }
+            }
+        };
+        match &mut *body.node {
+            ExprNode::Seq { exprs } => {
+                for stmt in exprs.iter_mut() {
+                    rewrite_stmt(stmt);
+                }
+            }
+            _ => rewrite_stmt(body),
         }
     }
 }

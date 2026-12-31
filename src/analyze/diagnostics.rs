@@ -10,7 +10,7 @@ use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::expr::{Expr, ExprNode, LValue, Pattern};
 use crate::ty::Ty;
 use crate::ident::{ClassId, Symbol};
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 
 use super::{ClassInfo, PreloadCoverage};
 use super::preload;
@@ -141,6 +141,60 @@ fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+/// `permitted.slice("due(1i)")`: the lowered params hold the one date its parts make.
+fn date_parts_by_name(app: &App) -> Vec<Diagnostic> {
+    fn part(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Lit { value: crate::expr::Literal::Str { value } }
+            if value.strip_suffix(')').and_then(|v| v.rsplit_once('(')).is_some_and(|(name, n)| {
+                let digits = n.trim_end_matches(['i', 'f']);
+                !name.is_empty() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+            }))
+    }
+    fn visit(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && matches!(method.as_str(), "slice" | "except")
+            && !matches!(recv.ty, Some(Ty::Hash { .. } | Ty::Str | Ty::Array { .. }))
+            && args.iter().any(part)
+        {
+            out.push(Diagnostic::unsupported(e.span, None, "date parts", format!("`{method}` of a date's parts by their names: the params hold the date the parts make")));
+        }
+        e.node.for_each_child(&mut |c| visit(c, out));
+    }
+    let mut out = Vec::new();
+    crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, &mut out));
+    out
+}
+
+fn unlowered_date_selects(app: &App) -> Vec<Diagnostic> {
+    fn visit(app: &App, e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
+            && method.as_str() == "select_date"
+            && e.decisions & crate::expr::APP_HELPER_CALL == 0
+            && !app.helper_method_index.contains_key(method)
+        {
+            let dated = |ty: &Ty| match ty {
+                Ty::Class { id, .. } => matches!(id.0.as_str(), "Date" | "Time" | "DateTime" | "ActiveSupport::TimeWithZone"),
+                Ty::Date | Ty::Time | Ty::Nil => true,
+                _ => false,
+            };
+            let known = |e: &Expr| match &e.ty {
+                Some(Ty::Union { variants }) => variants.iter().all(dated),
+                Some(ty) => dated(ty),
+                None => false,
+            };
+            let reason = crate::lower::date_select::bare_refusal(args, &app.i18n)
+                .or_else(|| args.first().is_some_and(|date| !known(date)).then_some("its value is not known to be a date or a time"));
+            if let Some(reason) = reason {
+                out.push(Diagnostic::unsupported(e.span, None, "select_date", format!("`select_date`: {reason}")));
+            }
+        }
+        e.node.for_each_child(&mut |c| visit(app, c, out));
+    }
+    let mut out = Vec::new();
+    app.views.iter().for_each(|view| visit(app, &view.body, &mut out));
+    out
+}
+
 fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     type Overrides = crate::det::HashMap<String, crate::det::HashSet<String>>;
     fn visit(app: &App, overrides: &Overrides, expr: &Expr, out: &mut Vec<Diagnostic>) {
@@ -253,9 +307,13 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.{m}`: {reason}")));
                 }
             } else if m == "time_select"
-                && let Some(reason) = crate::lower::view::time_select_refusal(args).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args))
+                && let Some(reason) = crate::lower::view::time_select_refusal(args).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args, false))
             {
                 out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.time_select`: {reason}")));
+            } else if m == "date_select"
+                && let Some(reason) = crate::lower::date_select::form_refusal(args, &app.i18n).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args, true))
+            {
+                out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.date_select`: {reason}")));
             } else if m == "collection_select" || m == "grouped_collection_select" {
                 if let Some(reason) = crate::lower::view::collection_select_refusal(args, m == "grouped_collection_select") {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.{m}`: {reason}")));
@@ -431,7 +489,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
 /// Why a `form.time_select` the arguments allow still has no lowering: its record is no known model, its attribute
 /// no time or datetime column, or the app shows times in a `config.time_zone` other than UTC, where Rails presents
 /// the value in that zone and the lowering writes the stored one.
-fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
+fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], dated: bool) -> Option<String> {
     use crate::schema::ColumnType;
     let (field, _) = crate::lower::classify_form_builder_args(args);
     let field = field?;
@@ -451,6 +509,8 @@ fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) ->
             Some(format!("`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored time"))
         }
         Some(ColumnType::Time | ColumnType::Clock | ColumnType::DateTime) => None,
+        Some(ColumnType::Date) if dated => None,
+        _ if dated => Some(format!("`{field}` is not a date or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
         _ => Some(format!("`{field}` is not a time or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
     }
 }
@@ -690,24 +750,87 @@ fn unmodeled_computed_partial_renders(app: &App) -> Vec<Diagnostic> {
 /// (`render_in(view_context)`), which only `lower::renderable` models, for an object typed as answering it. Left alone it was emitted as a bare `render(…)` in the
 /// view's module, which has no such method, so it raised when the page rendered.
 fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
-    use crate::lower::view::classify_render_partial;
-    fn visit(app: &App, e: &Expr, out: &mut Vec<Diagnostic>) {
+    use crate::lower::view::{RenderPartial, classify_render_partial};
+    fn render(e: &Expr) -> Option<RenderPartial<'_>> {
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node else { return None };
+        classify_render_partial(None, method.as_str(), args, None, &|_| true, &|_| false)
+    }
+    fn is_list(e: &Expr) -> bool {
+        matches!(
+            render(e),
+            Some(RenderPartial::Collection { .. } | RenderPartial::Association { .. } | RenderPartial::TypedCollection { .. } | RenderPartial::CollectionNamed { .. })
+        )
+    }
+    // Not a local something else is written to as well, which may be what is asked.
+    fn lists_held(e: &Expr, out: &mut HashSet<Symbol>, other: &mut HashSet<Symbol>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_list(value) => _ = out.insert(name.clone()),
+            ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => _ = other.insert(name.clone()),
+            ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| lists_held(c, out, other));
+    }
+    // Rails answers nil for a list of none, and the text here is "" then, so it can't be asked whether there was any.
+    fn asked(e: &Expr, held: &HashSet<Symbol>, out: &mut Vec<Diagnostic>) {
+        let is_held = |e: &Expr| matches!(&*e.node, ExprNode::Var { name, .. } if held.contains(name));
+        let question = match &*e.node {
+            ExprNode::If { cond, .. } => (is_held(cond) || is_list(cond)).then_some(cond),
+            ExprNode::BoolOp { op, left, .. } => (is_held(left) || is_list(left) && matches!(op, crate::expr::BoolOpKind::And)).then_some(left),
+            ExprNode::Send { recv: Some(to), method, .. } if matches!(method.as_str(), "nil?" | "!") => (is_held(to) || is_list(to)).then_some(to),
+            _ => None,
+        };
+        if let Some(question) = question {
+            let why = "Rails' `render` of a list answers nil when it is empty, which is not modeled where the answer is asked for; ask the list itself";
+            out.push(Diagnostic::unsupported(question.span, None, "a rendered list as a condition", why));
+        }
+        e.node.for_each_child(&mut |c| asked(c, held, out));
+    }
+    let parents = app.class_parents();
+    let model = |class: &str| {
+        std::iter::once(class)
+            .chain(crate::app::class_ancestors(&parents, class))
+            .find_map(|name| app.models.iter().find(|m| m.name.0.as_str() == name))
+    };
+    let own = |m: &crate::dialect::MethodDef| m.name.as_str() == "to_partial_path" && m.receiver == crate::dialect::MethodReceiver::Instance;
+    let own_path = |class: &str| {
+        std::iter::once(class).chain(crate::app::class_ancestors(&parents, class)).any(|name| {
+            app.models.iter().any(|m| m.name.0.as_str() == name && m.methods().any(own))
+                || app.library_classes.iter().any(|lc| lc.name.0.as_str() == name && lc.methods().any(own))
+        })
+    };
+    fn visit(app: &App, known: &dyn Fn(&str) -> bool, own_path: &dyn Fn(&str) -> bool, e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let Some(RenderPartial::TypedRecord { class, .. }) = render(e)
+            && known(&class)
+            && own_path(&class)
+        {
+            let why = "the record's class writes its own `to_partial_path`, which is not read here; name the partial (`render \"cards/card\", card: @card`)";
+            out.push(Diagnostic::unsupported(e.span, None, "render of a record", why));
+        }
         if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*e.node
             && method.as_str() == "render"
             && crate::lower::renderable::rendered_object(app, e).is_none()
             && !e.span.is_synthetic()
             && let Some(first) = args.first()
-            && matches!(&*first.node, ExprNode::Send { .. } | ExprNode::Const { .. })
-            && classify_render_partial(None, method.as_str(), args, None, &|_| true, &|_| false).is_none()
+            && match render(e) {
+                None => matches!(&*first.node, ExprNode::Send { .. } | ExprNode::Const { .. }),
+                // Not a model's record: its class names no partial of its own.
+                Some(RenderPartial::TypedRecord { class, .. }) => !known(&class),
+                Some(_) => false,
+            }
         {
             let why = "Rails asks the object to render itself (`render_in(view_context)`), and this object is not known to answer it";
             out.push(Diagnostic::unsupported(e.span, None, "render of an object", why));
         }
-        e.node.for_each_child(&mut |c| visit(app, c, out));
+        e.node.for_each_child(&mut |c| visit(app, known, own_path, c, out));
     }
     let mut out = Vec::new();
     for view in &app.views {
-        visit(app, &view.body, &mut out);
+        visit(app, &|class| model(class).is_some(), &own_path, &view.body, &mut out);
+        let (mut held, mut other) = (HashSet::default(), HashSet::default());
+        lists_held(&view.body, &mut held, &mut other);
+        held.retain(|name| !other.contains(name));
+        asked(&view.body, &held, &mut out);
     }
     out
 }
@@ -1838,6 +1961,8 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(attribute_macro_refusals(app));
     out.extend(unlowered_form_builder_calls(app));
+    out.extend(unlowered_date_selects(app));
+    out.extend(date_parts_by_name(app));
     out.extend(form_builders_chosen_at_render(app));
     out.extend(unlowered_current_page(app));
     out.extend(helper_stylesheet_link_tags(app));

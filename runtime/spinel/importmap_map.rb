@@ -128,12 +128,15 @@ module Importmap
     end
 
     def resolve(path, _resolver)
-      served(path, ActionView::ViewHelpers.asset_path(path))
+      missing?(path) ? nil : ActionView::ViewHelpers.asset_path(path)
     end
 
-    # `asset_path` answers this for a name no asset has, where Propshaft raises and the gem skips the pin.
-    def served(path, answer)
-      answer == "/assets/#{path}" && !HASHES.key?(path) ? nil : answer
+    # A name no asset has: `asset_path` answers a path for it, where Propshaft raises and the gem skips the pin. A gem's own asset
+    # (`turbo.min.js`) is in no table, only beside the app's.
+    def missing?(path)
+      return false if path.start_with?("/") || ActionView::ViewHelpers.asset_url?(path)
+      logical = path.split(/[?#]/).first.to_s
+      !HASHES.key?(logical) && !File.exist?("static/assets/#{logical}")
     end
 
     def integrity_of(file, _resolver)

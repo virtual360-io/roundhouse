@@ -494,29 +494,31 @@ module ActiveStorage
     end
   end
 
-  # One `attachable.variant :name, resize_to_limit: [w, h], format: :f`
-  # declaration, as the model's `has_one_attached` block names it —
-  # Rails' `ActiveStorage::Variation`, narrowed to the transformations
-  # that lower (`resize_to_limit` / `resize_to_fit`, and `format`).
-  # `width`/`height` 0 means no resize; `format` "" means keep the
-  # original's (a web image stays what it is, anything else becomes
-  # PNG — `output_format`).
+  # One `attachable.variant :name, ...` declaration, as the model's
+  # `has_one_attached` block names it — Rails' `ActiveStorage::Variation`,
+  # supporting `resize_to_limit` / `resize_to_fit` / `resize_to_fill`,
+  # allowlisted `format`, `saver: { strip:, quality: }`, and
+  # `preprocessed: true/false`. `width`/`height` 0 means no resize;
+  # `format` "" means keep the original's (a web image stays what it is,
+  # anything else becomes PNG — `output_format`).
   #
-  # `encode` is one spelling for two jobs: the `variation_digest` column
-  # a variant record is found by, and the URL segment Rails fills with
-  # a signed transformation key (`/representations/redirect/<blob>/
-  # <variation>/<filename>`). Rails digests a Marshal dump the runtime
-  # cannot reproduce, so a database shared with a Rails process keeps
-  # two records per variation — one per digest scheme — and each side
-  # serves its own. `decode` reads the URL segment back, which is how
-  # the representation route knows what to process without a record
-  # type to look the name up on.
+  # `digest` is the `variation_digest` column a variant record is found
+  # by (pixel-affecting fields only), while `encode` HMAC-signs `digest`
+  # under purpose `"variation"` for the representation URL segment
+  # (`/representations/redirect/<blob>/<variation>/<filename>`).
+  # `decode` verifies the HMAC signature; `decode_legacy` parses unsigned
+  # 3-part legacy keys solely for read-only DB lookup of pre-existing
+  # variant records.
   class Variation
-    def initialize(name, width, height, format)
+    def initialize(name, width, height, format, resize_mode = "limit", saver_strip = nil, saver_quality = nil, preprocessed = nil)
       @name = name
       @width = width
       @height = height
       @format = format
+      @resize_mode = resize_mode
+      @saver_strip = saver_strip
+      @saver_quality = saver_quality
+      @preprocessed = preprocessed
     end
 
     def name
@@ -535,6 +537,22 @@ module ActiveStorage
       @format
     end
 
+    def resize_mode
+      @resize_mode
+    end
+
+    def saver_strip
+      @saver_strip
+    end
+
+    def saver_quality
+      @saver_quality
+    end
+
+    def preprocessed
+      @preprocessed
+    end
+
     def resize?
       @width > 0 || @height > 0
     end
@@ -547,23 +565,268 @@ module ActiveStorage
       ActiveStorage.content_type_for_format(output_format(source_content_type))
     end
 
-    def encode
-      "limit-" + @width.to_s + "x" + @height.to_s + "-" + (@format == "" ? "keep" : @format)
-    end
-
+    # DB `active_storage_variant_records.variation_digest`: pixel-affecting
+    # fields only (`preprocessed` is never part of the digest, and explicit
+    # `strip: false` is pixel-identical to omitted `nil`).
     def digest
-      encode
+      fmt_tok = @format == "" ? "keep" : @format
+      mode_tag = @resize_mode == "fill" ? "fill" : "limit"
+      base = mode_tag + "-" + @width.to_s + "x" + @height.to_s + "-" + fmt_tok
+      base = base + "-s1" if @saver_strip == true
+      q = @saver_quality
+      base = base + "-q" + q.to_s if !q.nil?
+      base
     end
 
-    # The variation a URL segment names, or nil for anything that is
-    # not one — the identity variant, which the route serves as the
-    # original.
+    # URL segment on `/rails/active_storage/representations/redirect/...`:
+    # HMAC-signed over `digest` under purpose `"variation"` so forged keys
+    # cannot inject libvips saver options or trigger arbitrary processing.
+    def encode
+      ActionController::MessageVerifier.data_envelope(
+        Rails.application.secret_key_base, "ActiveStorage",
+        ActionController::MessageVerifier.json_string(digest),
+        "variation", "", false
+      )
+    end
+
+    # Maps wire token `"keep"` to `""` BEFORE allowlist validation so
+    # format-less variations round-trip while any injected characters
+    # (`[`, `]`, `,`, `=`, uppercase, unknown formats) are rejected.
+    def self.decode_format_token(token)
+      return "" if token == "keep"
+      if token == "png" || token == "jpg" || token == "jpeg" || token == "gif" || token == "webp" || token == "avif"
+        return token
+      end
+      nil
+    end
+
+    def self.parse_nonneg_int(str)
+      return nil if str == "" || str.length > 9
+      i = 0
+      n = 0
+      while i < str.length
+        c = str[i].to_s
+        return nil if c < "0" || c > "9"
+        n = n * 10 + c.to_i
+        i += 1
+      end
+      n
+    end
+
+    # HMAC-verified decode ONLY. Returns nil for unsigned, tampered, or
+    # malformed variation keys.
     def self.decode(key)
-      parts = key.split("-")
-      return nil if parts.length != 3 || parts[0] != "limit"
+      json = ActionController::MessageVerifier.verified_data_json(
+        Rails.application.secret_key_base, "ActiveStorage", key, "variation", false
+      )
+      return nil if json == ""
+      raw = ActionController::MessageVerifier.json_value(json)
+      parts = raw.split("-")
+      return nil if parts.length < 3 || parts.length > 5
+      mode = parts[0].to_s
+      return nil unless mode == "limit" || mode == "fill"
       dims = parts[1].to_s.split("x")
       return nil if dims.length != 2
-      Variation.new(key, dims[0].to_s.to_i, dims[1].to_s.to_i, parts[2] == "keep" ? "" : parts[2].to_s)
+      w = parse_nonneg_int(dims[0].to_s)
+      h = parse_nonneg_int(dims[1].to_s)
+      return nil if w.nil? || h.nil?
+      fmt = decode_format_token(parts[2].to_s)
+      return nil if fmt.nil?
+      strip = nil
+      quality = nil
+      i = 3
+      while i < parts.length
+        seg = parts[i].to_s
+        if seg == "s1" && strip.nil?
+          strip = true
+        elsif seg.start_with?("q") && quality.nil?
+          q = parse_nonneg_int(seg[1, seg.length - 1].to_s)
+          return nil if q.nil? || q < 1 || q > 100
+          quality = q
+        else
+          return nil
+        end
+        i += 1
+      end
+      Variation.new(raw, w, h, fmt, mode, strip, quality, nil)
+    end
+
+    # Unsigned 3-part legacy `"limit-<W>x<H>-<fmt_tok>"` decode ONLY,
+    # for read-only DB lookup of pre-existing variant records.
+    def self.decode_legacy(key)
+      parts = key.split("-")
+      return nil if parts.length != 3 || parts[0].to_s != "limit"
+      dims = parts[1].to_s.split("x")
+      return nil if dims.length != 2
+      w = parse_nonneg_int(dims[0].to_s)
+      h = parse_nonneg_int(dims[1].to_s)
+      return nil if w.nil? || h.nil?
+      fmt = decode_format_token(parts[2].to_s)
+      return nil if fmt.nil?
+      Variation.new(key, w, h, fmt)
+    end
+  end
+
+  # Typed view over a variant's `saver: { strip:, quality: }` options.
+  class SaverOptions
+    def initialize(strip, quality)
+      @strip = strip
+      @quality = quality
+    end
+
+    def strip
+      @strip
+    end
+
+    def quality
+      @quality
+    end
+
+    def key?(key)
+      if key == :strip
+        !@strip.nil?
+      elsif key == :quality
+        !@quality.nil?
+      else
+        false
+      end
+    end
+
+    def [](key)
+      if key == :strip
+        @strip
+      elsif key == :quality
+        @quality
+      else
+        nil
+      end
+    end
+
+    def fetch(key)
+      if key == :strip
+        s = @strip
+        raise KeyError, "key not found: :strip" if s.nil?
+        return s == true
+      elsif key == :quality
+        q = @quality
+        raise KeyError, "key not found: :quality" if q.nil?
+        return q
+      end
+      raise KeyError, "key not found: :" + key.to_s
+    end
+  end
+
+  # Typed view over a `NamedVariant`'s transformations hash (`:resize_to_*`,
+  # `:format`, `:saver`). Never includes `:preprocessed`.
+  class VariantTransformations
+    def initialize(variation)
+      @variation = variation
+    end
+
+    def to_variation
+      @variation
+    end
+
+    def key?(key)
+      if key == :format
+        @variation.format != ""
+      elsif key == :resize_to_limit
+        @variation.resize? && @variation.resize_mode == "limit"
+      elsif key == :resize_to_fit
+        @variation.resize? && @variation.resize_mode == "fit"
+      elsif key == :resize_to_fill
+        @variation.resize? && @variation.resize_mode == "fill"
+      elsif key == :saver
+        !@variation.saver_strip.nil? || !@variation.saver_quality.nil?
+      else
+        false
+      end
+    end
+
+    def [](key)
+      if key == :format
+        @variation.format != "" ? @variation.format.to_sym : nil
+      elsif key == :resize_to_limit
+        @variation.resize? && @variation.resize_mode == "limit" ? [@variation.width, @variation.height] : nil
+      elsif key == :resize_to_fit
+        @variation.resize? && @variation.resize_mode == "fit" ? [@variation.width, @variation.height] : nil
+      elsif key == :resize_to_fill
+        @variation.resize? && @variation.resize_mode == "fill" ? [@variation.width, @variation.height] : nil
+      elsif key == :saver
+        if !@variation.saver_strip.nil? || !@variation.saver_quality.nil?
+          SaverOptions.new(@variation.saver_strip, @variation.saver_quality)
+        else
+          nil
+        end
+      else
+        nil
+      end
+    end
+
+    def fetch(key)
+      val = self[key]
+      raise KeyError, "key not found: :" + key.to_s if val.nil?
+      val
+    end
+  end
+
+  # Rails' `ActiveStorage::NamedVariant` entry inside `reflection.named_variants`.
+  class NamedVariant
+    def initialize(variation)
+      @variation = variation
+    end
+
+    def transformations
+      VariantTransformations.new(@variation)
+    end
+
+    def preprocessed
+      @variation.preprocessed
+    end
+  end
+
+  module Reflection
+    class HasAttachedReflection
+      def initialize(name, macro, variations)
+        @name = name
+        @macro = macro
+        @variations = variations
+      end
+
+      def name
+        @name
+      end
+
+      def macro
+        @macro
+      end
+
+      def named_variants
+        out = {}
+        i = 0
+        while i < @variations.length
+          v = @variations[i]
+          out[v.name.to_sym] = NamedVariant.new(v)
+          i += 1
+        end
+        out
+      end
+    end
+
+    class HasOneAttachedReflection < HasAttachedReflection
+      def initialize(name, variations)
+        @name = name
+        @macro = :has_one_attached
+        @variations = variations
+      end
+    end
+
+    class HasManyAttachedReflection < HasAttachedReflection
+      def initialize(name, variations)
+        @name = name
+        @macro = :has_many_attached
+        @variations = variations
+      end
     end
   end
 
@@ -968,6 +1231,10 @@ module ActiveStorage
 
     def variable?
       ActiveStorage.variable_content_type?(@content_type)
+    end
+
+    def representable?
+      variable? || previewable?
     end
 
     # The blob's own route: `rails_blob_path(blob)`. A `disposition` of
@@ -1407,26 +1674,41 @@ module ActiveStorage
     # `has_one_attached` block, lowered into the reader's constructor
     # call (`lower::attached`); a declaration without a block passes
     # none.
-    def initialize(record_type, record_id, name, variations)
+    def initialize(record_type, record_id, name, variations, record = nil)
       @record_type = record_type
       @record_id = record_id
       @name = name
       @variations = variations
+      @record = record
       @row_loaded = false
       @attachment_id = 0
       @blob = nil
       @staged = nil
       @replaced = false
+      @pending_purge = false
     end
 
     def variations
       @variations
     end
 
+    def record
+      @record
+    end
+
     # The id of the record this proxy reads for. The model's reader
     # compares it with the record's id before it reuses the proxy.
     def record_id
       @record_id
+    end
+
+    # Marks this proxy as having a pending unsaved `record.<attr> = nil`
+    # purge so `attached?`, `blob`, `attachment`, and `url` reflect the
+    # pending deletion consistently before save.
+    def mark_pending_purge
+      @pending_purge = true
+      @staged = nil
+      nil
     end
 
     # The blob that `attach` keeps for a record that is not saved yet
@@ -1448,6 +1730,7 @@ module ActiveStorage
     # Stage a pending blob assigned via `record.<attr> = ...` before save so
     # `attached?`, `blob`, `metadata`, etc. reflect the staged blob immediately.
     def stage_blob(blob)
+      @pending_purge = false
       @staged = blob
       nil
     end
@@ -1494,6 +1777,7 @@ module ActiveStorage
     end
 
     def attached?
+      return false if @pending_purge
       return true unless @staged.nil?
       load_row
       @attachment_id != 0
@@ -1502,10 +1786,25 @@ module ActiveStorage
     # The blob, or nil when nothing is attached — Rails' `Attached::One`
     # delegates to its attachment with `allow_nil: true`.
     def blob
+      return nil if @pending_purge
       staged = @staged
       return staged unless staged.nil?
       load_row
       @blob
+    end
+
+    # Rails' `Attached::One#attachment`: the underlying attachment value,
+    # or nil when unattached or pending purge. Staged unsaved attachments
+    # carry `id == nil`.
+    def attachment
+      return nil if @pending_purge
+      staged = @staged
+      unless staged.nil?
+        return OneAttachment.new(nil, @name, @record_type, @record_id, staged, @variations, @record)
+      end
+      load_row
+      return nil if @attachment_id == 0
+      OneAttachment.new(@attachment_id, @name, @record_type, @record_id, @blob, @variations, @record)
     end
 
     def filename
@@ -1614,20 +1913,40 @@ module ActiveStorage
       VariantWithRecord.new(blob, find_variation(transformations))
     end
 
-    # An index walk, not `each`: spinel keeps a typed ivar array
-    # unboxed only while every use is one the unboxed array supports,
-    # and `each` from a block is not on that list.
+    # Reverse index walk (last-wins deduplication), not `each`: spinel keeps
+    # a typed ivar array unboxed only while every use is one the unboxed
+    # array supports, and `each` from a block is not on that list.
     def find_variation(transformations)
       return transformations if transformations.is_a?(Variation)
+      if transformations.is_a?(VariantTransformations)
+        return transformations.to_variation
+      end
       return nil unless transformations.is_a?(Symbol)
       name = transformations.to_s
-      i = 0
-      while i < @variations.length
+      i = @variations.length - 1
+      while i >= 0
         v = @variations[i]
         return v if v.name == name
-        i += 1
+        i -= 1
       end
       raise ArgumentError, "Cannot find variant :" + name + " for " + @record_type + "#" + @name
+    end
+
+    # Variations marked `preprocessed: true` (last-wins deduplicated, in
+    # declaration order).
+    def preprocessed_variations
+      out = []
+      seen = []
+      i = @variations.length - 1
+      while i >= 0
+        v = @variations[i]
+        if !seen.include?(v.name)
+          seen << v.name
+          out << v if v.preprocessed == true
+        end
+        i -= 1
+      end
+      out.reverse
     end
 
     # Rails' `preview(transformations)`: the poster frame of a video,
@@ -1672,6 +1991,7 @@ module ActiveStorage
     # re-attaching the same Blob must not purge its bytes. For a record
     # that is not saved yet, the blob is staged (see `take_staged`).
     def attach_blob(blob)
+      @pending_purge = false
       if @record_id.nil? || @record_id == 0
         @staged = blob
         return nil
@@ -1694,6 +2014,20 @@ module ActiveStorage
       @staged = nil
       @row_loaded = false
       @replaced = true
+      if blob.representable?
+        pre = preprocessed_variations
+        if pre.length > 0
+          target_blob = blob
+          ActiveRecord::Base._after_commit(-> {
+            i = 0
+            while i < pre.length
+              ActiveStorage::TransformJob.perform_later(target_blob, pre[i])
+              i += 1
+            end
+            nil
+          })
+        end
+      end
       nil
     end
 
@@ -1736,6 +2070,7 @@ module ActiveStorage
       @row_loaded = false
       @attachment_id = 0
       @blob = nil
+      @pending_purge = false
       blobs
     end
 
@@ -1746,6 +2081,165 @@ module ActiveStorage
     # under Rails' other name.
     def destroy
       purge
+    end
+  end
+
+  # Unified attachment value returned by `Attached#attachment`: covers both
+  # persisted attachment rows (`id` is an Integer) and staged unsaved
+  # attachments (`id` is nil), keeping zero `Ty::Untyped` sites.
+  class OneAttachment
+    def initialize(id, name, record_type, record_id, blob, variations, record)
+      @id = id
+      @name = name
+      @record_type = record_type
+      @record_id = record_id
+      @blob = blob
+      @variations = variations
+      @record = record
+    end
+
+    def id
+      @id
+    end
+
+    def name
+      @name
+    end
+
+    def record_type
+      @record_type
+    end
+
+    def record_id
+      @record_id
+    end
+
+    def blob_id
+      b = @blob
+      b.nil? ? 0 : b.id
+    end
+
+    def blob
+      @blob
+    end
+
+    def record
+      @record
+    end
+
+    def filename
+      b = @blob
+      b.nil? ? nil : b.filename
+    end
+
+    def content_type
+      b = @blob
+      b.nil? ? nil : b.content_type
+    end
+
+    def byte_size
+      b = @blob
+      b.nil? ? 0 : b.byte_size
+    end
+
+    def metadata
+      b = @blob
+      b.nil? ? BlobMetadata.new(0, 0) : b.metadata
+    end
+
+    def key
+      b = @blob
+      b.nil? ? "" : b.key
+    end
+
+    def signed_id
+      b = @blob
+      b.nil? ? "" : b.signed_id
+    end
+
+    def download
+      b = @blob
+      b.nil? ? nil : b.download
+    end
+
+    def video?
+      content_type.to_s.start_with?("video/")
+    end
+
+    def image?
+      content_type.to_s.start_with?("image/")
+    end
+
+    def audio?
+      content_type.to_s.start_with?("audio/")
+    end
+
+    def variable?
+      b = @blob
+      b.nil? ? false : b.variable?
+    end
+
+    def previewable?
+      b = @blob
+      b.nil? ? false : b.previewable?
+    end
+
+    def representable?
+      variable? || previewable?
+    end
+
+    def find_variation(transformations)
+      return transformations if transformations.is_a?(Variation)
+      if transformations.is_a?(VariantTransformations)
+        return transformations.to_variation
+      end
+      return nil unless transformations.is_a?(Symbol)
+      name = transformations.to_s
+      i = @variations.length - 1
+      while i >= 0
+        v = @variations[i]
+        return v if v.name == name
+        i -= 1
+      end
+      raise ArgumentError, "Cannot find variant :" + name + " for " + @record_type + "#" + @name
+    end
+
+    def variant(transformations)
+      VariantWithRecord.new(@blob, find_variation(transformations))
+    end
+
+    def representation(transformations)
+      VariantWithRecord.new(@blob, find_variation(transformations))
+    end
+
+    def preview(transformations)
+      Preview.new(@blob, find_variation(transformations))
+    end
+
+    def url
+      b = @blob
+      b.nil? ? nil : b.redirect_url("")
+    end
+
+    def route_url
+      b = @blob
+      b.nil? ? "" : b.redirect_url("")
+    end
+
+    def purge
+      id = @id
+      ActiveRecord.adapter.delete("active_storage_attachments", id) unless id.nil?
+      b = @blob
+      b.purge unless b.nil?
+      nil
+    end
+
+    def purge_later
+      id = @id
+      ActiveRecord.adapter.delete("active_storage_attachments", id) unless id.nil?
+      b = @blob
+      b.purge_later unless b.nil?
+      nil
     end
   end
 
@@ -2163,6 +2657,99 @@ module ActiveStorage
         })
       end
       nil
+    end
+  end
+
+  # Rails' `ActiveStorage::TransformJob`, mirroring `PurgeJob`: preprocesses
+  # a variant (or video preview variant) on commit, inline or through the
+  # background drain / test adapter hold.
+  class TransformJob
+    def perform(blob, variation)
+      if blob.variable?
+        ActiveStorage::VariantWithRecord.new(blob, variation).process
+      elsif blob.previewable?
+        ActiveStorage::Preview.new(blob, variation).variant.process
+      end
+      nil
+    end
+
+    def self.perform_later(blob, variation)
+      ActiveJob.record_performed("ActiveStorage::TransformJob")
+      if !ActiveJob.enqueue_only
+        if ActiveJob.drain_registered
+          ActiveJob.enqueue(-> {
+            new.perform(blob, variation)
+            nil
+          })
+        else
+          new.perform(blob, variation)
+        end
+      else
+        ActiveJob.hold("ActiveStorage::TransformJob", -> {
+          new.perform(blob, variation)
+          nil
+        })
+      end
+      nil
+    end
+  end
+end
+
+# Attachment reflection hooks on `ActiveRecord::Base` (reopened here rather
+# than in `active_record/base.rb` because `base.rb` is transpiled into strict
+# targets that do not ship `active_storage.rb`). Models with attachments
+# override `_attachment_names`, `_attachment_macros`, and
+# `_attachment_variations` via `lower::attached::push_attachment_reflections`.
+module ActiveRecord
+  class Base
+    def self._attachment_names
+      []
+    end
+
+    def self._attachment_macros
+      []
+    end
+
+    def self._attachment_variations
+      []
+    end
+
+    def self.reflect_on_attachment(name)
+      reflect_on_attachment_at(name.to_s, 0)
+    end
+
+    def self.reflect_on_attachment_at(needle, i)
+      names = _attachment_names
+      return nil if i >= names.length
+      att = names[i]
+      if att.to_s == needle
+        macro = _attachment_macros[i]
+        vars = _attachment_variations[i]
+        if macro == :has_many_attached
+          return ActiveStorage::Reflection::HasManyAttachedReflection.new(att, vars)
+        else
+          return ActiveStorage::Reflection::HasOneAttachedReflection.new(att, vars)
+        end
+      end
+      reflect_on_attachment_at(needle, i + 1)
+    end
+
+    def self.reflect_on_all_attachments
+      reflect_on_all_attachments_at(0, [])
+    end
+
+    def self.reflect_on_all_attachments_at(i, out)
+      names = _attachment_names
+      return out if i >= names.length
+      att = names[i]
+      macro = _attachment_macros[i]
+      vars = _attachment_variations[i]
+      if macro == :has_many_attached
+        out << ActiveStorage::Reflection::HasManyAttachedReflection.new(att, vars)
+      else
+        out << ActiveStorage::Reflection::HasOneAttachedReflection.new(att, vars)
+      end
+      reflect_on_all_attachments_at(i + 1, out)
     end
   end
 end

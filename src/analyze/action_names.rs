@@ -76,6 +76,12 @@ fn is_site_key(key: &Symbol) -> bool {
     key.as_str().ends_with(" constantize")
 }
 
+/// Whether `key` is a synthetic `ActionNames` pseudo-key stored inside
+/// `Ctx::ivar_bindings` (not a Ruby instance variable name).
+pub(crate) fn is_pseudo_key(key: &Symbol) -> bool {
+    is_call_key(key) || is_site_key(key)
+}
+
 /// The lookup `expr` is, and whether a missing name answers nil.
 pub(crate) fn lookup_site(expr: &Expr) -> Option<(&Expr, bool)> {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return None };

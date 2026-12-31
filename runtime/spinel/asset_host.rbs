@@ -1,0 +1,20 @@
+module Rails
+  class Application
+    def asset_host_setting: () -> String?
+  end
+end
+
+module ActionController
+  class Base
+    def self.asset_host: () -> untyped
+    def self.asset_host=: (untyped host) -> untyped
+  end
+end
+
+module ActionView
+  module ViewHelpers
+    def self.on_asset_host: (String path) -> String
+    def self.hosted_asset: (String source, String folder, bool skip_pipeline) -> String
+    def self.asset_origin: (String source, String path) -> String
+  end
+end

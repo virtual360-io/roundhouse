@@ -2,15 +2,17 @@ module Kaminari
   class ZeroPerPageOperation < ZeroDivisionError
   end
 
-  def self.paginate_array: (Array[untyped] array, ?limit: (Integer | String | nil), ?offset: (Integer | String | nil), ?total_count: Integer?) -> Kaminari::PaginatableArray
+  def self.paginate_array: (Array[untyped] array, ?limit: (Integer | String | nil), ?offset: (Integer | String | nil), ?total_count: Integer?, ?padding: (Integer | String | nil)) -> Kaminari::PaginatableArray
 
   class PaginatableArray
     include Enumerable
 
+    def initialize: (?Array[untyped] original, ?limit: (Integer | String | nil), ?offset: (Integer | String | nil), ?total_count: Integer?, ?padding: (Integer | String | nil)) -> void
     def page: (?(Integer | String | nil) num) -> Kaminari::PaginatableArray
     def limit: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
     def offset: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
     def per: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
+    def padding: ((Integer | String | nil) num) -> Kaminari::PaginatableArray
     def limit_value: () -> Integer
     def offset_value: () -> Integer
     def total_count: () -> Integer
@@ -34,6 +36,9 @@ module Kaminari
   end
 
   module Helpers
+    def self.page_url: (String path, Hash[untyped, untyped] query, Hash[untyped, untyped] params, (String | Symbol) param_name, Integer number) -> String
+    def self.with_page: (Hash[untyped, untyped] params, Array[String] names, Integer? number) -> Hash[String, untyped]
+
     class Paginator
       def initialize: (Integer total_pages, Integer number, untyped per_page, untyped remote, String path, Hash[String, untyped] query, Hash[Symbol, untyped] params, (Symbol | String) param_name, Integer window, Integer left, Integer right, Integer outer) -> void
       def total_pages: () -> Integer
@@ -49,7 +54,6 @@ module Kaminari
       def relevant_pages: () -> Array[Integer]
       def gap: () -> Kaminari::Helpers::Paginator
       def url_of: (Integer number) -> String
-      def with_page: (Hash[untyped, untyped] params, Array[String] names, Integer? number) -> Hash[String, untyped]
     end
 
     class PageProxy

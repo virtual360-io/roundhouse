@@ -200,7 +200,18 @@ fn walk_statement(
 
     // Visibility: `private` alone changes nothing this list carries;
     // `private def x` and `private_class_method def x` also define x.
+    // Inline visibility on `attr_*` inside model/controller `class << self`
+    // is not modeled (singleton_class does not carry MethodVisibility on
+    // accessors), so refuse it explicitly instead of dropping it.
     if VISIBILITY.contains(&name.as_str()) {
+        if super::visibility::inline_accessor(&call.as_node()).is_some()
+            || args.iter().any(|arg| arg.as_def_node().is_none() && super::visibility::is_attr_accessor_call(arg))
+        {
+            return unsupported(
+                file,
+                "inline visibility on attr_* inside model/controller `class << self` is not modeled",
+            );
+        }
         for arg in &args {
             if let Some(def) = arg.as_def_node() {
                 push_def(&def, ingest_def, out)?;

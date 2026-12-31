@@ -60,3 +60,69 @@ fn concurrent_map_runs_in_emitted_ruby() {
 fn concurrent_map_runs_on_spinel() {
     map_overlay().run_spinel(MAP_SCRIPT).assert_passes();
 }
+
+const DELIVERY: &str = r##"class Delivery < ApplicationRecord
+  WAITING = Concurrent::Map.new
+
+  class << self
+    def wait(id, text)
+      first = false
+      WAITING.compute(id) do |previous|
+        first = previous.nil?
+        previous && previous.length > text.length ? previous : text
+      end
+      first
+    end
+
+    def waiting?(id) = WAITING.key?(id)
+    def done(id) = WAITING.compute(id) { |_| nil }
+    def longest = WAITING.values.map { |text| text.length }.max
+
+    def texts
+      texts = []
+      WAITING.each_value { |text| texts << text }
+      texts
+    end
+
+    def claim(id, name) = owners.put_if_absent(id, name).nil?
+    def owner(id) = owners.fetch(id, "nobody")
+    def release(id) = owners.delete(id)
+
+    private
+
+    def owners = @owners ||= Concurrent::Map.new
+  end
+end
+"##;
+
+const DELIVERIES: &str = r##"raise "wait" unless [Delivery.wait(1, "ab"), Delivery.wait(1, "a"), Delivery.wait(2, "abc")] == [true, false, true]
+raise "values" unless [Delivery.texts, Delivery.longest] == [["ab", "abc"], 3]
+raise "done" unless Delivery.done(1).nil? && [Delivery.waiting?(1), Delivery.waiting?(2)] == [false, true]
+raise "claim" unless [Delivery.claim(1, "a"), Delivery.claim(1, "b"), Delivery.owner(1), Delivery.owner(2)] == [true, false, "a", "nobody"]
+raise "release" unless Delivery.release(1) == "a" && Delivery.claim(1, "b")
+"##;
+
+fn delivery() -> emit_and_run::Overlay {
+    emit_and_run::real_blog().write("app/models/delivery.rb", DELIVERY)
+}
+
+fn delivery_script() -> String {
+    format!("{DELIVERIES}{}", include_str!("../support/concurrent_map.rb"))
+}
+
+#[test]
+fn a_model_that_computes_and_deletes_in_a_map_checks_clean() {
+    let errors = delivery().check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+#[test]
+fn a_concurrent_map_computes_and_deletes_as_the_gem_s() {
+    delivery().run_ruby(&delivery_script()).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_concurrent_map_computes_and_deletes_as_the_gem_s_on_spinel() {
+    delivery().run_spinel(&delivery_script()).assert_passes();
+}

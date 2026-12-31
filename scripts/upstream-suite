@@ -58,9 +58,13 @@ class Suite
   end
 end
 
+def compiler(options)
+  options[:roundhouse] || %w[release debug].map { |p| File.join(ROOT, "target", p, "roundhouse") }.find { |p| File.exist?(p) } ||
+    abort("upstream-suite: no roundhouse binary; build one or pass --roundhouse / --tree")
+end
+
 def emit(suite, options, into)
-  binary = options[:roundhouse] || %w[release debug].map { |p| File.join(ROOT, "target", p, "roundhouse") }.find { |p| File.exist?(p) }
-  abort "upstream-suite: no roundhouse binary; build one or pass --roundhouse / --tree" unless binary
+  binary = compiler(options)
   app = File.join(ROOT, suite.config.fetch("app"))
   out, status = Open3.capture2e({ "ROUNDHOUSE_NO_TREESHAKE" => "1" }, binary, "--target", "ruby", app, "-o", into)
   abort "upstream-suite: emitting #{app} failed\n#{out}" unless status.success?
@@ -74,9 +78,11 @@ def run_files(suite, tree, stage, files, options)
   FileUtils.mkdir_p(out)
   job = { tree: tree, stage: stage, out: out, files: files, runner: suite.runner, timeout: FILE_TIMEOUT,
           jobs: suite.config.fetch("jobs", options[:jobs]),
+          requires: suite.config.fetch("requires", []),
           replaces: suite.config.fetch("replaces"), all_failures: !!options[:verbose] }
   env = { "RAILS_ENV" => "test", "SECRET_KEY_BASE" => "upstream-suite",
           "UPSTREAM_SUITE_RUNTIME" => File.join(ROOT, "runtime") }
+  env["UPSTREAM_SUITE_ROUNDHOUSE"] = compiler(options) if suite.config["compiles"]
   log, status = Open3.capture2e(env, RbConfig.ruby, WORKER, stdin_data: JSON.generate(job), chdir: stage)
   abort "upstream-suite: the emitted tree did not boot\n#{log}" unless status.success?
   files.each_index.map do |i|

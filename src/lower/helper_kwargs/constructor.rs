@@ -719,6 +719,9 @@ fn has_keyword_arguments(args: &[Expr]) -> bool {
 fn resolved_class_ref(recv: &Expr) -> bool {
     recv.decisions & crate::expr::RESOLVED_CLASS_REF != 0
         || matches!(&*recv.node, ExprNode::Const { path } if path.len() > 1 && path[0].as_str().is_empty())
+        // `CSV` beside a gem's `Roo::CSV`: the lookup reached no class of the program, so it is Ruby's own.
+        || matches!((&*recv.node, &recv.ty), (ExprNode::Const { path }, Some(crate::ty::Ty::Class { id, .. }))
+            if path.len() == 1 && id.0 == path[0] && crate::analyze::RUBY_TOP_LEVEL.contains(&id.0.as_str()))
 }
 
 fn constructor_refusal_reason(

@@ -233,6 +233,7 @@ fn tiny_blog_round_trips() {
         config_ru_url_map: None,
         ingest_drops: Vec::new(),
         test_drops: Vec::new(),
+        test_base_runtime_includes: Vec::new(),
         library_class_files: Vec::new(),
         rbs_includes: Default::default(),
         rbs_spellings: Default::default(),

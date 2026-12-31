@@ -27,7 +27,6 @@ module ActiveRecord
     end
 
     def key_order(direction)
-      return "#{key_table}.#{key_model.primary_key} #{direction}" unless key_model.composite_primary_key?
       quoted_key_columns.map { |column| "#{column} #{direction}" }.join(", ")
     end
 
@@ -42,17 +41,6 @@ module ActiveRecord
       order = {}
       key_model._key_columns.each { |name| order[name.to_sym] = order.empty? ? direction : :asc }
       order
-    end
-
-    # Not `one_row`: the rows of a table without the key as its own lie in the order they were written.
-    def first_row
-      key_model.composite_primary_key? && unordered? ? ordered_spawn.one_row : one_row
-    end
-
-    def first_rows(count)
-      rel = key_model.composite_primary_key? && unordered? ? ordered_spawn : unloaded_spawn
-      rel.limit!(count)
-      rel.to_a
     end
 
     def key_condition(key)

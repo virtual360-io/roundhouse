@@ -252,3 +252,21 @@ fn a_component_collection_renders_each_item_with_its_iteration_on_ruby() {
     assert!(run.program_succeeded(), "{}\n{}", run.stdout, run.stderr);
     assert_eq!(run.stdout, COLLECTION_EXPECTED);
 }
+
+/// Another class's `name` that may change a class, and a method given to an object by a name read as it runs, are nothing
+/// a component's `inherited` runs.
+#[test]
+fn a_component_is_built_beside_a_name_that_sends_what_it_holds() {
+    let Some(app) = app() else { return };
+    let run = app
+        .write("app/components/label_component.rb", LABEL)
+        .write(
+            "app/models/shelf_card.rb",
+            "class ShelfCard\n  def initialize(kind)\n    @kind = kind\n  end\n\n  def label\n    \"card\"\n  end\n\n  def name\n    public_send(@kind)\n  end\n\n  def self.mark(object, word)\n    object.define_singleton_method(word) { \"marked\" }\n    object\n  end\nend\n",
+        )
+        .run_ruby("puts ShelfCard.new(:label).name\nputs LabelComponent.new(text: \"hi\").render_in(ActionView::Base.new)\n");
+    let unknown: Vec<_> = run.errors.iter().filter(|e| e.contains("LabelComponent") || e.contains("constructor")).collect();
+    assert!(unknown.is_empty(), "{unknown:#?}");
+    assert!(run.program_succeeded(), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.stdout.trim(), "card\n<b>hi</b>");
+}

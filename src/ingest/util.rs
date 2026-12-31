@@ -814,7 +814,10 @@ pub(super) fn on_self(call: &ruby_prism::CallNode<'_>) -> bool {
 fn body_has_direct_method_decl(body: Option<Node<'_>>) -> bool {
     let Some(body) = body else { return false };
     for stmt in flatten_statements(body) {
-        if super::visibility::definition(&stmt).is_some() {
+        if super::visibility::definition(&stmt).is_some()
+            || super::visibility::inline_accessor(&stmt).is_some()
+            || super::visibility::has_dynamic_or_named_module_function(&stmt)
+        {
             return true;
         }
         // `if ready; def hidden; end; end` is a declaration this walk

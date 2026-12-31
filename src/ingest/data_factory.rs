@@ -206,6 +206,7 @@ pub(super) fn collect(
                         ran.add_method(method);
                     } else if !sc_stmt.as_call_node().is_some_and(|call| {
                         visibility::marker(&call)
+                            && visibility::inline_accessor(&sc_stmt).is_none()
                             && call.receiver().is_none()
                             && call.block().is_none()
                             && matches!(constant_id_str(&call.name()), "public" | "protected" | "private")
@@ -331,6 +332,7 @@ pub(super) fn collect(
                 bare_marker = true;
             } else if !statement.as_call_node().is_some_and(|call| {
                 visibility::marker(&call)
+                    && visibility::inline_accessor(&statement).is_none()
                     && call.receiver().is_none()
                     && call.block().is_none()
                     && matches!(

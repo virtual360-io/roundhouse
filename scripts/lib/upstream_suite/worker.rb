@@ -81,11 +81,12 @@ def upstream_suite_results
   end
 end
 
-def upstream_suite_run(stage, file, replaced, runner, result)
+def upstream_suite_run(stage, file, replaced, runner, result, requires)
   path = File.join(stage, file)
   folders = File.dirname(file).split("/")
   roots = folders.each_index.select { |i| %w[test spec].include?(folders[i]) }.map { |i| File.join(stage, *folders[0..i]) }
   $LOAD_PATH.unshift(File.dirname(path), *roots.reverse)
+  requires.each { |name| require name }
   if runner == "rspec"
     results = upstream_suite_specs(path)
   else
@@ -108,7 +109,7 @@ until queue.empty? && running.empty?
     pid = fork do
       $stdout.reopen("#{slot}.log", "w")
       $stderr.reopen($stdout)
-      upstream_suite_run(stage, file, replaced, job["runner"], "#{slot}.json")
+      upstream_suite_run(stage, file, replaced, job["runner"], "#{slot}.json", job["requires"])
       $stdout.flush
       exit!(0)
     end

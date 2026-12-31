@@ -483,14 +483,14 @@ module ActiveRecord
 
     def find_by(conditions = nil, *args, **kwargs)
       if conditions.is_a?(String) || conditions.is_a?(Array)
-        return where(conditions, *args).limit(1).first
+        return where(conditions, *args).take
       end
       if conditions.nil? && !kwargs.empty?
-        return where(kwargs).limit(1).first
+        return where(kwargs).take
       end
       if conditions.is_a?(Hash)
         conds = kwargs.empty? ? conditions : conditions.merge(kwargs)
-        return where(conds).limit(1).first
+        return where(conds).take
       end
       rh_shared_find_by(conditions)
     end
@@ -1274,6 +1274,16 @@ module ActiveRecord
       rel.send(:rh_shared_find_each, order: order, &block)
     end
 
+    # Flatten Array arguments passed to `select` / `reselect` (e.g.
+    # `select(column_names - ["body"])`) on CRuby while keeping the shared
+    # `relation.rb` / `relation.rbs` signature strictly typed for Spinel.
+    alias_method :rh_shared_format_select_specs, :format_select_specs
+
+    def format_select_specs(specs)
+      rh_shared_format_select_specs(specs.flatten)
+    end
+    private :format_select_specs
+
     # Dynamic association joins (`joins(:card)`, `joins(card: :column)`,
     # `left_outer_joins([:column, { card: :board }])`) when the receiver's
     # model was not statically visible to `lower::scope_chain` (for example,
@@ -1286,6 +1296,8 @@ module ActiveRecord
       specs.each do |spec|
         if spec.is_a?(String)
           joins!(spec)
+        elsif defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          joins!(spec.to_sql)
         else
           frags = rh_resolve_join_spec(@model, spec, kind)
           if frags
@@ -2036,6 +2048,10 @@ module ActiveRecord
           out.concat(tail)
         end
         out
+      else
+        if defined?(Arel::Nodes::Join) && (spec.is_a?(Arel::Nodes::Join) || spec.is_a?(Arel::Nodes::SqlLiteral))
+          [spec.to_sql]
+        end
       end
     end
 
@@ -3535,6 +3551,13 @@ module ActiveRecord
     def joinable?
       depth = Db._txn_depth
       depth > 0 && ActiveRecord::Base._txn_parent_joinable?(depth)
+    end
+
+    # Rails 7.2/8's `current_transaction.open?`: true inside an open joinable
+    # transaction; false on Rails' NullTransaction (no active transaction or
+    # non-joinable test wrapper).
+    def open?
+      joinable?
     end
   end
 

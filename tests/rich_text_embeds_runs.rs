@@ -241,7 +241,7 @@ raise "no human size: #{html}" unless html.include?(%(<span class="attachment__s
 raise "no extension class: #{html}" unless html.include?("attachment--txt")
 variant = Article.find(article.id).first_embed_variant
 raise "variant of #{variant.blob.id}" unless variant.blob.id == blob.id
-raise "variation #{variant.variation.inspect}" unless variant.variation.encode.include?("10")
+raise "variation #{variant.variation.inspect}" unless variant.variation.digest == "limit-10x20-keep"
 sizes = [ 1, 123, 1024, 12345, 1234567 ].map { |n| ActionView::ViewHelpers.number_to_human_size(n) }
 raise "sizes #{sizes.inspect}" unless sizes == [ "1 Byte", "123 Bytes", "1 KB", "12.1 KB", "1.18 MB" ]
 puts "blob partial ok"

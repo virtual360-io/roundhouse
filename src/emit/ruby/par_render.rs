@@ -46,6 +46,7 @@ pub(super) fn map<T: Sync, R: Send>(
     let locales = crate::runtime_loader::app_locales_snapshot();
     let plans = crate::lower::i18n_translate::plan_cache_snapshot();
     let dialect = crate::emit::shared::schema_sql::Dialect::current();
+    let tracking = library::user_input_tracking_enabled(app);
     let done = crate::par::map_init(
         items,
         || {
@@ -53,7 +54,11 @@ pub(super) fn map<T: Sync, R: Send>(
             source_markers::install(sources.clone());
             crate::naming::install_app_inflections(inflections.clone());
             crate::runtime_loader::install_app_locales(locales.clone());
-            (crate::lower::i18n_translate::install_plan_cache(plans.clone()), library::install_worker_lookup_indexes(app, classes))
+            (
+                crate::lower::i18n_translate::install_plan_cache(plans.clone()),
+                library::install_worker_lookup_indexes(app, classes),
+                library::UserInputTrackingGuard::install_value(app, tracking),
+            )
         },
         |_, item| {
             let render = || crate::emit::diagnostics::scope(|| dialect.scope(|| render(item)));

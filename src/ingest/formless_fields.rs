@@ -22,7 +22,7 @@ pub(super) fn stamp(app: &mut App) {
     }
 }
 
-fn assigned_ivars(e: &Expr, out: &mut HashSet<Symbol>) {
+pub(super) fn assigned_ivars(e: &Expr, out: &mut HashSet<Symbol>) {
     match &*e.node {
         ExprNode::Assign { target: LValue::Ivar { name }, .. } | ExprNode::OpAssign { target: LValue::Ivar { name }, .. } => {
             out.insert(name.clone());

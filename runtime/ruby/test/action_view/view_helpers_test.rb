@@ -861,6 +861,23 @@ class ViewHelpersTest < Minitest::Test
     assert_equal %( class="g &lt;&amp;&quot;&gt;"), ViewHelpers.render_attrs({ class: merged })
   end
 
+  # What haml 7.5.2 answers for each, where Rails' `tag` differs.
+  def test_haml_attrs_writes_what_the_gem_does
+    assert_equal %( class="" id=""), ViewHelpers.haml_attrs({ class: nil, id: false })
+    assert_equal %( checked title="true"), ViewHelpers.haml_attrs({ checked: true, title: true })
+    assert_equal %( title=""), ViewHelpers.haml_attrs({ disabled: false, hidden: nil, title: nil })
+    assert_equal %( value="&lt;1&gt;"), ViewHelpers.haml_attrs({ value: "<1>" })
+  end
+
+  def test_haml_attrs_flattens_data
+    assert_equal %( data-loan-id="3" data-open), ViewHelpers.haml_attrs({ data: { loan_id: 3, open: true, closed: false } })
+  end
+
+  def test_haml_id_leaves_out_what_does_not_hold
+    assert_equal "a_1", ViewHelpers.haml_id(ViewHelpers.haml_id("a", nil), 1)
+    assert_equal "1", ViewHelpers.haml_id("", 1)
+  end
+
   # Builder 3.3 replaces a character XML cannot carry with U+FFFD before escaping (`XChar.encode`).
   def test_builder_escapes_replace_characters_xml_cannot_carry
     assert_equal "t\uFFFDx\ty\n", ViewHelpers.builder_text("t\u0001x\ty\n")

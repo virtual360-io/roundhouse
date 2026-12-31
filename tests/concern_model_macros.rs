@@ -144,7 +144,7 @@ fn a_concerns_has_one_attached_reaches_the_includer() {
     let src = model_src("message.rb");
     assert!(
         src.contains(
-            r#"ActiveStorage::Attached.new("Message", @id, "attachment", [ActiveStorage::Variation.new("thumb", THUMBNAIL_MAX_WIDTH, 800, "")])"#
+            r#"ActiveStorage::Attached.new("Message", @id, "attachment", [ActiveStorage::Variation.new("thumb", THUMBNAIL_MAX_WIDTH, 800, "")], self)"#
         ),
         "the concern's has_one_attached must synthesize on Message with its variant:\n{src}"
     );
@@ -866,4 +866,268 @@ fn a_def_in_a_constants_defining_block_is_not_a_dynamic_declaration() {
         error.contains("visibility change for `store`, which a load-time conditional defines in only some branches"),
         "{error}"
     );
+}
+
+#[test]
+fn variant_dimension_constants_inline_with_owner_precedence_and_strict_refusal() {
+    let schema = r#"ActiveRecord::Schema.define do
+  create_table :channels do |t|
+    t.string :name
+  end
+  create_table :clips do |t|
+    t.string :name
+    t.string :type
+  end
+  create_table :child_clips do |t|
+    t.string :name
+  end
+  create_table :bad_models do |t|
+    t.string :name
+  end
+end
+"#;
+    let app = ingest_app_from_tree(tree(&[
+        ("db/schema.rb", schema),
+        (
+            "app/models/concerns/has_thumbnail.rb",
+            r#"module HasThumbnail
+  extend ActiveSupport::Concern
+  PLAYER_SIZE = [1280, 720].freeze
+
+  included do
+    has_one_attached :thumbnail do |attachable|
+      attachable.variant :player, resize_to_fill: PLAYER_SIZE, format: :webp, saver: { strip: true, quality: 80 }, preprocessed: true
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/models/concerns/media/sizes.rb",
+            r#"module Media
+  OUTER_SIZE = [999, 999].freeze
+  module Sizes
+    THUMB = [320, 180].freeze
+  end
+end
+"#,
+        ),
+        (
+            "app/models/concerns/media/nested_thumb.rb",
+            r#"module Media
+  module NestedThumb
+    extend ActiveSupport::Concern
+    included do
+      has_one_attached :nested_img do |attachable|
+        attachable.variant :thumb, resize_to_fill: Sizes::THUMB
+      end
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/models/concerns/media/compact_thumb.rb",
+            r#"module Media::CompactThumb
+  extend ActiveSupport::Concern
+  included do
+    has_one_attached :compact_rel do |attachable|
+      attachable.variant :thumb, resize_to_fill: Sizes::THUMB
+    end
+    has_one_attached :compact_bare do |attachable|
+      attachable.variant :thumb, resize_to_fill: OUTER_SIZE
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/models/channel.rb",
+            r#"class Channel < ApplicationRecord
+  PLAYER_SIZE = [10, 10].freeze
+  include HasThumbnail
+  include Media::NestedThumb
+
+  has_one_attached :banner do |attachable|
+    attachable.variant :mini, resize_to_fill: PLAYER_SIZE
+  end
+  has_one_attached :qualified_img do |attachable|
+    attachable.variant :q, resize_to_fill: HasThumbnail::PLAYER_SIZE
+  end
+end
+"#,
+        ),
+        (
+            "app/models/clip.rb",
+            r#"class Clip < ApplicationRecord
+  self.abstract_class = true
+  PARENT_SIZE = [640, 480].freeze
+end
+"#,
+        ),
+        (
+            "app/models/child_clip.rb",
+            r#"class ChildClip < Clip
+  has_one_attached :poster do |attachable|
+    attachable.variant :p, resize_to_fill: PARENT_SIZE
+  end
+end
+"#,
+        ),
+        (
+            "app/models/bad_model.rb",
+            r#"class BadModel < ApplicationRecord
+  include Media::CompactThumb
+  BAD_ARITY = [100].freeze
+  ZERO_DIM = [0, 100].freeze
+
+  has_one_attached :bad1 do |a|
+    a.variant :v, resize_to_fill: MISSING_CONST
+  end
+  has_one_attached :bad2 do |a|
+    a.variant :v, resize_to_fill: BAD_ARITY
+  end
+  has_one_attached :bad3 do |a|
+    a.variant :v, resize_to_fill: ZERO_DIM
+  end
+end
+"#,
+        ),
+    ]))
+    .expect("ingest app");
+
+    let model = |name: &str| {
+        app.models
+            .iter()
+            .find(|m| m.name.0.as_str() == name)
+            .unwrap_or_else(|| panic!("missing model {name}"))
+    };
+    let channel = model("Channel");
+    // Concern's PLAYER_SIZE = [1280, 720] wins over Channel's shadowing [10, 10].
+    let thumb_vars = roundhouse::lower::attached::attached_variations(channel, &roundhouse::ident::Symbol::from("thumbnail"));
+    assert_eq!(thumb_vars.len(), 1);
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&thumb_vars[0].width), "1280");
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&thumb_vars[0].height), "720");
+    // Model's own banner uses Channel's own PLAYER_SIZE = [10, 10].
+    let banner_vars = roundhouse::lower::attached::attached_variations(channel, &roundhouse::ident::Symbol::from("banner"));
+    assert_eq!(banner_vars.len(), 1);
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&banner_vars[0].width), "10");
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&banner_vars[0].height), "10");
+    // Qualified HasThumbnail::PLAYER_SIZE resolves to [1280, 720].
+    let q_vars = roundhouse::lower::attached::attached_variations(channel, &roundhouse::ident::Symbol::from("qualified_img"));
+    assert_eq!(q_vars.len(), 1);
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&q_vars[0].width), "1280");
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&q_vars[0].height), "720");
+    // Nested module Media; Sizes::THUMB resolves via written_names to [320, 180].
+    let nested_vars = roundhouse::lower::attached::attached_variations(channel, &roundhouse::ident::Symbol::from("nested_img"));
+    assert_eq!(nested_vars.len(), 1);
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&nested_vars[0].width), "320");
+    assert_eq!(roundhouse::emit::ruby::emit_expr(&nested_vars[0].height), "180");
+    // Every has_one_attached on Channel is claimed with zero unclaimed diagnostics.
+    let channel_diags = roundhouse::lower::model_to_library::unclaimed::model_diagnostics(channel, &app.schema);
+    assert!(channel_diags.is_empty(), "Channel diagnostics: {channel_diags:?}");
+
+    // Subclass bare reference to parent's constant stays unresolved & refused.
+    let child_clip = model("ChildClip");
+    let child_diags = roundhouse::lower::model_to_library::unclaimed::model_diagnostics(child_clip, &app.schema);
+    assert!(
+        child_diags.iter().any(|d| d.message.contains("has_one_attached")),
+        "ChildClip must refuse bare superclass constant: {child_diags:?}"
+    );
+
+    // Compact concern (relative Sizes::THUMB without top-level Sizes, bare OUTER_SIZE) + missing/bad-arity/zero constants all stay refused!
+    let bad = model("BadModel");
+    let bad_diags = roundhouse::lower::model_to_library::unclaimed::model_diagnostics(bad, &app.schema);
+    let unclaimed_attached = bad_diags
+        .iter()
+        .filter(|d| d.message.contains("has_one_attached"))
+        .count();
+    assert_eq!(
+        unclaimed_attached, 5,
+        "expected all 5 invalid/compact-unscoped has_one_attached declarations refused, got {bad_diags:?}"
+    );
+}
+
+#[test]
+fn variant_dimension_relative_qualified_paths_match_ruby_scope() {
+    let app = ingest_app_from_tree(tree(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema.define do\n  create_table :channels do |t|\n    t.string :name\n  end\nend\n",
+        ),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        ),
+        (
+            "app/models/sizes.rb",
+            "module Sizes\n  THUMB = [111, 222].freeze\nend\n",
+        ),
+        (
+            "app/models/concerns/media/sizes.rb",
+            "module Media\n  module Sizes\n    THUMB = [320, 180].freeze\n  end\nend\n",
+        ),
+        (
+            "app/models/concerns/media/nested_thumb.rb",
+            r#"module Media
+  module NestedThumb
+    extend ActiveSupport::Concern
+    included do
+      has_one_attached :nested_rel do |a|
+        a.variant :v, resize_to_fill: Sizes::THUMB
+      end
+      has_one_attached :nested_rooted do |a|
+        a.variant :v, resize_to_fill: ::Sizes::THUMB
+      end
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/models/concerns/media/compact_thumb.rb",
+            r#"module Media::CompactThumb
+  extend ActiveSupport::Concern
+  included do
+    has_one_attached :compact_rel do |a|
+      a.variant :v, resize_to_fill: Sizes::THUMB
+    end
+  end
+end
+"#,
+        ),
+        (
+            "app/models/channel.rb",
+            r#"class Channel < ApplicationRecord
+  include Media::NestedThumb
+  include Media::CompactThumb
+
+  has_one_attached :top_rel do |a|
+    a.variant :v, resize_to_fill: Sizes::THUMB
+  end
+end
+"#,
+        ),
+    ]))
+    .expect("ingest app");
+
+    let channel = app
+        .models
+        .iter()
+        .find(|m| m.name.0.as_str() == "Channel")
+        .unwrap();
+    let dims = |attr: &str| {
+        let vars = roundhouse::lower::attached::attached_variations(channel, &roundhouse::ident::Symbol::from(attr));
+        assert_eq!(vars.len(), 1, "{attr}");
+        (
+            roundhouse::emit::ruby::emit_expr(&vars[0].width),
+            roundhouse::emit::ruby::emit_expr(&vars[0].height),
+        )
+    };
+    assert_eq!(dims("nested_rel"), ("320".into(), "180".into()));
+    assert_eq!(dims("nested_rooted"), ("111".into(), "222".into()));
+    assert_eq!(dims("compact_rel"), ("111".into(), "222".into()));
+    assert_eq!(dims("top_rel"), ("111".into(), "222".into()));
+    let diags = roundhouse::lower::model_to_library::unclaimed::model_diagnostics(channel, &app.schema);
+    assert!(diags.is_empty(), "{diags:?}");
 }

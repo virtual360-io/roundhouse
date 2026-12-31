@@ -357,6 +357,32 @@ pub(crate) fn rust_param_ty(ty: &Ty) -> String {
     }
 }
 
+/// A direct Array[T] lookup returning T? must preserve a missing element.
+/// Restrict this to a whole-method read so an enclosing branch cannot
+/// wrap the result in Some again.
+fn optional_element(body: &crate::expr::Expr, ret: Option<&Ty>) -> Option<String> {
+    use crate::expr::ExprNode;
+    use super::expr::util::{is_option_ty, peel_nil};
+    let ExprNode::Send { recv: Some(rows), method, args, block: None, .. } = body.node.as_ref() else { return None };
+    let [index] = args.as_slice() else { return None };
+    let Ty::Array { elem } = rows.ty.as_ref()? else { return None };
+    let result = ret?;
+    if method.as_str() != "[]" || !matches!(**elem, Ty::TypeParam { .. })
+        || !is_option_ty(result) || peel_nil(result) != elem.as_ref()
+        || !matches!(rows.node.as_ref(), ExprNode::Var { .. })
+        || !matches!(index.node.as_ref(), ExprNode::Var { .. } | ExprNode::Lit { .. })
+        || index.ty != Some(Ty::Int) || body.ty.as_ref() != Some(result)
+    {
+        return None;
+    }
+    Some(format!(
+        "{{ let (__rows, __i) = (&({}), {}); \
+         let pos = if __i < 0 {{ __rows.len() as i64 + __i }} else {{ __i }}; \
+         usize::try_from(pos).ok().and_then(|i| __rows.get(i)).cloned() }}",
+        emit_expr(rows), emit_expr(index)
+    ))
+}
+
 /// `true` when:
 ///   - return type is `Option<T>` (Union<T, Nil>)
 ///   - body's tail expression is T-typed (NOT Option<T>, NOT Nil)
@@ -697,6 +723,8 @@ pub(super) fn emit_instance_method(
             // untouched.
             let body = strip_guarded_writer_routes(&m.body);
             super::expr::with_constructor_mode(fields, || emit_expr(&body))
+        } else if let Some(read) = optional_element(&m.body, return_ty.as_ref()) {
+            read
         } else {
             // Body root is a function return position — let the
             // `Ivar` arm see `IN_RETURN_TAIL=true` so a getter shaped

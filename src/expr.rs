@@ -271,6 +271,16 @@ pub const TOP_LEVEL_MIXIN: u64 = 1 << 62;
 /// A read of a platform's own constant (`Socket::SOL_TCP`) in a load-time branch its `Socket.const_defined?` guards:
 /// it runs only where the platform defines it (`ingest::platform_guards`).
 pub const PLATFORM_GUARDED_CONST: u64 = 1 << 63;
+
+/// Stamped by `lower::try_guard` onto a `BoolOp::And` nil-guard fallback
+/// (`recv && recv.m(...)`) for `try` (never `try!`) when narrowing did not
+/// cover the definers and `m` is not answered by every `Object`. On
+/// Ruby-family targets (`carries_body_statements`), `emit::ruby::expr`
+/// guards the call with `respond_to?` so non-answering receivers (e.g.
+/// `Integer` on `x.try(:id) || x`) return `nil` as Rails' `Object#try` does.
+/// Shares its bit with [`WRITTEN_EMPTY_PARENS`], which only lives on `Send`
+/// (and `NORMALIZED_TRAILING_KWARGS`, which only lives on `Hash`).
+pub const TRY_FALLBACK_GUARD: u64 = WRITTEN_EMPTY_PARENS;
 /// On a receiverless call of an Action View helper's name: a method of the app's own answers it, or which one does was
 /// refused (`ingest::helper_overrides`), so nothing reads it as Action View's. Shares its bit with
 /// [`PLATFORM_GUARDED_CONST`], which only a constant read carries: every bit is taken.

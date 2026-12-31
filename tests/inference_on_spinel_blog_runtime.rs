@@ -932,7 +932,9 @@ fn untyped_subexpressions_baseline() {
     // relation.rbs types them for the RBS-paired gate.
     // Measured 2124 with `_given_by_symbol` (active_record/connection.rb) and `keep_in_list` (active_record/relation.rb): no blog
     // code calls either, so what they are given is unseeded here; the rbs files type it for the RBS-paired gate.
-    const CEILING: usize = 2124;
+    // Measured 2129 with `Transaction#open?` (active_record/connection.rb), +5: no blog code calls it, so its depth/joinable
+    // check is unseeded here; connection.rbs types it for the RBS-paired gate.
+    const CEILING: usize = 2129;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

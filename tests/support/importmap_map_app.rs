@@ -18,6 +18,7 @@ pub fn app() -> emit_and_run::Overlay {
       pin "application", preload: false
       pin "far", to: "https://x.dev/far.js"
       pin "nowhere"
+      pin "turbo", to: "turbo.min.js", preload: false
       pin_all_from Rails.root.join("app/javascript/widgets/"), under: "widgets", preload: "admin"
     end
   end
@@ -39,7 +40,7 @@ class ScriptMapTest < ActiveSupport::TestCase
 
   test "the JSON holds what an asset serves" do
     imports = JSON.parse(@map.to_json(resolver: helpers))["imports"]
-    assert_equal ["application", "far", "widgets", "widgets/menu", "widgets/special_index"], imports.keys.sort
+    assert_equal ["application", "far", "turbo", "widgets", "widgets/menu", "widgets/special_index"], imports.keys.sort
     assert_equal "https://x.dev/far.js", imports["far"]
     assert_match %r{\A/assets/widgets/menu/index[^/]*\.js\z}, imports["widgets/menu"]
     assert_match(/\A\w{40}\z/, @map.digest(resolver: helpers))

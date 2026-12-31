@@ -112,6 +112,7 @@ module ActiveRecord
 
   class Transaction
     def after_commit: (^() -> nil work) -> nil
+    def open?: () -> bool
   end
 
   class EnlistedRecord

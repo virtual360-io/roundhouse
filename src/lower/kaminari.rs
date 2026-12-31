@@ -1,6 +1,6 @@
 //! `Kaminari.paginate_array(list)`: a page of a loaded Array, over `runtime/gems/kaminari`, on the Ruby family and Spinel.
 //!
-//! Not modeled, so reported: `padding`, `max_paginates_per`, and the Array methods that write (`<<`, `concat`). As in the
+//! Not modeled, so reported: `max_paginates_per`, and the Array methods that write (`<<`, `concat`). As in the
 //! relation's `page`, `max_per_page` and `max_pages` are not read. `is_a?(Array)` is false, where the gem's class is one.
 
 use crate::App;

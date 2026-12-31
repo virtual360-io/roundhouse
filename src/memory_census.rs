@@ -426,6 +426,7 @@ pub fn census(stage: &str, app: &crate::App) {
         paperclip_bucket,
         shard_resolver_source,
         config_ru_url_map,
+        test_base_runtime_includes: _,
     } = app;
     let mut library_sizes = unit_sizes(library_classes);
     let mut model_sizes = unit_sizes(models);

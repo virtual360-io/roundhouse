@@ -147,23 +147,25 @@ pub fn apply_attach_lowering(app: &mut crate::app::App) {
 /// look up; a hash with a key this cannot lower is left as written.
 fn rewrite_inline_transformation(e: &mut Expr) {
     e.node.for_each_child_mut(&mut rewrite_inline_transformation);
+    let call_span = e.span;
     let ExprNode::Send { method, args, .. } = &mut *e.node else { return };
     if !matches!(method.as_str(), "preview" | "variant" | "representation") || args.len() != 1 {
         return;
     }
     let ExprNode::Hash { entries, .. } = &*args[0].node else { return };
-    let Some((width, height, format)) = variation_from_entries(entries) else { return };
-    let syn = |node: ExprNode| Expr::new(Span::synthetic(), node);
-    let str_lit = |v: &str| syn(ExprNode::Lit { value: Literal::Str { value: v.to_string() } });
-    args[0] = syn(ExprNode::Send {
-        recv: Some(syn(ExprNode::Const {
-            path: vec![Symbol::from("ActiveStorage"), Symbol::from("Variation")],
-        })),
-        method: Symbol::from("new"),
-        args: vec![str_lit(""), width, height, str_lit(&format)],
-        block: None,
-        parenthesized: true,
-    });
+    let Some(parsed) = variation_from_entries(entries, false) else { return };
+    let decl = VariationDecl {
+        span: call_span,
+        name: String::new(),
+        width: parsed.width,
+        height: parsed.height,
+        format: parsed.format,
+        resize_mode: parsed.resize_mode,
+        saver_strip: parsed.saver_strip,
+        saver_quality: parsed.saver_quality,
+        preprocessed: parsed.preprocessed,
+    };
+    args[0] = variation_new_expr(&decl, call_span);
 }
 
 /// `widget.photos.find(id)` asks the attachments by id, where `find { … }`
@@ -810,21 +812,22 @@ pub fn reload_resets(model: &Model) -> Vec<Expr> {
 }
 
 fn macro_attrs(model: &Model, macro_name: &str) -> Vec<(Span, Symbol)> {
-    let mut out = Vec::new();
+    let mut seen: indexmap::IndexMap<Symbol, Span> = Default::default();
     for item in &model.body {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
         // `has_*_attached :cover, dependent: :purge_later` — the
         // options hash rides after the name; the reader it declares is
-        // the same.
+        // the same. A redeclared `has_*_attached :<attr>` replaces the
+        // earlier declaration (last-wins), so keep one entry per attr.
         if method.as_str() != macro_name || args.is_empty() {
             continue;
         }
         if let ExprNode::Lit { value: Literal::Sym { value } } = &*args[0].node {
-            out.push((expr.span, Symbol::from(value.as_str())));
+            seen.insert(Symbol::from(value.as_str()), expr.span);
         }
     }
-    out
+    seen.into_iter().map(|(attr, span)| (span, attr)).collect()
 }
 
 /// Whether this pass reproduces `expr` in full: a `has_*_attached :name`
@@ -860,38 +863,86 @@ fn every_variant_lowers(block: &Expr) -> bool {
     stmts.iter().all(|stmt| variation_decl(stmt, attachable).is_some())
 }
 
-/// One `attachable.variant :name, resize_to_limit: [w, h], format: :f`
-/// declaration from a `has_one_attached` block — Rails'
-/// `ActiveStorage::Variation`, narrowed to what lowers. The
-/// dimensions are EXPRESSIONS, not numbers: campfire writes
-/// `resize_to_limit: [ THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT ]`,
-/// constants of the concern the block sits in, and inside the model
-/// (which includes that concern) the bare names resolve exactly as
-/// they do in the source. `format` is the symbol's spelling, or ""
-/// for "keep the original's".
+/// One `attachable.variant :name, ...` declaration from a
+/// `has_one_attached` block — Rails' `ActiveStorage::Variation`,
+/// narrowed to what lowers: `resize_to_limit`, `resize_to_fit`,
+/// `resize_to_fill`, `format:` (strict allowlist), `saver: { strip:,
+/// quality: }`, and `preprocessed: true/false`. Constant dimension
+/// arrays (`resize_to_fill: PLAYER_SIZE`) are inlined to literal
+/// `[w, h]` arrays once at ingest/splice time (`src/ingest/app.rs`),
+/// while 2-element array expressions like `[THUMBNAIL_MAX_WIDTH,
+/// THUMBNAIL_MAX_HEIGHT]` remain expressions so concern constants
+/// resolve inside the includer. `format` is the symbol's spelling, or
+/// "" for "keep the original's".
 #[derive(Debug, Clone)]
 pub struct VariationDecl {
+    pub span: Span,
     pub name: String,
     pub width: Expr,
     pub height: Expr,
     pub format: String,
+    pub resize_mode: String,
+    pub saver_strip: Option<bool>,
+    pub saver_quality: Option<i64>,
+    pub preprocessed: Option<bool>,
 }
 
-/// The variants a `has_one_attached :<attr>` block declares, in
-/// source order; empty for the blockless form. Only `resize_to_limit`
-/// and `resize_to_fit` lower (both are libvips' `thumbnail` with the
-/// image kept inside the box; the runtime never enlarges). A variant
-/// carrying any other transformation — `resize_to_fill` crops,
-/// `rotate`, `saver:` options — is left OUT rather than approximated:
-/// a thumbnail that is the wrong shape is worse than the
-/// `ArgumentError` the runtime raises for a name it was never given,
-/// which names the declaration.
+struct ParsedVariation {
+    width: Expr,
+    height: Expr,
+    format: String,
+    resize_mode: String,
+    saver_strip: Option<bool>,
+    saver_quality: Option<i64>,
+    preprocessed: Option<bool>,
+}
+
+/// Extract deduplicated (last-wins per variant name) `VariationDecl`s
+/// from a single `has_one_attached` statement's block, if any.
+fn variations_from_item(expr: &Expr) -> Vec<VariationDecl> {
+    let ExprNode::Send { block: Some(block), .. } = &*expr.node else {
+        return Vec::new();
+    };
+    let ExprNode::Lambda { extra_params, params, body, .. } = &*block.node else {
+        return Vec::new();
+    };
+    if !extra_params.is_empty() {
+        return Vec::new();
+    }
+    let Some(attachable) = params.first() else {
+        return Vec::new();
+    };
+    let stmts: Vec<&Expr> = match &*body.node {
+        ExprNode::Seq { exprs } => exprs.iter().collect(),
+        _ => vec![body],
+    };
+    let mut out: Vec<VariationDecl> = Vec::new();
+    for stmt in stmts {
+        if let Some(decl) = variation_decl(stmt, attachable) {
+            if let Some(existing) = out.iter_mut().find(|d| d.name == decl.name) {
+                *existing = decl;
+            } else {
+                out.push(decl);
+            }
+        }
+    }
+    out
+}
+
+/// The variants the LAST `has_one_attached :<attr>` declaration on
+/// `model` declares, deduplicated last-wins by variant name (matching
+/// Rails 8.1.4); empty for the blockless form. Supports
+/// `resize_to_limit`, `resize_to_fit` (shrink-only `size: :down`),
+/// `resize_to_fill` (`crop: :centre` on CRuby/JRuby; explicitly refused
+/// on Spinel), allowlisted `format:`, `saver: { strip:, quality: }`,
+/// and `preprocessed: true/false`. Any unsupported option returns `None`
+/// so `claims()` leaves the declaration unclaimed rather than silently
+/// dropping it.
 pub fn attached_variations(model: &Model, attr: &Symbol) -> Vec<VariationDecl> {
-    let mut out = Vec::new();
+    let mut last_decl: Option<&Expr> = None;
     for item in &model.body {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*expr.node
-        else {
+        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else {
             continue;
         };
         if method.as_str() != "has_one_attached" || args.is_empty() {
@@ -901,18 +952,23 @@ pub fn attached_variations(model: &Model, attr: &Symbol) -> Vec<VariationDecl> {
         if value.as_str() != attr.as_str() {
             continue;
         }
-        let ExprNode::Lambda { extra_params, params, body, .. } = &*block.node else { continue };
-        if !extra_params.is_empty() {
+        last_decl = Some(expr);
+    }
+    last_decl.map(variations_from_item).unwrap_or_default()
+}
+
+/// Active `resize_to_fill:` variant declarations on `model`, for target
+/// refusal checks (`project::report_spinel_resize_to_fill`).
+pub fn model_fill_variants(model: &Model) -> Vec<(Span, Symbol, String)> {
+    let mut seen: crate::det::HashSet<Symbol> = Default::default();
+    let mut out = Vec::new();
+    for (_span, attr) in attached_attrs(model) {
+        if !seen.insert(attr.clone()) {
             continue;
         }
-        let Some(attachable) = params.first() else { continue };
-        let stmts: Vec<&Expr> = match &*body.node {
-            ExprNode::Seq { exprs } => exprs.iter().collect(),
-            _ => vec![body],
-        };
-        for stmt in stmts {
-            if let Some(decl) = variation_decl(stmt, attachable) {
-                out.push(decl);
+        for decl in attached_variations(model, &attr) {
+            if decl.resize_mode == "fill" {
+                out.push((decl.span, attr.clone(), decl.name));
             }
         }
     }
@@ -929,60 +985,191 @@ fn variation_decl(stmt: &Expr, attachable: &Symbol) -> Option<VariationDecl> {
         return None;
     };
     let ExprNode::Hash { entries, .. } = &*args[1].node else { return None };
-    let (width, height, format) = variation_from_entries(entries)?;
-    Some(VariationDecl { name: vname.as_str().to_string(), width, height, format })
+    let parsed = variation_from_entries(entries, true)?;
+    Some(VariationDecl {
+        span: stmt.span,
+        name: vname.as_str().to_string(),
+        width: parsed.width,
+        height: parsed.height,
+        format: parsed.format,
+        resize_mode: parsed.resize_mode,
+        saver_strip: parsed.saver_strip,
+        saver_quality: parsed.saver_quality,
+        preprocessed: parsed.preprocessed,
+    })
 }
 
-/// The `(width, height, format)` a transformation hash names —
-/// `resize_to_limit`/`resize_to_fit: [w, h]` and `format: :f`, each
-/// optional (0 / "" when absent, the runtime's "no resize" / "keep the
-/// original's"). Any other key means the hash is not one this lowers.
-fn variation_from_entries(entries: &[(Expr, Expr)]) -> Option<(Expr, Expr, String)> {
+/// Parse a variant transformation hash. `allow_preprocessed` is `true`
+/// for `has_one_attached` declarations and `false` for inline
+/// `variant`/`preview`/`representation` calls. Any unrecognized key,
+/// duplicate key, conflicting resize mode, out-of-range quality,
+/// non-allowlisted format, or non-literal `saver:`/`preprocessed:`
+/// returns `None` (refused).
+fn variation_from_entries(entries: &[(Expr, Expr)], allow_preprocessed: bool) -> Option<ParsedVariation> {
     let mut width = None;
     let mut height = None;
+    let mut resize_mode = "limit".to_string();
+    let mut seen_resize = false;
     let mut format = String::new();
+    let mut seen_format = false;
+    let mut saver_strip: Option<bool> = None;
+    let mut saver_quality: Option<i64> = None;
+    let mut seen_saver = false;
+    let mut preprocessed: Option<bool> = None;
+    let mut seen_preprocessed = false;
+
     for (k, v) in entries {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
         match key.as_str() {
-            "resize_to_limit" | "resize_to_fit" => {
+            "resize_to_limit" | "resize_to_fit" | "resize_to_fill" => {
+                if seen_resize {
+                    return None;
+                }
                 let ExprNode::Array { elements, .. } = &*v.node else { return None };
-                if elements.len() != 2 {
+                if elements.len() != 2
+                    || elements.iter().any(|el| matches!(&*el.node, ExprNode::Splat { .. }))
+                {
                     return None;
                 }
                 width = Some(elements[0].clone());
                 height = Some(elements[1].clone());
+                resize_mode = match key.as_str() {
+                    "resize_to_fit" => "fit".to_string(),
+                    "resize_to_fill" => "fill".to_string(),
+                    _ => "limit".to_string(),
+                };
+                seen_resize = true;
             }
             "format" => {
+                if seen_format {
+                    return None;
+                }
                 let ExprNode::Lit { value: Literal::Sym { value: f } } = &*v.node else {
                     return None;
                 };
+                if !matches!(f.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif") {
+                    return None;
+                }
                 format = f.as_str().to_string();
+                seen_format = true;
+            }
+            "saver" => {
+                if seen_saver {
+                    return None;
+                }
+                let ExprNode::Hash { entries: saver_entries, .. } = &*v.node else {
+                    return None;
+                };
+                if saver_entries.is_empty() {
+                    return None;
+                }
+                let mut seen_strip = false;
+                let mut seen_quality = false;
+                for (sk, sv) in saver_entries {
+                    let ExprNode::Lit { value: Literal::Sym { value: skey } } = &*sk.node else {
+                        return None;
+                    };
+                    match skey.as_str() {
+                        "strip" => {
+                            if seen_strip {
+                                return None;
+                            }
+                            let ExprNode::Lit { value: Literal::Bool { value } } = &*sv.node else {
+                                return None;
+                            };
+                            saver_strip = Some(*value);
+                            seen_strip = true;
+                        }
+                        "quality" => {
+                            if seen_quality {
+                                return None;
+                            }
+                            let ExprNode::Lit { value: Literal::Int { value } } = &*sv.node else {
+                                return None;
+                            };
+                            if !(1..=100).contains(value) {
+                                return None;
+                            }
+                            saver_quality = Some(*value);
+                            seen_quality = true;
+                        }
+                        _ => return None,
+                    }
+                }
+                seen_saver = true;
+            }
+            "preprocessed" => {
+                if !allow_preprocessed || seen_preprocessed {
+                    return None;
+                }
+                let ExprNode::Lit { value: Literal::Bool { value } } = &*v.node else {
+                    return None;
+                };
+                preprocessed = Some(*value);
+                seen_preprocessed = true;
             }
             _ => return None,
         }
     }
     let int = |n: i64| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: n } });
-    Some((width.unwrap_or_else(|| int(0)), height.unwrap_or_else(|| int(0)), format))
+    Some(ParsedVariation {
+        width: width.unwrap_or_else(|| int(0)),
+        height: height.unwrap_or_else(|| int(0)),
+        format,
+        resize_mode,
+        saver_strip,
+        saver_quality,
+        preprocessed,
+    })
+}
+
+fn is_compact_variation(d: &VariationDecl) -> bool {
+    d.resize_mode == "limit"
+        && d.saver_strip.is_none()
+        && d.saver_quality.is_none()
+        && d.preprocessed.is_none()
+}
+
+fn variation_new_expr(d: &VariationDecl, span: Span) -> Expr {
+    let syn = |node: ExprNode| Expr::new(span, node);
+    let str_lit = |v: &str| syn(ExprNode::Lit { value: Literal::Str { value: v.to_string() } });
+    let opt_bool = |v: Option<bool>| match v {
+        Some(b) => syn(ExprNode::Lit { value: Literal::Bool { value: b } }),
+        None => syn(ExprNode::Lit { value: Literal::Nil }),
+    };
+    let opt_int = |v: Option<i64>| match v {
+        Some(n) => syn(ExprNode::Lit { value: Literal::Int { value: n } }),
+        None => syn(ExprNode::Lit { value: Literal::Nil }),
+    };
+    let mut args = vec![str_lit(&d.name), d.width.clone(), d.height.clone(), str_lit(&d.format)];
+    if !is_compact_variation(d) {
+        args.push(str_lit(&d.resize_mode));
+        args.push(opt_bool(d.saver_strip));
+        args.push(opt_int(d.saver_quality));
+        args.push(opt_bool(d.preprocessed));
+    }
+    syn(ExprNode::Send {
+        recv: Some(syn(ExprNode::Const {
+            path: vec![Symbol::from("ActiveStorage"), Symbol::from("Variation")],
+        })),
+        method: Symbol::from("new"),
+        args,
+        block: None,
+        parenthesized: true,
+    })
 }
 
 /// `[ActiveStorage::Variation.new("thumb", W, H, "png"), …]` — the
 /// reader's fourth constructor argument.
 fn variations_expr(model: &Model, attr: &Symbol) -> Expr {
+    variations_list_expr(&attached_variations(model, attr))
+}
+
+fn variations_list_expr(decls: &[VariationDecl]) -> Expr {
     let syn = |node: ExprNode| Expr::new(Span::synthetic(), node);
-    let str_lit = |v: &str| syn(ExprNode::Lit { value: Literal::Str { value: v.to_string() } });
-    let elements = attached_variations(model, attr)
-        .into_iter()
-        .map(|d| {
-            syn(ExprNode::Send {
-                recv: Some(syn(ExprNode::Const {
-                    path: vec![Symbol::from("ActiveStorage"), Symbol::from("Variation")],
-                })),
-                method: Symbol::from("new"),
-                args: vec![str_lit(&d.name), d.width, d.height, str_lit(&d.format)],
-                block: None,
-                parenthesized: true,
-            })
-        })
+    let elements = decls
+        .iter()
+        .map(|d| variation_new_expr(d, Span::synthetic()))
         .collect();
     syn(ExprNode::Array { elements, style: Default::default() })
 }
@@ -992,16 +1179,38 @@ fn variations_expr(model: &Model, attr: &Symbol) -> Expr {
 /// too). The dimension expressions are rendered through the ruby
 /// emitter so a constant reference spells as it did in the source.
 pub fn variations_ruby_source(model: &Model, attr: &Symbol) -> String {
+    let fmt_opt_bool = |v: Option<bool>| match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "nil",
+    };
+    let fmt_opt_int = |v: Option<i64>| match v {
+        Some(n) => n.to_string(),
+        None => "nil".to_string(),
+    };
     let items: Vec<String> = attached_variations(model, attr)
         .iter()
         .map(|d| {
-            format!(
-                "ActiveStorage::Variation.new({:?}, {}, {}, {:?})",
-                d.name,
-                crate::emit::ruby::emit_expr(&d.width),
-                crate::emit::ruby::emit_expr(&d.height),
-                d.format
-            )
+            let w = crate::emit::ruby::emit_expr(&d.width);
+            let h = crate::emit::ruby::emit_expr(&d.height);
+            if is_compact_variation(d) {
+                format!(
+                    "ActiveStorage::Variation.new({:?}, {}, {}, {:?})",
+                    d.name, w, h, d.format
+                )
+            } else {
+                format!(
+                    "ActiveStorage::Variation.new({:?}, {}, {}, {:?}, {:?}, {}, {}, {})",
+                    d.name,
+                    w,
+                    h,
+                    d.format,
+                    d.resize_mode,
+                    fmt_opt_bool(d.saver_strip),
+                    fmt_opt_int(d.saver_quality),
+                    fmt_opt_bool(d.preprocessed),
+                )
+            }
         })
         .collect();
     format!("[{}]", items.join(", "))
@@ -1009,8 +1218,9 @@ pub fn variations_ruby_source(model: &Model, attr: &Symbol) -> String {
 
 
 /// Synthesize each `has_one_attached` / `has_many_attached` reader onto
-/// the declaring model.
-pub(crate) fn push_attached_methods(methods: &mut Vec<MethodDef>, model: &Model) {
+/// the declaring model, plus attachment reflection metadata merged over
+/// the model's superclass chain.
+pub(crate) fn push_attached_methods(methods: &mut Vec<MethodDef>, model: &Model, app_models: &[Model]) {
     for (span, attr) in attached_attrs(model) {
         let before = methods.len();
         push_reader(methods, model, &attr);
@@ -1027,6 +1237,112 @@ pub(crate) fn push_attached_methods(methods: &mut Vec<MethodDef>, model: &Model)
     }
     push_attachment_changes(methods, model);
     push_purge_on_destroy(methods, model);
+    push_attachment_reflections(methods, model, app_models);
+}
+
+/// Static superclass-chain merge of declared attachments (parent-first,
+/// child-wins per attachment name), powering `Model.reflect_on_attachment`
+/// and `Model.reflect_on_all_attachments` on `ActiveRecord::Base`.
+fn push_attachment_reflections(methods: &mut Vec<MethodDef>, model: &Model, app_models: &[Model]) {
+    let defines = |methods: &Vec<MethodDef>, name: &Symbol| {
+        model.methods().any(|m| m.name == *name && m.receiver == MethodReceiver::Class)
+            || methods.iter().any(|m| m.name == *name && m.receiver == MethodReceiver::Class)
+    };
+    let mut chain: Vec<&Model> = Vec::new();
+    let mut visited: crate::det::HashSet<ClassId> = Default::default();
+    let mut cur: Option<&Model> = Some(model);
+    while let Some(m) = cur {
+        if !visited.insert(m.name.clone()) {
+            break;
+        }
+        chain.push(m);
+        cur = m
+            .parent
+            .as_ref()
+            .and_then(|parent_id| app_models.iter().find(|cand| cand.name == *parent_id));
+    }
+    chain.reverse();
+
+    let mut entries: indexmap::IndexMap<Symbol, (Symbol, Vec<VariationDecl>)> = Default::default();
+    for m in chain {
+        for item in &m.body {
+            let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+            let macro_name = method.as_str();
+            if !matches!(macro_name, "has_one_attached" | "has_many_attached") || args.is_empty() {
+                continue;
+            }
+            let ExprNode::Lit { value: Literal::Sym { value: attr } } = &*args[0].node else {
+                continue;
+            };
+            let decls = if macro_name == "has_one_attached" {
+                variations_from_item(expr)
+            } else {
+                Vec::new()
+            };
+            entries.insert(attr.clone(), (Symbol::from(macro_name), decls));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+
+    let syn = |node: ExprNode| Expr::new(Span::synthetic(), node);
+    let sym_lit = |s: Symbol| {
+        let mut e = syn(ExprNode::Lit { value: Literal::Sym { value: s } });
+        e.ty = Some(Ty::Sym);
+        e
+    };
+    let variation_ty = Ty::Class {
+        id: ClassId(Symbol::from("ActiveStorage::Variation")),
+        args: vec![].into(),
+    };
+    let variations_arr_ty = Ty::Array { elem: std::sync::Arc::new(variation_ty) };
+
+    let mut names = Vec::with_capacity(entries.len());
+    let mut macros = Vec::with_capacity(entries.len());
+    let mut variations = Vec::with_capacity(entries.len());
+    for (attr, (macro_sym, decls)) in entries {
+        names.push(sym_lit(attr));
+        macros.push(sym_lit(macro_sym));
+        let mut list = variations_list_expr(&decls);
+        list.ty = Some(variations_arr_ty.clone());
+        variations.push(list);
+    }
+
+    for (method_name, elements, elem_ty) in [
+        ("_attachment_names", names, Ty::Sym),
+        ("_attachment_macros", macros, Ty::Sym),
+        ("_attachment_variations", variations, variations_arr_ty),
+    ] {
+        let name = Symbol::from(method_name);
+        if defines(methods, &name) {
+            continue;
+        }
+        let array_ty = Ty::Array { elem: std::sync::Arc::new(elem_ty) };
+        let mut body = syn(ExprNode::Array {
+            elements,
+            style: crate::expr::ArrayStyle::Brackets,
+        });
+        body.ty = Some(array_ty.clone());
+        methods.push(MethodDef {
+            visibility: crate::dialect::MethodVisibility::Public,
+            unsupported_formals: None,
+            has_anonymous_block: false,
+            name_span: Span::synthetic(),
+            name,
+            receiver: MethodReceiver::Class,
+            params: Vec::new(),
+            body,
+            signature: Some(super::model_to_library::fn_sig(vec![], array_ty)),
+            effects: EffectSet::default(),
+            enclosing_class: Some(model.name.0.clone()),
+            kind: AccessorKind::Method,
+            is_async: false,
+            mutates_self: false,
+            block_param: None,
+        });
+    }
 }
 
 /// What destroying the owner does to an attachment, from the macro's
@@ -1316,6 +1632,7 @@ fn push_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
             syn(ExprNode::Ivar { name: Symbol::from("id") }),
             str_lit(attr.as_str()),
             variations_expr(model, attr),
+            syn(ExprNode::SelfRef),
         ],
         block: None,
         parenthesized: true,
@@ -1445,6 +1762,17 @@ fn push_reader(methods: &mut Vec<MethodDef>, model: &Model, attr: &Symbol) {
                     ],
                 })
             },
+            syn(ExprNode::If {
+                cond: syn(ExprNode::Ivar { name: Symbol::from(format!("{}_purge", attr.as_str())) }),
+                then_branch: syn(ExprNode::Send {
+                    recv: Some(var(&fresh)),
+                    method: Symbol::from("mark_pending_purge"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                }),
+                else_branch: syn(ExprNode::Lit { value: Literal::Nil }),
+            }),
             syn(ExprNode::Assign {
                 target: crate::expr::LValue::Ivar { name: cache.clone() },
                 value: var(&fresh),
@@ -2229,5 +2557,203 @@ pub(crate) fn push_preload_scope_methods(methods: &mut Vec<MethodDef>, model: &M
             mutates_self: false,
             block_param: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialect::Model;
+    use std::path::PathBuf;
+
+    fn parse_stmt(src: &str) -> Expr {
+        let parsed = ruby_prism::parse(src.as_bytes());
+        let program = parsed.node().as_program_node().unwrap();
+        let stmt = program.statements().body().iter().next().unwrap();
+        crate::ingest::expr::ingest_expr(&stmt, "<test>").unwrap()
+    }
+
+    fn ingest_models(files: &[(&str, &str)]) -> Vec<Model> {
+        let schema = r#"ActiveRecord::Schema.define do
+  create_table "cards", force: :cascade do |t|
+    t.string "name"
+  end
+  create_table "podcasts", force: :cascade do |t|
+    t.string "name"
+  end
+end
+"#;
+        let mut entries: Vec<(PathBuf, Vec<u8>)> = vec![
+            (PathBuf::from("db/schema.rb"), schema.as_bytes().to_vec()),
+            (
+                PathBuf::from("app/models/application_record.rb"),
+                b"class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n".to_vec(),
+            ),
+        ];
+        entries.extend(
+            files
+                .iter()
+                .map(|(p, s)| (PathBuf::from(p), s.as_bytes().to_vec())),
+        );
+        crate::ingest::ingest_app_from_tree(entries.into_iter().collect())
+            .expect("ingest")
+            .models
+    }
+
+    #[test]
+    fn claims_accepts_supported_variant_options_and_refuses_invalid_ones() {
+        let accepted = [
+            "has_one_attached :thumb do |a|\n  a.variant :card, resize_to_fill: [640, 360], format: :webp, saver: { strip: true, quality: 80 }, preprocessed: true\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :fit_v, resize_to_fit: [200, 100], format: :jpeg, saver: { strip: false }, preprocessed: false\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :lim_v, resize_to_limit: [100, 100], format: :avif, saver: { quality: 1 }\n  a.variant :q100, format: :png, saver: { quality: 100 }\n  a.variant :gif_v, format: :gif\n  a.variant :jpg_v, format: :jpg\n  a.variant :no_resize, saver: { strip: true }\nend",
+        ];
+        for src in accepted {
+            let expr = parse_stmt(src);
+            assert!(claims(&expr), "expected claims() == true for:\n{src}");
+        }
+
+        let refused = [
+            // Invalid / non-allowlisted formats (including libvips option injection).
+            "has_one_attached :thumb do |a|\n  a.variant :bad, format: :bmp\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, format: :WEBP\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, format: \"png[compression=0,interlace]\"\nend",
+            // Conflicting resize keys.
+            "has_one_attached :thumb do |a|\n  a.variant :bad, resize_to_limit: [10, 10], resize_to_fill: [10, 10]\nend",
+            // Unresolved constant dimensions.
+            "has_one_attached :thumb do |a|\n  a.variant :bad, resize_to_fill: UNKNOWN_SIZE\nend",
+            // Wrong arity / splat dimensions.
+            "has_one_attached :thumb do |a|\n  a.variant :bad, resize_to_fill: [100]\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, resize_to_fill: [*DIMS]\nend",
+            // Invalid saver options.
+            "has_one_attached :thumb do |a|\n  a.variant :bad, saver: {}\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, saver: { compression: 9 }\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, saver: { quality: 0 }\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, saver: { quality: 101 }\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, saver: { strip: \"yes\" }\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, saver: { strip: true, strip: false }\nend",
+            // Non-boolean preprocessed.
+            "has_one_attached :thumb do |a|\n  a.variant :bad, preprocessed: ->(r) { r.published? }\nend",
+            "has_one_attached :thumb do |a|\n  a.variant :bad, preprocessed: :later\nend",
+            // Unknown transformation key.
+            "has_one_attached :thumb do |a|\n  a.variant :bad, rotate: 90\nend",
+        ];
+        for src in refused {
+            let expr = parse_stmt(src);
+            assert!(!claims(&expr), "expected claims() == false for:\n{src}");
+        }
+    }
+
+    #[test]
+    fn inline_transformation_refuses_preprocessed_and_lowers_fill_and_saver() {
+        let mut with_pre = parse_stmt("doc.image.variant(resize_to_limit: [100, 100], preprocessed: true)");
+        rewrite_inline_transformation(&mut with_pre);
+        let rendered_pre = crate::emit::ruby::emit_expr(&with_pre);
+        assert!(
+            !rendered_pre.contains("ActiveStorage::Variation.new"),
+            "inline variant(preprocessed: true) must stay unlowered:\n{rendered_pre}"
+        );
+
+        let mut with_fill = parse_stmt(
+            "doc.image.variant(resize_to_fill: [100, 100], format: :webp, saver: { strip: true, quality: 80 })",
+        );
+        rewrite_inline_transformation(&mut with_fill);
+        let rendered_fill = crate::emit::ruby::emit_expr(&with_fill);
+        assert_eq!(
+            rendered_fill,
+            r#"doc.image.variant(ActiveStorage::Variation.new("", 100, 100, "webp", "fill", true, 80, nil))"#
+        );
+    }
+
+    #[test]
+    fn duplicate_variants_and_redeclared_macro_keep_last_and_match_ruby_source() {
+        let models = ingest_models(&[(
+            "app/models/card.rb",
+            "class Card < ApplicationRecord\n\
+               has_one_attached :cover do |a|\n\
+                 a.variant :thumb, resize_to_limit: [10, 10]\n\
+               end\n\
+               has_one_attached :cover do |a|\n\
+                 a.variant :thumb, resize_to_limit: [50, 50], format: :png\n\
+                 a.variant :thumb, resize_to_fill: [200, 100], format: :webp, saver: { strip: false, quality: 80 }, preprocessed: true\n\
+                 a.variant :simple, resize_to_limit: [80, 80]\n\
+               end\n\
+             end\n",
+        )]);
+        let m = models.iter().find(|m| m.name.0.as_str() == "Card").unwrap();
+        let attr = Symbol::from("cover");
+        let vars = attached_variations(m, &attr);
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0].name, "thumb");
+        assert_eq!(vars[0].resize_mode, "fill");
+        assert_eq!(vars[0].saver_strip, Some(false));
+        assert_eq!(vars[0].saver_quality, Some(80));
+        assert_eq!(vars[0].preprocessed, Some(true));
+        assert_eq!(vars[1].name, "simple");
+        assert_eq!(vars[1].resize_mode, "limit");
+
+        let expr_src = crate::emit::ruby::emit_expr(&variations_expr(m, &attr));
+        let ruby_src = variations_ruby_source(m, &attr);
+        assert_eq!(expr_src, ruby_src);
+        assert_eq!(
+            ruby_src,
+            r#"[ActiveStorage::Variation.new("thumb", 200, 100, "webp", "fill", false, 80, true), ActiveStorage::Variation.new("simple", 80, 80, "")]"#
+        );
+
+        // Redeclaring blockless clears earlier variants (last declaration wins).
+        let cleared_models = ingest_models(&[(
+            "app/models/card.rb",
+            "class Card < ApplicationRecord\n\
+               has_one_attached :cover do |a|\n\
+                 a.variant :thumb, resize_to_limit: [10, 10]\n\
+               end\n\
+               has_one_attached :cover\n\
+             end\n",
+        )]);
+        let cleared = cleared_models.iter().find(|m| m.name.0.as_str() == "Card").unwrap();
+        assert!(attached_variations(cleared, &attr).is_empty());
+    }
+
+    #[test]
+    fn push_attachment_reflections_merges_superclass_chain_with_child_override() {
+        let app_models = ingest_models(&[
+            (
+                "app/models/media_item.rb",
+                "class MediaItem < ApplicationRecord\n\
+                   self.abstract_class = true\n\
+                   has_one_attached :cover do |a|\n\
+                     a.variant :thumb, resize_to_limit: [100, 100]\n\
+                   end\n\
+                   has_many_attached :docs\n\
+                 end\n",
+            ),
+            (
+                "app/models/podcast.rb",
+                "class Podcast < MediaItem\n\
+                   has_one_attached :cover do |a|\n\
+                     a.variant :thumb, resize_to_fill: [300, 300], format: :webp\n\
+                   end\n\
+                   has_one_attached :audio\n\
+                 end\n",
+            ),
+        ]);
+        let child = app_models.iter().find(|m| m.name.0.as_str() == "Podcast").unwrap();
+        let mut methods = Vec::new();
+        push_attachment_reflections(&mut methods, child, &app_models);
+        let body_of = |name: &str| {
+            let m = methods
+                .iter()
+                .find(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            crate::emit::ruby::emit_expr(&m.body)
+        };
+        assert_eq!(body_of("_attachment_names"), "[:cover, :docs, :audio]");
+        assert_eq!(
+            body_of("_attachment_macros"),
+            "[:has_one_attached, :has_many_attached, :has_one_attached]"
+        );
+        assert_eq!(
+            body_of("_attachment_variations"),
+            r#"[[ActiveStorage::Variation.new("thumb", 300, 300, "webp", "fill", nil, nil, nil)], [], []]"#
+        );
     }
 }

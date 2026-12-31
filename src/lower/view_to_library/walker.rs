@@ -1036,26 +1036,47 @@ fn is_capture(value: &Expr) -> bool {
             && matches!(&*block.node, ExprNode::Lambda { params, .. } if params.is_empty()))
 }
 
+/// A capture, a render of partials, or fields.
+fn is_markup(value: &Expr, own: &crate::det::HashSet<String>) -> bool {
+    let ExprNode::Send { recv: None, method, args, block, .. } = &*value.node else { return false };
+    // An app's own helper of the name may answer a request's text.
+    if own.contains(method.as_str()) {
+        return false;
+    }
+    is_capture(value)
+        || method.as_str() == "fields_for" && block.is_some()
+        || crate::lower::view::classify_render_partial(None, method.as_str(), args, block.as_ref(), &|_| true, &|_| false).is_some()
+}
+
 /// The locals of a view that only a `capture` is ever assigned to. Not one a block binds, or that anything else is written to:
 /// its text may be a request's.
-pub(super) fn captured_locals(body: &Expr) -> Vec<Symbol> {
-    fn walk(e: &Expr, held: &mut Vec<Symbol>, other: &mut Vec<Symbol>) {
+pub(super) fn captured_locals(body: &Expr, own: &crate::det::HashSet<String>) -> Vec<Symbol> {
+    fn walk(e: &Expr, own: &crate::det::HashSet<String>, held: &mut Vec<Symbol>, other: &mut Vec<Symbol>) {
         let mut drop = |target: &LValue| {
             if let LValue::Var { name, .. } = target {
                 other.push(name.clone());
             }
         };
         match &*e.node {
-            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_capture(value) => held.push(name.clone()),
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } if is_markup(value, own) => held.push(name.clone()),
             ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => drop(target),
             ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(drop),
             ExprNode::Lambda { params, .. } => other.extend(params.iter().cloned()),
+            // Text put into it is not known to be escaped, and Rails takes the mark off for most of these.
+            ExprNode::Send { recv: Some(to), method, .. }
+                if method.as_str().ends_with(['!', '=']) && !matches!(method.as_str(), "==" | "!=" | "===")
+                    || matches!(method.as_str(), "<<" | "concat" | "insert" | "prepend" | "replace") =>
+            {
+                if let ExprNode::Var { name, .. } = &*to.node {
+                    other.push(name.clone());
+                }
+            }
             _ => {}
         }
-        e.node.for_each_child(&mut |c| walk(c, held, other));
+        e.node.for_each_child(&mut |c| walk(c, own, held, other));
     }
     let (mut held, mut other) = (Vec::new(), Vec::new());
-    walk(body, &mut held, &mut other);
+    walk(body, own, &mut held, &mut other);
     held.retain(|name| !other.contains(name));
     held
 }
@@ -2195,7 +2216,8 @@ fn walk_block_content(body: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         return walk_body(body, ctx);
     }
     match &*body.node {
-        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+        ExprNode::Seq { exprs } if exprs.is_empty() => Vec::new(),
+        ExprNode::Seq { exprs } => {
             let (last, lead) = exprs.split_last().unwrap();
             let mut out: Vec<Expr> = lead.iter().flat_map(|s| walk_stmt(s, ctx)).collect();
             out.extend(emit_capture_return_append(last, ctx));
@@ -2538,6 +2560,39 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     if let Some(slot) = slot_value(e, &|other| safe_buffer_value(other, ctx)) {
         return Some(slot);
     }
+    if let ExprNode::Var { name, .. } = &*e.node
+        && ctx.captured_locals.contains(name)
+    {
+        return Some(view_helpers_call("raw", vec![e.clone()]));
+    }
+    // `j(flag ? "<" : ">")`: each side is escaped by itself.
+    if let ExprNode::If { cond, then_branch, else_branch } = &*e.node
+        && let (Some(then_branch), Some(else_branch)) = (safe_buffer_value(then_branch, ctx), safe_buffer_value(else_branch, ctx))
+    {
+        return Some(Expr { node: Box::new(ExprNode::If { cond: cond.clone(), then_branch, else_branch }), ..e.clone() });
+    }
+    // A render of several records, written apart (`rendered_apart`).
+    if let ExprNode::Seq { exprs } = &*e.node {
+        let (last, before) = exprs.split_last()?;
+        // What stands in for a list of none (`rendered_or`) may be text.
+        let either = |last: &Expr| match &*last.node {
+            ExprNode::If { cond, then_branch, else_branch } => {
+                let then_branch = safe_buffer_value(then_branch, ctx)?;
+                let else_branch = safe_buffer_value(else_branch, ctx).unwrap_or_else(|| view_helpers_call("html_escape", vec![coerce_to_s(else_branch.clone())]));
+                Some(Expr { ty: Some(crate::ty::Ty::Str), ..Expr::new(last.span, ExprNode::If { cond: cond.clone(), then_branch, else_branch }) })
+            }
+            _ => None,
+        };
+        let last = safe_buffer_value(last, ctx).or_else(|| either(last))?;
+        return Some(Expr { ty: last.ty.clone(), node: Box::new(ExprNode::Seq { exprs: before.iter().cloned().chain([last]).collect() }), ..e.clone() });
+    }
+    // It escaped its rows itself.
+    if matches!(&*e.node, ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "safe_join" && matches!(args.len(), 1 | 2))
+        && !ctx.app_helper_names.contains("safe_join")
+        && !ctx.is_local("safe_join")
+    {
+        return Some(e.clone());
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*e.node else {
         return None;
     };
@@ -2565,8 +2620,14 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         ("html_safe", 0) => Some((*r).clone()),
         ("+", 1) => {
             let left = safe_buffer_value(r, ctx)?;
-            let right = safe_buffer_value(&args[0], ctx)
-                .unwrap_or_else(|| view_helpers_call("html_escape", vec![coerce_to_s(args[0].clone())]));
+            let right = safe_buffer_value(&args[0], ctx).unwrap_or_else(|| {
+                let escaped = view_helpers_call("html_escape", vec![coerce_to_s(args[0].clone())]);
+                match &*escaped.node {
+                    // Not the folded text alone: a buffer's `+` would escape its `&amp;` again.
+                    ExprNode::Lit { value: Literal::Str { value } } if value.contains('&') => view_helpers_call("raw", vec![escaped]),
+                    _ => escaped,
+                }
+            });
             let mut sum = Expr::new(
                 e.span,
                 ExprNode::Send {
@@ -2685,6 +2746,50 @@ fn expr_writes_erb_buf(e: &Expr) -> bool {
     found
 }
 
+/// `content_tag(:div, render(@books) || "none")`: Rails answers nil for a list of none, and the page's own output has the
+/// same in `emit_io_append`.
+fn rendered_or(left: &Expr, right: &Expr, span: crate::span::Span, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*left.node else { return None };
+    let is_local = |n: &str| ctx.is_local(n) || ctx.assigned_locals.iter().any(|a| a == n);
+    let rp = classify_render_partial(None, method.as_str(), args, None, &is_local, &|n| ctx.is_options_ivar(n))?;
+    let (cap, flag) = (format!("__rh_cap_{}", left.span.start), Symbol::from(format!("__rendered_{}", left.span.start)));
+    let render = super::partial::emit_flagged_collection_render(&rp, &flag, &ViewCtx { accumulator: cap.clone(), ..ctx.for_render(args).inlined() })?;
+    let unset = Expr::new(span, ExprNode::Assign {
+        target: LValue::Var { id: VarId(0), name: flag.clone() },
+        value: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
+    });
+    let shown = Expr::new(span, ExprNode::If {
+        cond: var_ref(flag),
+        then_branch: view_helpers_call("raw", vec![accumulator_result_ref(&cap)]),
+        else_branch: rewrite_helpers_in_expr(right, ctx),
+    });
+    Some(seq(vec![unset, assign_accumulator_string_new(&cap), render, shown]))
+}
+
+/// `j render(@book)`, `raw(render @books)`: a render that is a value, not the page's own output.
+fn rendered_apart(rp: &crate::lower::view::RenderPartial<'_>, span: crate::span::Span, ctx: &ViewCtx) -> Option<Expr> {
+    let cap = format!("__rh_cap_{}", span.start);
+    let render = super::partial::emit_render_partial(rp, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() })?;
+    let appended = match &*render.node {
+        ExprNode::Send { recv: Some(to), method, args, .. }
+            if method.as_str() == "<<" && matches!(&*to.node, ExprNode::Var { name, .. } if name.as_str() == cap) =>
+        {
+            args.first().cloned()
+        }
+        _ => None,
+    };
+    let mut shown = match appended {
+        Some(call) => view_helpers_call("raw", vec![call]),
+        None => {
+            let mut safe = view_helpers_call("raw", vec![accumulator_result_ref(&cap)]);
+            safe.inherit_span(span);
+            seq(vec![assign_accumulator_string_new(&cap), render, safe])
+        }
+    };
+    shown.inherit_span(span);
+    Some(shown)
+}
+
 pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
     // Expression-position `yield` / `yield(:slot)` in a view/partial (e.g.
     // `<% decision = yield %>`): resolve to the template's yielded body/slot
@@ -2695,6 +2800,25 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
         let mut safe = view_helpers_call("raw", vec![emit_yield(args, ctx)]);
         safe.inherit_span(e.span);
         return safe;
+    }
+    if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &*e.node
+        && let Some(mut shown) = rendered_or(left, right, e.span, ctx)
+    {
+        shown.inherit_span(e.span);
+        return shown;
+    }
+    // `content_tag(:div, text_field(:book, :title))`: the fields are a value (`ingest::bare_form_fields`).
+    if let ExprNode::Send { recv: None, method, args, block: Some(block), .. } = &*e.node
+        && method.as_str() == "fields_for"
+        && !ctx.app_helper_names.contains("fields_for")
+    {
+        let cap = format!("__rh_cap_{}", e.span.start);
+        let mut out = vec![assign_accumulator_string_new(&cap)];
+        out.extend(super::form_builder::emit_formless_fields_for(e.span, args, block, &ViewCtx { accumulator: cap.clone(), ..ctx.inlined() }));
+        out.push(view_helpers_call("raw", vec![accumulator_result_ref(&cap)]));
+        let mut built = seq(out);
+        built.inherit_span(e.span);
+        return built;
     }
     // `capture do ... end` in expression position (e.g.
     // `<% tools = if bar; capture do %>...<% end; end %>`): walk the ERB
@@ -2841,10 +2965,14 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
             if method.as_str() == "render" && !ctx.is_local("render") {
                 let is_local = |n: &str| ctx.is_local(n);
                 let is_options_ivar = |n: &str| ctx.is_options_ivar(n);
-                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) =
-                    classify_render_partial(None, method.as_str(), args, None, &is_local, &is_options_ivar)
+                let classified = classify_render_partial(None, method.as_str(), args, None, &is_local, &is_options_ivar);
+                let render_ctx = ctx.for_render(args);
+                if let Some(rp) = classified.as_ref().filter(|rp| !matches!(rp, crate::lower::view::RenderPartial::Named { .. }))
+                    && let Some(shown) = rendered_apart(rp, e.span, &render_ctx)
                 {
-                    let render_ctx = ctx.for_render(args);
+                    return shown;
+                }
+                if let Some(crate::lower::view::RenderPartial::Named { partial, arg, locals, object }) = classified {
                     if let Some(call) = super::partial::named_partial_object_call(partial, arg, locals, object, &render_ctx) {
                         // Rails' `render` returns an html-safe SafeBuffer so
                         // callers that pass the fragment through a local or
@@ -2884,6 +3012,7 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
                             | ViewHelperKind::LinkToIf { .. }
                             | ViewHelperKind::ButtonTo { .. }
                             | ViewHelperKind::ContentTag { .. }
+                            | ViewHelperKind::SelectDate { .. }
                     ) {
                         let mut safe = view_helpers_call("raw", vec![call]);
                         safe.inherit_span(e.span);
@@ -3127,6 +3256,10 @@ pub(super) fn rewrite_helpers_in_expr(e: &Expr, ctx: &ViewCtx) -> Expr {
     // A `**opts` argument the keyword lowering made positional stays a
     // splat on the Ruby emit (`expr::ERASED_KEYWORD_SPLAT`).
     out.decisions |= e.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+    // A `try` fallback guard stays on its `&&`. The bit shares its value with other node kinds' flags.
+    if matches!(&*e.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, .. }) {
+        out.decisions |= e.decisions & crate::expr::TRY_FALLBACK_GUARD;
+    }
     // Not dropped: an argument walk rewrites the call once more, and would take it for Action View's.
     out.decisions |= e.decisions & crate::expr::APP_HELPER_CALL;
     // Not a fresh, untyped node: a rebuilt `[]` the i18n lowering typed `Array[String]` would read as `Array[untyped]`
@@ -3648,19 +3781,19 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([append]).collect() };
         return Some(out);
     }
-    let text = Expr::new(
-        span,
-        ExprNode::Send { recv: Some(content), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
-    );
-    let joined = Expr::new(
-        span,
-        ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![text], block: None, parenthesized: false },
-    );
-    *last.node = ExprNode::Assign {
-        target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
-        value: joined,
-    };
+    *last = shown_value(content);
     Some(out)
+}
+
+/// `<%= value %>` as a template's statement.
+pub(super) fn shown_value(value: Expr) -> Expr {
+    let at = |node: ExprNode| Expr::new(value.span, node);
+    let send = |recv: Expr, method: &str, args: Vec<Expr>| {
+        at(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: false })
+    };
+    let buf = at(ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
+    let text = send(value.clone(), "to_s", vec![]);
+    at(ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") }, value: send(buf, "+", vec![text]) })
 }
 
 /// Whether a helper's block is template markup: it writes the ERB buffer

@@ -42,6 +42,7 @@ pub mod model_associations;
 pub mod persistence;
 pub mod controller_to_library;
 pub mod fixture_to_library;
+pub(crate) mod asset_host;
 mod importmap_map;
 pub(crate) mod importmap_tags;
 pub mod importmap_to_library;
@@ -74,6 +75,7 @@ pub mod boolean_cast;
 pub mod where_range_split;
 pub mod params_merge;
 pub mod csv_generate;
+pub mod date_select;
 pub mod duration;
 pub mod and_return;
 pub mod case_lambda;
@@ -244,6 +246,7 @@ pub mod relation_residue;
 pub mod oj;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ruby_family_gems;
+pub(crate) mod haml_attributes;
 pub(crate) mod ruby_family_url_helpers;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod gem_refusal;

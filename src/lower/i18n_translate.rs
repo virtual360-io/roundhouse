@@ -1764,12 +1764,63 @@ fn with_locale(e: &Expr) -> Option<Expr> {
     let leave = Expr { ty: Some(Ty::Nil), ..const_send(span, "I18n", "leave_locale", vec![read_prev]) };
     let save = Expr { ty: Some(prev_ty), ..Expr::new(span, ExprNode::Assign { target: LValue::Var { id: VarId(0), name: prev }, value: enter }) };
     let body_ty = body.ty.clone();
+    // If the block body contains a block-level `next` / `break` / `redo`
+    // (not enclosed by an inner loop or block), inlining it straight into
+    // `begin ... ensure` would lose the block boundary (`Invalid next` in Ruby).
+    // Preserve block jump semantics via `nil.then { <body> }` inside the `begin`.
+    let body = if has_unescaped_block_jump(&body) {
+        let blk = Expr::new(
+            span,
+            ExprNode::Lambda {
+                params: Vec::new(),
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body,
+                block_style: crate::expr::BlockStyle::Do,
+            },
+        );
+        Expr {
+            ty: body_ty.clone(),
+            ..Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(span, ExprNode::Lit { value: Literal::Nil })),
+                    method: Symbol::from("then"),
+                    args: Vec::new(),
+                    block: Some(blk),
+                    parenthesized: false,
+                },
+            )
+        }
+    } else {
+        body
+    };
     // The save inside the `begin`, not a statement before it: a value-position Seq is hoisted ahead of the whole statement (`[t(…), with_locale(…) { … }]`), which ran its siblings in the new locale.
     let body = Expr { ty: body_ty.clone(), ..Expr::new(span, ExprNode::Seq { exprs: vec![save, body] }) };
     Some(Expr {
         ty: body_ty,
         ..Expr::new(span, ExprNode::BeginRescue { body, rescues: Vec::new(), else_branch: None, ensure: Some(Box::new(leave)), implicit: false })
     })
+}
+
+/// Whether `expr` contains a `next`, `break`, or `redo` targeting its enclosing
+/// block rather than an inner loop or inner block.
+fn has_unescaped_block_jump(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo => true,
+        ExprNode::Lambda { .. } | ExprNode::While { .. } => false,
+        _ => {
+            let mut found = false;
+            expr.node.for_each_child(&mut |c| {
+                if !found && has_unescaped_block_jump(c) {
+                    found = true;
+                }
+            });
+            found
+        }
+    }
 }
 
 /// `branches` (each with the environments it runs in, `None` for every

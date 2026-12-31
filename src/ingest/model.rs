@@ -365,6 +365,7 @@ fn ingest_registered_model(
                 continue;
             }
             let definition = visibility::definition(&statement).map(|d| d.as_node());
+            let inline_acc = visibility::inline_accessor(&statement).map(|(_, c)| c);
             // `Visibility` and the table-name declaration know the model's
             // statements by their offsets in the model's file, which a spliced
             // statement's offsets (into its initializer) can equal. A spliced
@@ -375,8 +376,14 @@ fn ingest_registered_model(
                 report_hook_statement(hook, file, &statement, class_name.as_str(), &err);
                 continue;
             }
-            let stmt = definition.as_ref().unwrap_or(&statement);
-            if stmt.as_def_node().is_none() && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
+            if let Some(inner) = &inline_acc && inner.arguments().is_none() {
+                note_end(&mut prev_end, spliced, &statement);
+                continue;
+            }
+            let inline_acc_node = inline_acc.map(|c| c.as_node());
+            let is_inline = definition.is_some() || inline_acc_node.is_some();
+            let stmt = definition.as_ref().or(inline_acc_node.as_ref()).unwrap_or(&statement);
+            if !is_inline && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
                 note_end(&mut prev_end, spliced, &statement);
                 let is_inherited = visibility.names_inherited(&statement);
                 if is_inherited
@@ -2061,6 +2068,7 @@ pub(super) fn expand_class_body_dsl(
         call,
         file,
         leading_comments,
+        class_consts,
         resolve_constant,
     )? {
         Some(items) => return Ok(Some(ClassBodyExpansion::DelegatedType(items))),
@@ -5366,7 +5374,7 @@ impl ClassConsts {
         None
     }
 
-    fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
+    pub(super) fn enum_load_labels(&self, node: &Node<'_>) -> Option<Vec<String>> {
         let consumer_offset = node.location().start_offset();
         let can_use_load = match self.first_non_declarative_offset {
             None => true,
@@ -7049,7 +7057,7 @@ fn parse_callback(
 /// record. Anything else (a lambda with two parameters) is unmodeled and declines.
 /// `option` is `if` or `unless`, which an array of conditions asks for: Rails
 /// runs the callback when every `if` holds and no `unless` does.
-fn condition_option(option: &str, value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
+pub(super) fn condition_option(option: &str, value: &ruby_prism::Node<'_>, file: &str) -> Option<Expr> {
     let Some(array) = value.as_array_node() else { return callback_condition(value, file) };
     let mut conditions = Vec::new();
     for element in array.elements().iter() {
@@ -7395,7 +7403,7 @@ fn simple_condition_body_with<'pr>(
     if v.bad { None } else { Some(only) }
 }
 
-fn negate_condition(cond: Expr) -> Expr {
+pub(super) fn negate_condition(cond: Expr) -> Expr {
     Expr::new(
         Span::synthetic(),
         ExprNode::Send {
@@ -7408,7 +7416,7 @@ fn negate_condition(cond: Expr) -> Expr {
     )
 }
 
-fn and_condition(left: Expr, right: Expr) -> Expr {
+pub(super) fn and_condition(left: Expr, right: Expr) -> Expr {
     join_conditions(crate::expr::BoolOpKind::And, left, right)
 }
 

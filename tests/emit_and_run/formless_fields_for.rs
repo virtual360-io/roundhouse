@@ -12,7 +12,7 @@ fn what_it_does_not_write_is_reported() {
         "fields_for :card, @cards.first, index: 3",
         "fields_for :loan",
         "fields_for :loan, Loan.find_by(name: \"n\")",
-        "fields_for \"\", @cards.first",
+        "fields_for nil, @cards.first",
     ] {
         let page = format!("<%= {call} do |f| %><%= f.text_field :id %><% end %><%= @loan.name %>");
         let (_emitted, errors) = app().write("app/views/loans/new.html.erb", &page).emit(roundhouse::project::BuildTarget::Ruby);

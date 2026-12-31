@@ -147,6 +147,14 @@ pub(crate) fn observe_analyzed(
     selected: &HashSet<ClassId>,
     source_ivars: &HashSet<(Span, Symbol)>,
 ) -> HashMap<ClassId, HashSet<Symbol>> {
+    // Install the shared whole-App lookup indexes across materialization and
+    // both Ruby lowering passes so `apply_model_lowering` uses O(1) indexed
+    // queries instead of repeatedly rescanning `analyzed.library_classes` and
+    // `analyzed.models`.
+    let _indexes = crate::emit::ruby::install_lookup_indexes(analyzed);
+    let _body_names = super::schema::share_model_body_names(&analyzed.models, &Default::default());
+    let _registry = super::share_request_finder_registry(&analyzed.models, &analyzed.schema);
+    let _writers = super::share_module_writers(analyzed);
     let models: HashMap<_, _> = analyzed.models.iter().map(|m| (m.name.clone(), m)).collect();
     let (mut classes, _) = crate::emit::ruby::materialize_models(
         analyzed,

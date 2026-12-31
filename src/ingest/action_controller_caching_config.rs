@@ -81,6 +81,35 @@ fn eager_load(value: &Node<'_>, src: &str) -> Result<String, String> {
 /// it is set). Rails' own default, left unset, is false.
 const EAGER_LOAD: Setting = Setting { section: "", key: "eager_load", method: "eager_load", default: "false", read: eager_load };
 
+fn asset_host(value: &Node<'_>, src: &str) -> Result<String, String> {
+    let called = value.as_lambda_node().is_some()
+        || value.as_call_node().is_some_and(|c| {
+            c.block().is_some() || (super::util::constant_id_str(&c.name()) == "new" && c.receiver().and_then(|r| r.as_constant_read_node()).is_some_and(|r| super::util::constant_id_str(&r.name()) != "String"))
+        });
+    if called {
+        return Err(format!("an asset host that is called for each asset (`{}`)", text(value, src)));
+    }
+    Ok(format!("({})", text(value, src)))
+}
+
+const CONTROLLER_ASSET_HOST: Setting =
+    Setting { section: "action_controller", key: "asset_host", method: "action_controller_asset_host", default: "nil", read: asset_host };
+
+const ASSET_HOST: Setting = Setting { section: "", key: "asset_host", method: "config_asset_host", default: "nil", read: asset_host };
+
+/// The reopen's `asset_host_setting`, as Rails' railtie settles it: the controller's own, else `config.asset_host`.
+fn asset_host_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Option<String>> {
+    let own = synthesize_setting(vfs, dir, &CONTROLLER_ASSET_HOST)?;
+    let app = synthesize_setting(vfs, dir, &ASSET_HOST)?;
+    let body = match (&own, &app) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => "action_controller_asset_host",
+        (None, Some(_)) => "config_asset_host",
+        (Some(_), Some(_)) => "action_controller_asset_host || config_asset_host",
+    };
+    Ok(Some(format!("{}{}def asset_host_setting\n  {body}\nend\n", own.unwrap_or_default(), app.unwrap_or_default())))
+}
+
 /// Ruby source for the reopen's overrides, one method per setting the app
 /// assigns anywhere; None when it assigns neither.
 pub(super) fn synthesize<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Option<String>> {
@@ -89,6 +118,9 @@ pub(super) fn synthesize<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<O
         if let Some(method) = synthesize_setting(vfs, dir, setting)? {
             src.push_str(&method);
         }
+    }
+    if let Some(methods) = asset_host_methods(vfs, dir)? {
+        src.push_str(&methods);
     }
     Ok((!src.is_empty()).then_some(src))
 }
@@ -125,6 +157,33 @@ mod tests {
             "def action_controller_perform_caching\n  env = Rails.env.to_s\n  if env == \"development\"\n    if (Rails.root.join(\"tmp/caching-dev.txt\").exist?)\n      return (true)\n    else\n      return (false)\n    end\n  end\n  if env == \"production\"\n    return (true)\n  end\n  return true\nend\n\
              def action_controller_page_cache_directory\n  env = Rails.env.to_s\n  if env == \"development\"\n    if (Rails.root.join(\"tmp/caching-dev.txt\").exist?)\n      return ((Rails.public_path.join(\"cache\").to_s).to_s)\n    end\n  end\n  if env == \"production\"\n    return ((Rails.public_path.join(\"cache\").to_s).to_s)\n  end\n  return Rails.public_path.to_s\nend\n"
         );
+    }
+
+    #[test]
+    fn an_asset_host_is_the_controllers_own_else_the_apps() {
+        // chatwoot's and mastodon's.
+        let out = synth(&[
+            ("config/application.rb", "module A\n  class Application < Rails::Application\n    config.asset_host = \"//a.dev\"\n  end\nend\n"),
+            (
+                "config/environments/production.rb",
+                "Rails.application.configure do\n  config.action_controller.asset_host = ENV.fetch('CDN') if ENV['CDN'].present?\nend\n",
+            ),
+        ])
+        .unwrap()
+        .expect("overrides");
+        assert!(out.contains("def action_controller_asset_host\n") && out.contains("(ENV.fetch('CDN'))"), "{out}");
+        assert!(out.ends_with("def asset_host_setting\n  action_controller_asset_host || config_asset_host\nend\n"), "{out}");
+        // By its full name in an initializer, where the app's own setting is not taken for an unread one, nor forem's CarrierWave's.
+        let full = synth(&[
+            ("config/initializers/a.rb", "Rails.application.config.action_controller.asset_host = \"//b.dev\"\n"),
+            ("config/initializers/carrierwave.rb", "CarrierWave.configure do |config|\n  config.asset_host = \"https://c.dev\"\nend\n"),
+        ])
+        .unwrap()
+        .expect("overrides");
+        assert!(full.contains("(\"//b.dev\")") && !full.contains("c.dev"), "{full}");
+        assert!(full.ends_with("def asset_host_setting\n  action_controller_asset_host\nend\n"), "{full}");
+        let called = synth(&[("config/application.rb", "module A\n  class Application < Rails::Application\n    config.asset_host = ->(source) { source }\n  end\nend\n")]);
+        assert!(called.is_err());
     }
 
     #[test]

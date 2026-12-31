@@ -87,7 +87,7 @@ pub(crate) fn copy_to_param_down(app: &mut App) {
 fn inherited_column_methods<'a>(app: &'a App, model: &Model) -> Vec<(Symbol, &'a MethodDef)> {
     let Some(table) = app.schema.tables.get(&model.table.0) else { return Vec::new() };
     // An STI subclass has its parent's accessors, not a pair of its own.
-    if model.parent.is_none() || ancestors(app, model).iter().any(|a| a.table == model.table) {
+    if model.parent.is_none() || on_an_ancestors_table(app, model) {
         return Vec::new();
     }
     table
@@ -99,6 +99,12 @@ fn inherited_column_methods<'a>(app: &'a App, model: &Model) -> Vec<(Symbol, &'a
         .filter(|name| !model.body.iter().any(|item| matches!(item, ModelBodyItem::Alias { new, .. } if new == name)))
         .filter_map(|name| inherited_method(app, model, &name).map(|m| (name, m)))
         .collect()
+}
+
+/// Whether a class above `model` is on its table (a gem's `Setting < RailsSettings::Base`, an abstract class that names
+/// one): `model` is then given its columns' accessors with no forwarder to the ones it inherits.
+pub(crate) fn on_an_ancestors_table(app: &App, model: &Model) -> bool {
+    ancestors(app, model).iter().any(|a| a.table == model.table)
 }
 
 /// The nearest `name` a class above `model` defines, or a module that class includes.

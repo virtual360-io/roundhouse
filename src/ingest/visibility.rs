@@ -8,7 +8,9 @@ use ruby_prism::{CallNode, Node};
 use crate::dialect::{MethodDef, MethodVisibility};
 use crate::ident::ClassId;
 
-use super::util::{constant_id_str, flatten_statements, module_name_path, symbol_or_string_value};
+use super::util::{
+    constant_id_str, flatten_statements, module_name_path, symbol_or_string_value, symbol_value,
+};
 use super::{IngestError, IngestResult};
 
 use crate::ingest::prism_api::PrismLocation;
@@ -30,6 +32,11 @@ pub(super) struct Visibility {
     known: HashMap<(bool, String), Vec<usize>>,
     changed: HashSet<(bool, String)>,
     accessors: HashSet<(bool, String)>,
+    /// Source offsets of unconditional same-body instance `def` statements
+    /// (both bare `def` and inline-wrapped `private|protected|public def`).
+    /// Named `module_function :name` can only promote these — matching
+    /// `library_class.rs`'s `direct_def_positions`.
+    direct_defs: HashSet<usize>,
     /// Instance methods a `module_function :name` has copied to the class side.
     copied: HashSet<String>,
     defaults: HashMap<usize, MethodVisibility>,
@@ -249,17 +256,23 @@ pub(super) fn self_write<'pr>(stmt: &Node<'pr>) -> Option<CallNode<'pr>> {
 }
 
 /// A bare `attr_reader` / `attr_writer` / `attr_accessor` of literal
-/// names. In a load-time conditional's branch it defines its methods
-/// only when the branch runs, as a `def` there does (activemerchant
-/// 1.137.0's `Connection` has `attr_accessor :min_version` under `if
+/// names, or an inline visibility wrapper around one (`private attr_reader :a`).
+/// In a load-time conditional's branch it defines its methods only when the
+/// branch runs, as a `def` there does (activemerchant 1.137.0's `Connection`
+/// has `attr_accessor :min_version` under `if
 /// Net::HTTP.instance_methods.include?(:min_version=)`).
-pub(super) fn conditional_accessor<'pr>(stmt: &Node<'pr>) -> Option<CallNode<'pr>> {
+pub(super) fn conditional_accessor<'pr>(
+    stmt: &Node<'pr>,
+) -> Option<(Option<MethodVisibility>, CallNode<'pr>)> {
+    if let Some((vis, inner)) = inline_accessor(stmt) {
+        return Some((Some(vis), inner));
+    }
     let call = stmt.as_call_node()?;
     (call.receiver().is_none()
         && call.block().is_none()
         && matches!(constant_id_str(&call.name()), "attr_reader" | "attr_writer" | "attr_accessor")
         && call.arguments().is_some_and(|args| args.arguments().iter().all(|arg| symbol_or_string_value(&arg).is_some())))
-    .then_some(call)
+    .then_some((None, call))
 }
 
 /// Whether `node` declares only for the Rails console
@@ -322,6 +335,17 @@ pub(super) fn validate_data<'a>(body: Option<Node<'_>>, file: &str, methods: imp
     collect(body, false, &mut names, &mut calls, &mut mixin);
     for call in calls {
         let name = constant_id_str(&call.name()).to_string();
+        if inline_accessor(&call.as_node()).is_some() {
+            return Err(super::error_site::at(
+                IngestError::Unsupported {
+                    file: file.into(),
+                    message: format!(
+                        "Data visibility macro `{name}` requires a built-in static declaration with literal symbols"
+                    ),
+                },
+                &call.as_node(),
+            ));
+        }
         if !names.contains(&name) && inherited.as_ref().is_some_and(|visibility| !visibility.inherited.iter().any(|(side, name, at)| *side && matches!(name.as_str(), "new" | "[]" | "allocate") && *at == call.location().start_offset())) { continue; }
         if mixin || names.contains(&name) || call.receiver().is_some() || call.block().is_some()
             || !matches!(name.as_str(), "private" | "public" | "protected" | "private_class_method")
@@ -330,6 +354,189 @@ pub(super) fn validate_data<'a>(body: Option<Node<'_>>, file: &str, methods: imp
         }
     }
     Ok(())
+}
+
+/// Plain Ruby attribute identifier syntax (`^[A-Za-z_][A-Za-z0-9_]*$`).
+/// Ruby rejects names such as `:ready?`, `:foo=`, `:""`, or `:"foo bar"` with
+/// `NameError: invalid attribute name`.
+fn is_valid_attr_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A receiverless, blockless `attr_reader` / `attr_writer` / `attr_accessor` call.
+pub(super) fn is_attr_accessor_call(node: &Node<'_>) -> bool {
+    node.as_call_node().is_some_and(|call| {
+        call.receiver().is_none()
+            && call.block().is_none()
+            && matches!(
+                constant_id_str(&call.name()),
+                "attr_reader" | "attr_writer" | "attr_accessor"
+            )
+    })
+}
+
+/// Inline `public` / `protected` / `private` wrapping a receiverless, blockless
+/// `attr_reader` / `attr_writer` / `attr_accessor` with 0 or more literal
+/// `SymbolNode` arguments matching plain Ruby attribute identifier syntax.
+///
+/// Explicitly excludes `private_class_method` / `public_class_method`, String
+/// arguments (synthesis is Symbol-only), splats, blocks, receiver-qualified
+/// inner calls, and invalid attribute names.
+pub(super) fn inline_accessor<'pr>(
+    node: &Node<'pr>,
+) -> Option<(MethodVisibility, CallNode<'pr>)> {
+    let outer = node.as_call_node()?;
+    if outer.receiver().is_some() || outer.block().is_some() {
+        return None;
+    }
+    let vis = match constant_id_str(&outer.name()) {
+        "public" => MethodVisibility::Public,
+        "protected" => MethodVisibility::Protected,
+        "private" => MethodVisibility::Private,
+        _ => return None,
+    };
+    let outer_args: Vec<_> = outer.arguments()?.arguments().iter().collect();
+    let [arg] = outer_args.as_slice() else {
+        return None;
+    };
+    let inner = arg.as_call_node()?;
+    if !is_attr_accessor_call(&inner.as_node()) {
+        return None;
+    }
+    if let Some(inner_args) = inner.arguments()
+        && !inner_args
+            .arguments()
+            .iter()
+            .all(|a| symbol_value(&a).is_some_and(|s| is_valid_attr_name(&s)))
+    {
+        return None;
+    }
+    Some((vis, inner))
+}
+
+/// Unwrap either an inline-visibility `def` (or bare `def`) or an
+/// inline-visibility `attr_*` call to its inner declaration node.
+pub(super) fn unwrap_inline<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    definition(node)
+        .map(|d| d.as_node())
+        .or_else(|| inline_accessor(node).map(|(_, c)| c.as_node()))
+}
+
+fn is_visibility_or_module_function_name(name: &str) -> bool {
+    matches!(
+        name,
+        "public"
+            | "protected"
+            | "private"
+            | "public_class_method"
+            | "private_class_method"
+            | "module_function"
+    )
+}
+
+/// Structural predicate for dynamic/wrapped/indirect visibility or
+/// `module_function` calls on `self` (receiverless or explicit `self.`),
+/// shared by `reject_dynamic_declarations` and module-surfacing checks.
+fn is_dynamic_visibility_call(call: &CallNode<'_>, in_block: usize) -> bool {
+    if !super::util::on_self(call) {
+        return false;
+    }
+    let name = constant_id_str(&call.name());
+    if marker(call) || name == "module_function" {
+        return in_block == 0 || call.arguments().is_some();
+    }
+    if matches!(
+        name,
+        "method" | "instance_method" | "public_method" | "public_instance_method"
+    ) {
+        return call
+            .arguments()
+            .and_then(|arg_list| arg_list.arguments().iter().next())
+            .and_then(|first| symbol_or_string_value(&first))
+            .is_some_and(|s| is_visibility_or_module_function_name(&s));
+    }
+    false
+}
+
+/// Whether `stmt` in a module body is a named `module_function` call, an
+/// unmodeled visibility-wrapped `attr_*` call, or a dynamic/indirect
+/// visibility / `module_function` call that must surface the module as a
+/// `LibraryClass` so its refusal runs instead of the opening vanishing.
+pub(super) fn has_dynamic_or_named_module_function(stmt: &Node<'_>) -> bool {
+    if console_only(stmt)
+        || stmt.as_def_node().is_some()
+        || stmt.as_class_node().is_some()
+        || stmt.as_module_node().is_some()
+        || stmt.as_singleton_class_node().is_some()
+        || super::data_factory::declaration(stmt).is_some()
+        || stmt
+            .as_constant_write_node()
+            .is_some_and(|cw| super::library_class::data_define_block(&cw.value()).is_some())
+    {
+        return false;
+    }
+    struct Finder {
+        found: bool,
+        in_block: usize,
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Finder {
+        fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+        fn visit_class_node(&mut self, _node: &ruby_prism::ClassNode<'pr>) {}
+        fn visit_module_node(&mut self, _node: &ruby_prism::ModuleNode<'pr>) {}
+        fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {}
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            self.in_block += 1;
+            ruby_prism::visit_block_node(self, node);
+            self.in_block -= 1;
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if self.found {
+                return;
+            }
+            if node.receiver().is_some() && !super::util::on_self(node) && node.block().is_some() {
+                return;
+            }
+            if is_dynamic_visibility_call(node, self.in_block) {
+                self.found = true;
+                return;
+            }
+            ruby_prism::visit_call_node(self, node);
+        }
+    }
+    if let Some(call) = stmt.as_call_node() {
+        if call.receiver().is_none() && marker(&call) {
+            if call.block().is_some() || inline_accessor(stmt).is_some() {
+                return true;
+            }
+            if let Some(args) = call.arguments() {
+                for arg in args.arguments().iter() {
+                    if is_attr_accessor_call(&arg) {
+                        return true;
+                    }
+                    let mut finder = Finder { found: false, in_block: 0 };
+                    ruby_prism::Visit::visit(&mut finder, &arg);
+                    if finder.found {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if super::util::on_self(&call) && constant_id_str(&call.name()) == "module_function" {
+            return call.arguments().is_some();
+        }
+        if call.receiver().is_some() && !super::util::on_self(&call) && call.block().is_some() {
+            return false;
+        }
+    }
+    let mut finder = Finder { found: false, in_block: 0 };
+    ruby_prism::Visit::visit(&mut finder, stmt);
+    finder.found
 }
 
 /// `private def helper … end` defines a method, not a default for later
@@ -1127,16 +1334,17 @@ impl Visibility {
                     }
                     continue;
                 }
-                if let Some(call) = conditional_accessor(stmt) {
+                if let Some((inline_vis, call)) = conditional_accessor(stmt) {
                     let kw = constant_id_str(&call.name());
+                    let vis = inline_vis.unwrap_or(default);
                     for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
                         let Some(name) = symbol_or_string_value(&arg) else { continue };
                         self.alternatives.insert(at, (offset, index));
                         if kw != "attr_writer" {
-                            self.define(at, name.clone(), class_side, default, file)?;
+                            self.define(at, name.clone(), class_side, vis, file)?;
                         }
                         if kw != "attr_reader" {
-                            self.define(at, format!("{name}="), class_side, default, file)?;
+                            self.define(at, format!("{name}="), class_side, vis, file)?;
                         }
                     }
                     continue;
@@ -1342,7 +1550,8 @@ impl Visibility {
                 let body_has_marker = |body: Option<Node<'pr>>| {
                     body.is_some_and(|body| {
                         super::util::flatten_statements(body).iter().any(|stmt| {
-                            stmt.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c))
+                            stmt.as_call_node()
+                                .is_some_and(|c| is_dynamic_visibility_call(&c, 0))
                         })
                     })
                 };
@@ -1362,7 +1571,8 @@ impl Visibility {
                             .and_then(|clause| clause.statements())
                             .is_some_and(|s| body_has_marker(Some(s.as_node())))
                 } else {
-                    node.as_call_node().is_some_and(|c| c.receiver().is_none() && marker(&c) && (self.in_block == 0 || c.arguments().is_some()))
+                    node.as_call_node()
+                        .is_some_and(|c| is_dynamic_visibility_call(&c, self.in_block))
                 };
             }
             fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {
@@ -1478,10 +1688,42 @@ impl Visibility {
                         ));
                     }
                     inline = Some(visibility);
+                } else if named_class
+                    && call.arguments().is_some_and(|args| {
+                        let args: Vec<_> = args.arguments().iter().collect();
+                        matches!(args.as_slice(), [arg] if is_attr_accessor_call(arg))
+                    })
+                {
+                    return Err(Self::unsupported(
+                        file,
+                        "visibility wrapper targets the wrong method receiver",
+                    ));
+                } else if let Some((vis, inner)) = inline_accessor(&statement) {
+                    let inner_name = constant_id_str(&inner.name());
+                    for arg in inner
+                        .arguments()
+                        .into_iter()
+                        .flat_map(|a| a.arguments().iter())
+                    {
+                        let attr = symbol_value(&arg).expect("validated by inline_accessor");
+                        if inner_name != "attr_writer" {
+                            self.define(offset, attr.clone(), class_side, vis, file)?;
+                            self.accessors.insert((class_side, attr.clone()));
+                        }
+                        if inner_name != "attr_reader" {
+                            let writer = format!("{attr}=");
+                            self.define(offset, writer.clone(), class_side, vis, file)?;
+                            self.accessors.insert((class_side, writer));
+                        }
+                    }
+                    continue;
                 } else if let Some(args) = call.arguments() {
                     for arg in args.arguments().iter() {
                         if arg.as_call_node().is_some_and(|call| call.receiver().is_none() && marker(&call)) {
-                            break;
+                            return Err(Self::unsupported(
+                                file,
+                                "nested visibility declarations are not modeled",
+                            ));
                         }
                         let Some(name) = symbol_or_string_value(&arg) else {
                             return Err(Self::unsupported(
@@ -1560,6 +1802,9 @@ impl Visibility {
                     }
                 });
                 self.define(offset, name.clone(), side, visibility, file)?;
+                if !side {
+                    self.direct_defs.insert(offset);
+                }
                 if module_function && !side {
                     // The library walk keeps one class-side method and looks
                     // visibility up by the def offset. A later instance
@@ -1660,36 +1905,65 @@ impl Visibility {
             let name = call.name();
             let name = constant_id_str(&name);
             if call.receiver().is_some() && !(name == "included" && super::util::on_self(&call)) {
-                continue;
-            }
-            if !class_side && name == "module_function" && call.arguments().is_none() {
-                module_function = true;
+                if !class_side
+                    && super::util::on_self(&call)
+                    && name == "module_function"
+                    && call.arguments().is_none()
+                {
+                    module_function = true;
+                    continue;
+                }
+                if call.block().is_none() || super::util::on_self(&call) {
+                    Self::reject_dynamic_declarations(node, file)?;
+                }
                 continue;
             }
             if !class_side && name == "module_function" {
-                // `module_function :a, :b` copies already-defined instance
-                // methods onto the class side. Record those names so a
-                // following `private_class_method :a` addresses the copy
-                // the library walk actually keeps.
-                if let Some(args) = call.arguments() {
-                    for arg in args.arguments().iter() {
-                        let Some(copied) = symbol_or_string_value(&arg) else {
-                            continue;
-                        };
-                        if self.known.contains_key(&(false, copied.clone())) {
-                            self.copied.insert(copied.clone());
-                        }
-                        if self.known.contains_key(&(false, copied.clone()))
-                            && !self.known.contains_key(&(true, copied.clone()))
-                        {
-                            let positions = self.known[&(false, copied.clone())].clone();
-                            let copies: Vec<usize> =
-                                positions.iter().map(|p| p.wrapping_add(1)).collect();
-                            self.known.insert((true, copied.clone()), copies.clone());
-                            for position in copies {
-                                self.values
-                                    .insert((position, copied.clone()), MethodVisibility::Public);
-                            }
+                let Some(args) = call.arguments() else {
+                    module_function = true;
+                    continue;
+                };
+                if call.block().is_some() {
+                    return Err(Self::unsupported(
+                        file,
+                        "module_function with a block is not modeled",
+                    ));
+                }
+                // `module_function :a, :b` copies already-defined same-body
+                // `def` instance methods onto the class side. Record those
+                // names so a following `private_class_method :a` addresses the
+                // copy the library walk actually keeps, and refuse non-symbol
+                // arguments or targets that `walk_decl_body_hosted` will not
+                // promote.
+                for arg in args.arguments().iter() {
+                    let Some(copied) = symbol_value(&arg) else {
+                        return Err(Self::unsupported(
+                            file,
+                            "module_function method names must be literal symbols",
+                        ));
+                    };
+                    let Some(positions) = self.known.get(&(false, copied.clone())).cloned() else {
+                        return Err(Self::unsupported(
+                            file,
+                            format!("module_function for `{copied}` requires a same-body def"),
+                        ));
+                    };
+                    if positions.iter().any(|pos| !self.direct_defs.contains(pos)) {
+                        return Err(Self::unsupported(
+                            file,
+                            format!(
+                                "module_function on non-def declaration `{copied}` is not modeled"
+                            ),
+                        ));
+                    }
+                    self.copied.insert(copied.clone());
+                    if !self.known.contains_key(&(true, copied.clone())) {
+                        let copies: Vec<usize> =
+                            positions.iter().map(|p| p.wrapping_add(1)).collect();
+                        self.known.insert((true, copied.clone()), copies.clone());
+                        for position in copies {
+                            self.values
+                                .insert((position, copied.clone()), MethodVisibility::Public);
                         }
                     }
                 }

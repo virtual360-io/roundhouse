@@ -18,7 +18,7 @@ use crate::App;
 use crate::app::IncludedBlock;
 use crate::class_body::BodyItem;
 use crate::det::{HashMap, HashSet};
-use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, MethodVisibility, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::{SourceFile, Span};
@@ -674,6 +674,18 @@ impl<'a> Merge<'a> {
         let class = &self.class().name;
         for stmt in self.block.written {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
+            let (vis, method, args) = match method.as_str() {
+                "public" | "protected" | "private" if args.len() == 1 => {
+                    let vis = match method.as_str() {
+                        "public" => MethodVisibility::Public,
+                        "protected" => MethodVisibility::Protected,
+                        _ => MethodVisibility::Private,
+                    };
+                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*args[0].node else { continue };
+                    (vis, method, args)
+                }
+                _ => (MethodVisibility::Public, method, args),
+            };
             let (reader, writer) = match method.as_str() {
                 "attr_accessor" => (true, true),
                 "attr_reader" => (true, false),
@@ -692,7 +704,7 @@ impl<'a> Merge<'a> {
                 let reader = (reader && !gives_way(name)).then(|| super::library_class::synth_attr_reader(class, name, MethodReceiver::Instance));
                 let writer = writer.then(|| super::library_class::synth_attr_writer(class, name, MethodReceiver::Instance));
                 let hidden = |a: &MethodDef| self.block.body.methods.iter().any(|m| m.name == a.name && m.receiver == a.receiver && self.is_def(m));
-                out.extend(reader.into_iter().chain(writer).filter(hidden).map(|accessor| MethodDef { name_span: stmt.span, ..accessor }));
+                out.extend(reader.into_iter().chain(writer).filter(hidden).map(|accessor| MethodDef { name_span: stmt.span, visibility: vis, ..accessor }));
             }
         }
         self.taken.extend(taken);
@@ -714,13 +726,22 @@ impl<'a> Merge<'a> {
     }
 
     /// `private :a` of the block's own accessors: its effect is on the
-    /// methods already.
+    /// methods already. Also mark 0-arg inline `private attr_reader` as taken.
     fn visibility_markers(&mut self) {
         let of_block = |name: &Symbol| self.block.body.methods.iter().any(|m| m.name == *name);
         for stmt in self.block.written {
             if let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node
                 && matches!(method.as_str(), "private" | "protected" | "public")
-                && args.iter().all(|a| symbol(a).is_some_and(of_block))
+                && (args.iter().all(|a| symbol(a).is_some_and(of_block))
+                    || matches!(
+                        args.as_slice(),
+                        [arg] if matches!(
+                            &*arg.node,
+                            ExprNode::Send { recv: None, method: inner, args: inner_args, block: None, .. }
+                                if matches!(inner.as_str(), "attr_reader" | "attr_writer" | "attr_accessor")
+                                    && inner_args.is_empty()
+                        )
+                    ))
             {
                 self.taken.push(stmt.span);
             }

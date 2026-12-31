@@ -1343,6 +1343,10 @@ module ActiveRecord
       changes_to_save.keys
     end
 
+    def changed_attribute_names_to_save
+      changed
+    end
+
     # `changed_attributes`: nothing is pending here (see `changes_to_save`), so it is empty. The ruby family's
     # connection.rb reopen holds the real one.
     def changed_attributes
@@ -1350,7 +1354,8 @@ module ActiveRecord
     end
 
     def has_changes_to_save?
-      changed?
+      changes = changes_to_save
+      !changes.empty?
     end
 
     # Rails' `changes_applied`, which a caller that wrote the row itself (`update_all`) runs: what is pending becomes

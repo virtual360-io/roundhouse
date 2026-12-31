@@ -19,12 +19,12 @@ fn falsy_dynamic_values_leave_only_the_static_classes() {
     assert_eq!(
         run.stdout.trim_end(),
         concat!(
-            "<div class=\"gadget alert\"></div>",
-            "<div class=\"gadget\"></div>",
-            "<div class=\"gadget off\"></div>",
-            "<div class=\"gadget\"></div>",
-            "<a class=\"gadget alert\" href=\"/w\" title=\"t\"></a>",
-            "<div class=\"gadget\" title=\"t\"></div>",
+            "<div class=\"gadget alert\"></div>\n",
+            "<div class=\"gadget\"></div>\n",
+            "<div class=\"gadget off\"></div>\n",
+            "<div class=\"gadget\"></div>\n",
+            "<a class=\"gadget alert\" href=\"/w\" title=\"t\"></a>\n",
+            "<div class=\"gadget\" title=\"t\"></div>\n",
             "<div class=\"gadget\"></div>",
         ),
         "got:\n{}",
@@ -40,12 +40,12 @@ fn truthy_dynamic_values_append_after_the_static_class() {
     assert_eq!(
         run.stdout.trim_end(),
         concat!(
-            "<div class=\"gadget alert\"></div>",
-            "<div class=\"gadget gadget--rtl\"></div>",
-            "<div class=\"gadget on\"></div>",
-            "<div class=\"gadget gadget--hot gadget--cold\"></div>",
-            "<a class=\"gadget alert\" href=\"/w\" title=\"t\"></a>",
-            "<div class=\"gadget\" title=\"t\"></div>",
+            "<div class=\"gadget alert\"></div>\n",
+            "<div class=\"gadget gadget--rtl\"></div>\n",
+            "<div class=\"gadget on\"></div>\n",
+            "<div class=\"gadget gadget--hot gadget--cold\"></div>\n",
+            "<a class=\"gadget alert\" href=\"/w\" title=\"t\"></a>\n",
+            "<div class=\"gadget\" title=\"t\"></div>\n",
             "<div class=\"gadget\"></div>",
         ),
         "got:\n{}",
@@ -64,7 +64,7 @@ fn an_element_without_a_hash_class_key_is_unaffected() {
     let run = app().run_ruby(&render("0", "0"));
     run.assert_passes();
     assert!(
-        run.stdout.contains("<div class=\"gadget\" title=\"t\"></div><div class=\"gadget\"></div>"),
+        run.stdout.contains("<div class=\"gadget\" title=\"t\"></div>\n<div class=\"gadget\"></div>"),
         "got:\n{}",
         run.stdout
     );

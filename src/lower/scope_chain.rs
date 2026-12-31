@@ -945,6 +945,92 @@ pub fn survey_assoc_class_methods(
             &mut model_demand,
         );
     }
+    // When a public class method `name` is demanded on a relation for at least
+    // one model (e.g. a concern class method like `find_public!(id)`), dynamic
+    // relations such as `policy_scope(OtherModel).find_public!(id)` dispatch
+    // through the generated `Relation#name` delegate on `klass.name`. Propagate
+    // demand to sibling models that declare the same public class method with
+    // identical required-positional-only arity (matching `render_class_method_delegate`),
+    // are not scopes, and are not blocked.
+    {
+        let required_positional_arity = |params: &[crate::dialect::Param]| -> Option<usize> {
+            if params.iter().any(|p| {
+                p.default.is_some()
+                    || p.keyword
+                    || p.rest
+                    || p.forwarding
+                    || p.name.as_str().is_empty()
+            }) {
+                None
+            } else {
+                Some(params.len())
+            }
+        };
+        let mut demanded_arities: HashMap<Symbol, Option<usize>> = HashMap::default();
+        let mut record_arity = |target: &ClassId, mname: &Symbol| {
+            if is_relation_chain_method(mname.as_str())
+                || crate::catalog::is_relation_context_builder(mname.as_str())
+                || scopes.get(target).is_some_and(|s| s.contains_key(mname))
+            {
+                return;
+            }
+            let Some((_, method)) = class_method_owner(&app.models, target, mname) else {
+                return;
+            };
+            if method.visibility == crate::dialect::MethodVisibility::Private {
+                return;
+            }
+            let arity = required_positional_arity(&method.params);
+            demanded_arities
+                .entry(mname.clone())
+                .and_modify(|existing| {
+                    if *existing != arity {
+                        *existing = None;
+                    }
+                })
+                .or_insert(arity);
+        };
+        for (target, mname) in &model_demand {
+            record_arity(target, mname);
+        }
+        for (aname, mname) in &demand {
+            for owner in &app.models {
+                if let Some((target, _)) = assocs.has_many_fk(&owner.name, aname)
+                    && !assocs.is_unseedable(Some(&owner.name), aname)
+                {
+                    record_arity(target, mname);
+                }
+            }
+        }
+        let mut sibling_additions: Vec<(ClassId, Symbol)> = Vec::new();
+        for (mname, arity) in demanded_arities {
+            let Some(arity) = arity else { continue };
+            for model in &app.models {
+                if model_demand.contains(&(model.name.clone(), mname.clone()))
+                    || scopes.get(&model.name).is_some_and(|s| s.contains_key(&mname))
+                {
+                    continue;
+                }
+                let Some((owner_model, method)) = class_method_owner(&app.models, &model.name, &mname) else {
+                    continue;
+                };
+                if method.visibility == crate::dialect::MethodVisibility::Private {
+                    continue;
+                }
+                if required_positional_arity(&method.params) != Some(arity) {
+                    continue;
+                }
+                if matches!(
+                    assoc_scope_shape(method, &owner_model.name, scopes, assocs),
+                    AssocScopeShape::Blocked(_)
+                ) {
+                    continue;
+                }
+                sibling_additions.push((model.name.clone(), mname.clone()));
+            }
+        }
+        model_demand.extend(sibling_additions);
+    }
     // A scope body runs with its relation as the current scope, so a
     // class method it calls at implicit self runs there too: campfire's
     // `scope :last_page, -> { last_page_of(PAGE_SIZE) }`

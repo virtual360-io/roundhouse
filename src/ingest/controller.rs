@@ -737,6 +737,26 @@ fn ingest_controller_body_item(
                 leading_comments,
             });
         }
+        if super::visibility::inline_accessor(stmt).is_some()
+            || (matches!(
+                method.as_str(),
+                "private" | "protected" | "public" | "private_class_method" | "public_class_method"
+            ) && call.block().is_none()
+                && call.arguments().is_some_and(|args| {
+                    args.arguments()
+                        .iter()
+                        .any(|arg| super::visibility::is_attr_accessor_call(&arg))
+                }))
+        {
+            return Err(super::error_site::at(
+                IngestError::Unsupported {
+                    file: file.to_string(),
+                    message: "inline visibility on attr_* inside a controller is not modeled"
+                        .to_string(),
+                },
+                stmt,
+            ));
+        }
         let expr = ingest_expr(stmt, file)?;
         // A hand-written `before_action`/`after_action`/`prepend_before_
         // action` block whose body holds a `next` `restructure_next_in_
