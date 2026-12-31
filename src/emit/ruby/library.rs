@@ -17506,8 +17506,8 @@ fn emit_library_class_decl_inner(
         {
             writeln!(s, "{body_pad}def errors").unwrap();
             writeln!(s, "{body_pad}  e = @errors").unwrap();
-            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES) if e.nil?").unwrap();
-            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e) if e.instance_of?(Array)").unwrap();
+            writeln!(s, "{body_pad}  return @errors = ActiveRecord::Base::ErrorMessages.new(self, ActiveRecord::Base::NO_ERROR_MESSAGES, record_backed: true) if e.nil?").unwrap();
+            writeln!(s, "{body_pad}  @errors = ActiveRecord::Base::ErrorMessages.new(self, e, record_backed: true) if e.instance_of?(Array)").unwrap();
             writeln!(s, "{body_pad}  @errors").unwrap();
             writeln!(s, "{body_pad}end").unwrap();
             return;

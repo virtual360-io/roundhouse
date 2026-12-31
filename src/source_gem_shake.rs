@@ -2877,7 +2877,7 @@ mod tests {
             &[(
                 "app/models/article.rb",
                 "class Article < ApplicationRecord\n",
-                "class Article < ApplicationRecord\n  validates_with Vcheck::FooValidator, attributes: [:title]\n\n",
+                "class Article < ApplicationRecord\n  def check\n    Vcheck::FooValidator.new(attributes: [:title])\n  end\n\n",
             )],
         );
         let reached = reached(&app);
